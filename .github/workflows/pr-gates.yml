@@ -28,6 +28,9 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
 
       - name: Install clang-format
         run: |
@@ -46,6 +49,9 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
 
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@v2
@@ -69,11 +75,14 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
 
-      - name: Install mold and sccache
+      - name: Install cmake, mold, ninja, and sccache
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold ninja-build sccache
+          sudo apt-get install -y --no-install-recommends cmake mold ninja-build sccache
 
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@v2
@@ -104,6 +113,9 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
 
       - name: Install C++20 toolchain, clang-tidy, ninja, mold, sccache
         run: |
@@ -149,6 +161,9 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
 
       - name: Install ninja, mold, sccache
         run: |
