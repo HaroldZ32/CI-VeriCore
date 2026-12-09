@@ -1,0 +1,106 @@
+//! Rule finding representation, deterministic AST fingerprints, and quick fixes.
+
+use crate::catalog::RuleTier;
+use serde::{Deserialize, Serialize};
+use vericore_ir::{DiagSeverity, Fnv1a64, HierPath, SourceSpan};
+
+/// A single text edit targeting a source span (1-based inclusive line/col coordinates).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextEdit {
+    pub span: SourceSpan,
+    pub replacement: String,
+}
+
+/// Deterministic quick-fix suggestion attached to a rule finding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickFix {
+    pub title: String,
+    pub edits: Vec<TextEdit>,
+}
+
+/// Normalized lint rule finding with object anchor and line-independent fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleFinding {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub tier: RuleTier,
+    pub severity: DiagSeverity,
+    pub message: String,
+    pub span: SourceSpan,
+    pub hier_path: HierPath,
+    pub signal: Option<String>,
+    pub ast_fingerprint: String,
+    pub ref_tags: Vec<String>,
+    pub quick_fix: Option<QuickFix>,
+}
+
+/// Computes a deterministic 16-hex-character fingerprint that is invariant to line/column shifts
+/// and whitespace/comment edits.
+#[must_use]
+pub fn compute_ast_fingerprint(
+    rule_id: &str,
+    module_name: &str,
+    signal: Option<&str>,
+    snippet: &str,
+) -> String {
+    let mut h = Fnv1a64::new();
+    h.update_str(rule_id);
+    h.update_str(module_name);
+    h.update_str(signal.unwrap_or(""));
+    let normalized = normalize_snippet(snippet);
+    h.update_str(&normalized);
+    format!("{:016x}", h.finish())
+}
+
+fn normalize_snippet(snippet: &str) -> String {
+    // Strip single-line comments and collapse ASCII whitespace so formatting/comment shifts do
+    // not churn object-anchored waiver fingerprints.
+    let without_line_comment = snippet.split("//").next().unwrap_or(snippet);
+    let mut out = String::with_capacity(without_line_comment.len());
+    let mut prev_space = true;
+    for ch in without_line_comment.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_is_invariant_to_whitespace_and_comments() {
+        let fp1 = compute_ast_fingerprint(
+            "VC-L2-WIDTH-TRUNC",
+            "alu",
+            Some("res"),
+            "  assign res = a + b; // old comment",
+        );
+        let fp2 = compute_ast_fingerprint(
+            "VC-L2-WIDTH-TRUNC",
+            "alu",
+            Some("res"),
+            "assign   res   =   a + b;   // moved comment",
+        );
+        let fp3 = compute_ast_fingerprint(
+            "VC-L2-WIDTH-TRUNC",
+            "alu",
+            Some("other"),
+            "assign other = a + b;",
+        );
+        assert_eq!(fp1.len(), 16);
+        assert_eq!(fp1, fp2);
+        assert_ne!(fp1, fp3);
+    }
+}
