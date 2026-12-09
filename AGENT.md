@@ -130,11 +130,15 @@ Operating instructions for any AI agent or contributor working in `CI-VeriCore`.
 
 ## 6. Git discipline
 
-- Work lands through pull requests; **never commit directly to `main` or `dev`**.
+- Work lands through **cloud GitHub pull requests**; **never commit directly to
+  `main` or `dev`**, and **never leave completed changes local-only**.
+  - Every completed task or modification batch must be pushed on its working
+    branch (`feat/<slug>`, `fix/<slug>`, `chore/<slug>`, `docs/<slug>` branched
+    off `dev`) to `origin` and opened as a GitHub Pull Request (`gh pr create`)
+    targeting `dev` (or the parent stacked PR branch when stacking) so every
+    change has a permanent cloud archive, diff record and CI run on GitHub.
   - `dev` is the integration line; `main` is the release line (`main` moves only
-    when a `release/<ver>` branch promotes `dev`).
-  - Working branches (`feat/<slug>`, `fix/<slug>`, `chore/<slug>`, `docs/<slug>`)
-    branch off `dev` and merge into `dev` via PR (merge commit allowed).
+    when a `release/<ver>` branch promotes `dev` via PR).
   - Published history is **never rewritten** (no `amend`, `rebase` or
     `force-push` on shared branches).
 - Stage **only** your task's declared write scope using explicit paths; **never**
