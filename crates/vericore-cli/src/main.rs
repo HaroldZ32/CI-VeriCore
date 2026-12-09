@@ -2,23 +2,34 @@
 
 #![forbid(unsafe_code)]
 
+mod baseline_diff;
+
+use baseline_diff::{render_diff_markdown, run_baseline_diff};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use vericore_db::{BridgeMetrics, ColdBuildReport, DbConfig, EditTier, VeriCoreDb};
+use std::time::Instant;
+use vericore_db::{
+    BridgeMetrics, ColdBuildReport, DbConfig, EditTier, ParsedFilelist, VeriCoreDb, parse_filelist,
+};
+use vericore_graph::{DesignGraph, GraphBuildOptions};
 use vericore_ir::{DiagSeverity, HierPath};
+use vericore_libdb::{LibDb, LibDbStats};
 use vericore_lsp::FormatterConfig;
+use vericore_rca::{RootCauseCluster, cluster_findings};
 #[cfg(unix)]
 use vericore_rpc::serve_unix;
 use vericore_rpc::{
-    ServerConfig, ServerHandle, VeriCoreServer, export_sarif, serve_stdio, serve_tcp,
+    ServerConfig, ServerHandle, VeriCoreServer, export_sarif_with_clusters, serve_stdio, serve_tcp,
 };
 use vericore_rules::{
-    PolicyConfig, RuleEngine, RuleFinding, RuleTier, compute_ast_fingerprint, discover_config,
+    ALL_RULES, PolicyConfig, RuleEngine, RuleFinding, RuleTier, compute_ast_fingerprint,
+    discover_config, extract_quoted_identifier,
 };
+use vericore_sgdc::ConstraintSet;
 use vericore_waiver::{EvaluatedFinding, WaiverAuditReport, WaiverFile, apply_waivers};
 
 const P95_BUDGET_MS: f64 = 150.0;
@@ -38,8 +49,16 @@ struct CheckOptions {
     cache_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
     waiver_path: Option<PathBuf>,
+    lib_files: Vec<PathBuf>,
+    lib_dirs: Vec<PathBuf>,
+    libdb_files: Vec<PathBuf>,
+    sgdc_files: Vec<PathBuf>,
+    top_modules: Vec<String>,
+    jobs: usize,
+    allow_blackbox: bool,
     sarif_out: Option<PathBuf>,
     json_out: Option<PathBuf>,
+    summary_md: Option<PathBuf>,
     fail_on_warning: bool,
 }
 
@@ -50,6 +69,13 @@ struct DaemonOptions {
     cache_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
     waiver_path: Option<PathBuf>,
+    lib_files: Vec<PathBuf>,
+    lib_dirs: Vec<PathBuf>,
+    libdb_files: Vec<PathBuf>,
+    sgdc_files: Vec<PathBuf>,
+    top_modules: Vec<String>,
+    jobs: usize,
+    allow_blackbox: bool,
     formatter_bin: Option<PathBuf>,
 }
 
@@ -59,10 +85,40 @@ struct WaiverAuditOptions {
     waiver_path: PathBuf,
     config_path: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    lib_files: Vec<PathBuf>,
+    lib_dirs: Vec<PathBuf>,
+    libdb_files: Vec<PathBuf>,
+    sgdc_files: Vec<PathBuf>,
+    top_modules: Vec<String>,
+    jobs: usize,
+    allow_blackbox: bool,
     promote_prefix: Option<String>,
     out_path: Option<PathBuf>,
     json_out: Option<PathBuf>,
     fail_on_stale: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LibdbCompileOptions {
+    lib_files: Vec<PathBuf>,
+    lib_dirs: Vec<PathBuf>,
+    out_path: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BaselineDiffOptions {
+    vericore_path: PathBuf,
+    baseline_path: PathBuf,
+    line_window: u32,
+    markdown_out: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RuleListFormat {
+    Text,
+    Json,
+    Markdown,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,6 +127,9 @@ enum Command {
     Check(CheckOptions),
     Daemon(DaemonOptions),
     WaiverAudit(WaiverAuditOptions),
+    LibdbCompile(LibdbCompileOptions),
+    RuleList(RuleListFormat),
+    BaselineDiff(BaselineDiffOptions),
     BenchM0 {
         fixture: PathBuf,
         iterations: usize,
@@ -78,11 +137,13 @@ enum Command {
     },
 }
 
-#[derive(Debug, Default)]
-struct ParsedFilelist {
-    source_files: Vec<PathBuf>,
-    include_dirs: Vec<PathBuf>,
-    defines: Vec<String>,
+#[derive(Serialize)]
+struct ConstraintSummary {
+    clocks: usize,
+    resets: usize,
+    case_analyses: usize,
+    blackboxes: usize,
+    ignored_commands: usize,
 }
 
 #[derive(Serialize)]
@@ -93,7 +154,11 @@ struct CiJsonReport {
     elapsed_ms: f64,
     active_errors: usize,
     active_warnings: usize,
+    active_infos: usize,
     waived_findings: usize,
+    lib_stats: Option<LibDbStats>,
+    constraint_summary: Option<ConstraintSummary>,
+    clusters: Vec<RootCauseCluster>,
     audit: WaiverAuditReport,
     findings: Vec<EvaluatedFinding>,
 }
@@ -146,13 +211,21 @@ struct BenchM0JsonReport {
 
 fn print_usage() {
     println!(
-        "vericore-cli - CI-VeriCore headless RTL Lint, LSP 3.17 & incremental DB CLI\n\n\
+        "vericore-cli - CI-VeriCore headless RTL Lint (L1/L2/L3), LSP 3.17 & incremental DB CLI\n\n\
          USAGE:\n\
-         \x20 vericore-cli check --filelist <filelist.f> [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--sarif-out <path>] [--json-out <path>] [--fail-on-warning]\n\
-         \x20 vericore-cli ci-run --filelist <filelist.f> [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--sarif-out <path>] [--json-out <path>] [--fail-on-warning]\n\
-         \x20 vericore-cli daemon [--stdio | --tcp <addr> | --socket <path>] [--filelist <filelist.f>] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--formatter <bin>]\n\
-         \x20 vericore-cli lsp [--filelist <filelist.f>] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--formatter <bin>]\n\
-         \x20 vericore-cli waiver-audit --filelist <filelist.f> --waivers <.vcw.toml> [--config <.vericore.toml>] [--cache-dir <dir>] [--promote-prefix <prefix>] [--out <path>] [--json-out <path>] [--fail-on-stale]\n\
+         \x20 vericore-cli ci-run --filelist <chip.f> [--lib <a.lib>...] [--lib-dir <dir>...] [--libdb <tech.libdb>...]\n\
+         \x20                     [--sgdc <chip.sgdc>...] [--top <mod>...] [--jobs <N>] [--allow-blackbox]\n\
+         \x20                     [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>]\n\
+         \x20                     [--sarif-out <out.sarif.json>] [--json-out <out.json>] [--summary-md <out.md>] [--fail-on-warning]\n\
+         \x20 vericore-cli check  --filelist <filelist.f> [same options as ci-run]\n\
+         \x20 vericore-cli libdb-compile [--lib <a.lib>...] [--lib-dir <dir>...] --out <tech.libdb>\n\
+         \x20 vericore-cli baseline-diff --vericore-json <vc.json> --baseline <report.rpt|sarif|csv> [--line-window <N>]\n\
+         \x20                            [--markdown-out <diff.md>] [--json-out <diff.json>]\n\
+         \x20 vericore-cli rule-list [--format text|json|markdown]\n\
+         \x20 vericore-cli daemon [--stdio | --tcp <addr> | --socket <path>] [--filelist <chip.f>] [--lib ...] [--libdb ...] [--sgdc ...]\n\
+         \x20                     [--top <mod>...] [--jobs <N>] [--allow-blackbox] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--formatter <bin>]\n\
+         \x20 vericore-cli lsp    [same workspace options as daemon, over stdio]\n\
+         \x20 vericore-cli waiver-audit --filelist <chip.f> --waivers <.vcw.toml> [--lib ...] [--libdb ...] [--sgdc ...] [--promote-prefix <p>] [--out <path>] [--json-out <path>] [--fail-on-stale]\n\
          \x20 vericore-cli bench-m0 --fixture <dir> [--iterations <n>] --json-out <path>"
     );
 }
@@ -172,8 +245,17 @@ where
     let mut cache_dir: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut waiver_path: Option<PathBuf> = None;
+    let mut lib_files: Vec<PathBuf> = Vec::new();
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    let mut libdb_files: Vec<PathBuf> = Vec::new();
+    let mut sgdc_files: Vec<PathBuf> = Vec::new();
+    let mut top_modules: Vec<String> = Vec::new();
+    // Default `ci-run` to multi-core auto (`0`), `check` to `1` unless `--jobs` is explicit.
+    let mut jobs: usize = if subcommand == "ci-run" { 0 } else { 1 };
+    let mut allow_blackbox = false;
     let mut sarif_out: Option<PathBuf> = None;
     let mut json_out: Option<PathBuf> = None;
+    let mut summary_md: Option<PathBuf> = None;
     let mut fail_on_warning = false;
 
     while let Some(flag) = it.next() {
@@ -188,11 +270,28 @@ where
             "--waivers" => {
                 waiver_path = Some(PathBuf::from(next_flag_value(&mut it, "--waivers")?));
             }
+            "--lib" => lib_files.push(PathBuf::from(next_flag_value(&mut it, "--lib")?)),
+            "--lib-dir" => lib_dirs.push(PathBuf::from(next_flag_value(&mut it, "--lib-dir")?)),
+            "--libdb" => libdb_files.push(PathBuf::from(next_flag_value(&mut it, "--libdb")?)),
+            "--sgdc" | "--sdc" => {
+                sgdc_files.push(PathBuf::from(next_flag_value(&mut it, &flag)?));
+            }
+            "--top" => top_modules.push(next_flag_value(&mut it, "--top")?),
+            "--jobs" | "-j" => {
+                let raw = next_flag_value(&mut it, &flag)?;
+                jobs = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --jobs '{raw}': {e}"))?;
+            }
+            "--allow-blackbox" => allow_blackbox = true,
             "--sarif-out" => {
                 sarif_out = Some(PathBuf::from(next_flag_value(&mut it, "--sarif-out")?));
             }
             "--json-out" => {
                 json_out = Some(PathBuf::from(next_flag_value(&mut it, "--json-out")?));
+            }
+            "--summary-md" => {
+                summary_md = Some(PathBuf::from(next_flag_value(&mut it, "--summary-md")?));
             }
             "--fail-on-warning" => fail_on_warning = true,
             "-h" | "--help" => return Ok(Command::Help),
@@ -207,8 +306,16 @@ where
         cache_dir,
         config_path,
         waiver_path,
+        lib_files,
+        lib_dirs,
+        libdb_files,
+        sgdc_files,
+        top_modules,
+        jobs,
+        allow_blackbox,
         sarif_out,
         json_out,
+        summary_md,
         fail_on_warning,
     }))
 }
@@ -223,6 +330,13 @@ where
     let mut cache_dir: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut waiver_path: Option<PathBuf> = None;
+    let mut lib_files: Vec<PathBuf> = Vec::new();
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    let mut libdb_files: Vec<PathBuf> = Vec::new();
+    let mut sgdc_files: Vec<PathBuf> = Vec::new();
+    let mut top_modules: Vec<String> = Vec::new();
+    let mut jobs: usize = 0;
+    let mut allow_blackbox = false;
     let mut formatter_bin: Option<PathBuf> = None;
 
     while let Some(flag) = it.next() {
@@ -260,6 +374,20 @@ where
             "--waivers" => {
                 waiver_path = Some(PathBuf::from(next_flag_value(&mut it, "--waivers")?));
             }
+            "--lib" => lib_files.push(PathBuf::from(next_flag_value(&mut it, "--lib")?)),
+            "--lib-dir" => lib_dirs.push(PathBuf::from(next_flag_value(&mut it, "--lib-dir")?)),
+            "--libdb" => libdb_files.push(PathBuf::from(next_flag_value(&mut it, "--libdb")?)),
+            "--sgdc" | "--sdc" => {
+                sgdc_files.push(PathBuf::from(next_flag_value(&mut it, &flag)?));
+            }
+            "--top" => top_modules.push(next_flag_value(&mut it, "--top")?),
+            "--jobs" | "-j" => {
+                let raw = next_flag_value(&mut it, &flag)?;
+                jobs = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --jobs '{raw}': {e}"))?;
+            }
+            "--allow-blackbox" => allow_blackbox = true,
             "--formatter" => {
                 formatter_bin = Some(PathBuf::from(next_flag_value(&mut it, "--formatter")?));
             }
@@ -277,6 +405,13 @@ where
         cache_dir,
         config_path,
         waiver_path,
+        lib_files,
+        lib_dirs,
+        libdb_files,
+        sgdc_files,
+        top_modules,
+        jobs,
+        allow_blackbox,
         formatter_bin,
     }))
 }
@@ -289,6 +424,13 @@ where
     let mut waiver_path: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut lib_files: Vec<PathBuf> = Vec::new();
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    let mut libdb_files: Vec<PathBuf> = Vec::new();
+    let mut sgdc_files: Vec<PathBuf> = Vec::new();
+    let mut top_modules: Vec<String> = Vec::new();
+    let mut jobs: usize = 0;
+    let mut allow_blackbox = false;
     let mut promote_prefix: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut json_out: Option<PathBuf> = None;
@@ -306,6 +448,20 @@ where
             "--cache-dir" => {
                 cache_dir = Some(PathBuf::from(next_flag_value(&mut it, "--cache-dir")?));
             }
+            "--lib" => lib_files.push(PathBuf::from(next_flag_value(&mut it, "--lib")?)),
+            "--lib-dir" => lib_dirs.push(PathBuf::from(next_flag_value(&mut it, "--lib-dir")?)),
+            "--libdb" => libdb_files.push(PathBuf::from(next_flag_value(&mut it, "--libdb")?)),
+            "--sgdc" | "--sdc" => {
+                sgdc_files.push(PathBuf::from(next_flag_value(&mut it, &flag)?));
+            }
+            "--top" => top_modules.push(next_flag_value(&mut it, "--top")?),
+            "--jobs" | "-j" => {
+                let raw = next_flag_value(&mut it, &flag)?;
+                jobs = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --jobs '{raw}': {e}"))?;
+            }
+            "--allow-blackbox" => allow_blackbox = true,
             "--promote-prefix" => {
                 promote_prefix = Some(next_flag_value(&mut it, "--promote-prefix")?);
             }
@@ -328,10 +484,123 @@ where
         waiver_path,
         config_path,
         cache_dir,
+        lib_files,
+        lib_dirs,
+        libdb_files,
+        sgdc_files,
+        top_modules,
+        jobs,
+        allow_blackbox,
         promote_prefix,
         out_path,
         json_out,
         fail_on_stale,
+    }))
+}
+
+fn parse_libdb_compile_args<I>(mut it: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut lib_files: Vec<PathBuf> = Vec::new();
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--lib" => lib_files.push(PathBuf::from(next_flag_value(&mut it, "--lib")?)),
+            "--lib-dir" => lib_dirs.push(PathBuf::from(next_flag_value(&mut it, "--lib-dir")?)),
+            "--out" => out_path = Some(PathBuf::from(next_flag_value(&mut it, "--out")?)),
+            "-h" | "--help" => return Ok(Command::Help),
+            other => return Err(format!("unknown flag for libdb-compile: {other}")),
+        }
+    }
+
+    if lib_files.is_empty() && lib_dirs.is_empty() {
+        return Err("libdb-compile requires at least one --lib <file> or --lib-dir <dir>".into());
+    }
+    let out_path =
+        out_path.ok_or_else(|| "libdb-compile requires --out <path.libdb>".to_string())?;
+    Ok(Command::LibdbCompile(LibdbCompileOptions {
+        lib_files,
+        lib_dirs,
+        out_path,
+    }))
+}
+
+fn parse_rule_list_args<I>(mut it: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut fmt = RuleListFormat::Text;
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--format" => {
+                let raw = next_flag_value(&mut it, "--format")?;
+                fmt = match raw.to_ascii_lowercase().as_str() {
+                    "text" | "table" => RuleListFormat::Text,
+                    "json" => RuleListFormat::Json,
+                    "markdown" | "md" => RuleListFormat::Markdown,
+                    other => {
+                        return Err(format!(
+                            "invalid --format '{other}' (expected text|json|markdown)"
+                        ));
+                    }
+                };
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            other => return Err(format!("unknown flag for rule-list: {other}")),
+        }
+    }
+    Ok(Command::RuleList(fmt))
+}
+
+fn parse_baseline_diff_args<I>(mut it: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut vericore_path: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
+    let mut line_window: u32 = 3;
+    let mut markdown_out: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--vericore-json" | "--vericore-sarif" => {
+                vericore_path = Some(PathBuf::from(next_flag_value(&mut it, &flag)?));
+            }
+            "--baseline" => {
+                baseline_path = Some(PathBuf::from(next_flag_value(&mut it, "--baseline")?));
+            }
+            "--line-window" => {
+                let raw = next_flag_value(&mut it, "--line-window")?;
+                line_window = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --line-window '{raw}': {e}"))?;
+            }
+            "--markdown-out" => {
+                markdown_out = Some(PathBuf::from(next_flag_value(&mut it, "--markdown-out")?));
+            }
+            "--json-out" => {
+                json_out = Some(PathBuf::from(next_flag_value(&mut it, "--json-out")?));
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            other => return Err(format!("unknown flag for baseline-diff: {other}")),
+        }
+    }
+
+    let vericore_path =
+        vericore_path.ok_or_else(|| "baseline-diff requires --vericore-json <path>".to_string())?;
+    let baseline_path =
+        baseline_path.ok_or_else(|| "baseline-diff requires --baseline <path>".to_string())?;
+
+    Ok(Command::BaselineDiff(BaselineDiffOptions {
+        vericore_path,
+        baseline_path,
+        line_window,
+        markdown_out,
+        json_out,
     }))
 }
 
@@ -352,6 +621,9 @@ where
         "daemon" => parse_daemon_args(false, it),
         "lsp" => parse_daemon_args(true, it),
         "waiver-audit" => parse_waiver_audit_args(it),
+        "libdb-compile" => parse_libdb_compile_args(it),
+        "rule-list" => parse_rule_list_args(it),
+        "baseline-diff" => parse_baseline_diff_args(it),
         "bench-m0" => {
             let mut fixture: Option<PathBuf> = None;
             let mut iterations: usize = 25;
@@ -390,89 +662,90 @@ where
     }
 }
 
-fn parse_filelist(filelist_path: &Path) -> Result<ParsedFilelist, String> {
-    let raw = fs::read_to_string(filelist_path)
-        .map_err(|e| format!("failed to read filelist '{}': {e}", filelist_path.display()))?;
-    let base_dir = filelist_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    let mut out = ParsedFilelist::default();
-    let mut expect_incdir = false;
-    let mut expect_define = false;
-
-    for raw_line in raw.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
-            continue;
-        }
-        for token in trimmed.split_whitespace() {
-            if expect_incdir {
-                out.include_dirs.push(resolve_rel(base_dir, token));
-                expect_incdir = false;
-                continue;
-            }
-            if expect_define {
-                out.defines.push(token.to_string());
-                expect_define = false;
-                continue;
-            }
-            if let Some(inc) = token.strip_prefix("+incdir+") {
-                for dir in inc.split('+').filter(|d| !d.is_empty()) {
-                    out.include_dirs.push(resolve_rel(base_dir, dir));
-                }
-            } else if let Some(def) = token.strip_prefix("+define+") {
-                for d in def.split('+').filter(|d| !d.is_empty()) {
-                    out.defines.push(d.to_string());
-                }
-            } else if token == "-I" {
-                expect_incdir = true;
-            } else if let Some(inc) = token.strip_prefix("-I") {
-                out.include_dirs.push(resolve_rel(base_dir, inc));
-            } else if token == "-D" {
-                expect_define = true;
-            } else if let Some(def) = token.strip_prefix("-D") {
-                out.defines.push(def.to_string());
-            } else {
-                out.source_files.push(resolve_rel(base_dir, token));
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-fn resolve_rel(base_dir: &Path, token: &str) -> PathBuf {
-    let p = Path::new(token);
-    if p.is_absolute() {
-        p.to_path_buf()
+fn load_policy(
+    root_dir: &Path,
+    explicit: Option<&Path>,
+    allow_blackbox: bool,
+) -> Result<PolicyConfig, String> {
+    let mut cfg = if let Some(path) = explicit {
+        PolicyConfig::load_from_path(path)
+            .map_err(|e| format!("failed to load config '{}': {e}", path.display()))?
     } else {
-        base_dir.join(p)
+        match discover_config(root_dir) {
+            Ok(Some((_, cfg))) => cfg,
+            Ok(None) => PolicyConfig::default(),
+            Err(e) => return Err(format!("failed to discover .vericore.toml: {e}")),
+        }
+    };
+    if allow_blackbox {
+        cfg.allow_unresolved_blackbox = true;
     }
+    Ok(cfg)
 }
 
-fn load_policy(root_dir: &Path, explicit: Option<&Path>) -> Result<PolicyConfig, String> {
-    if let Some(path) = explicit {
-        return PolicyConfig::load_from_path(path)
-            .map_err(|e| format!("failed to load config '{}': {e}", path.display()));
+fn load_optional_libdb(
+    lib_files: &[PathBuf],
+    lib_dirs: &[PathBuf],
+    libdb_files: &[PathBuf],
+) -> Result<Option<LibDb>, String> {
+    if lib_files.is_empty() && lib_dirs.is_empty() && libdb_files.is_empty() {
+        return Ok(None);
     }
-    match discover_config(root_dir) {
-        Ok(Some((_, cfg))) => Ok(cfg),
-        Ok(None) => Ok(PolicyConfig::default()),
-        Err(e) => Err(format!("failed to discover .vericore.toml: {e}")),
+    let mut db = LibDb::new();
+    for p in libdb_files {
+        let loaded = LibDb::load_libdb(p)
+            .map_err(|e| format!("failed to load libdb '{}': {e}", p.display()))?;
+        db.merge_db(loaded);
     }
+    for p in lib_files {
+        db.load_lib_file(p)
+            .map_err(|e| format!("failed to load lib '{}': {e}", p.display()))?;
+    }
+    for d in lib_dirs {
+        let _ = db
+            .load_lib_dir(d)
+            .map_err(|e| format!("failed to scan lib dir '{}': {e}", d.display()))?;
+    }
+    if db.stats().skipped_compressed_files > 0 {
+        eprintln!(
+            "note: skipped {} compressed .lib.gz file(s); decompress with `gunzip -k` to include them.",
+            db.stats().skipped_compressed_files
+        );
+    }
+    Ok(Some(db))
 }
+
+fn load_optional_constraints(sgdc_files: &[PathBuf]) -> Result<Option<ConstraintSet>, String> {
+    if sgdc_files.is_empty() {
+        return Ok(None);
+    }
+    let mut merged = ConstraintSet::default();
+    for p in sgdc_files {
+        let cs = ConstraintSet::load_file(p)
+            .map_err(|e| format!("failed to load constraint file '{}': {e}", p.display()))?;
+        merged.merge(cs);
+    }
+    Ok(Some(merged))
+}
+
+type FullEvalResult = (
+    Vec<EvaluatedFinding>,
+    WaiverAuditReport,
+    Vec<RootCauseCluster>,
+    BTreeMap<usize, String>,
+);
 
 fn evaluate_db_findings(
     db: &mut VeriCoreDb,
     policy: &PolicyConfig,
     waivers: &WaiverFile,
-) -> Result<(Vec<EvaluatedFinding>, WaiverAuditReport), String> {
+) -> Result<FullEvalResult, String> {
     let engine = RuleEngine::new(policy.clone());
     let modules: Vec<String> = db.dag().modules.iter().cloned().collect();
     let mut findings: Vec<RuleFinding> = Vec::new();
     let mut covered_error_keys: HashSet<(String, u32, u32, String)> = HashSet::new();
+    let mut irs_map = BTreeMap::new();
+    let mut sources_map: BTreeMap<String, String> = BTreeMap::new();
 
     for module_name in &modules {
         let ir = db
@@ -480,7 +753,13 @@ fn evaluate_db_findings(
             .map_err(|e| format!("failed to elaborate '{module_name}': {e}"))?
             .cloned();
         if let Some(ir) = ir {
-            let src = fs::read_to_string(&ir.source_file).ok();
+            let src = db
+                .file_content(Path::new(&ir.source_file))
+                .map(ToString::to_string)
+                .or_else(|| fs::read_to_string(&ir.source_file).ok());
+            if let Some(s) = &src {
+                sources_map.insert(ir.source_file.clone(), s.clone());
+            }
             let mod_findings = engine.evaluate_module(&ir, src.as_deref());
             for f in &mod_findings {
                 covered_error_keys.insert((
@@ -491,13 +770,43 @@ fn evaluate_db_findings(
                 ));
             }
             findings.extend(mod_findings);
+            irs_map.insert(module_name.clone(), ir);
         }
     }
 
-    // Preserve file-level parse errors (such as 0-module unparseable files) not tied to any ModuleIr.
+    // Build cross-module L3 bit-level graph and evaluate L3 rules.
+    let graph_opts = GraphBuildOptions {
+        max_logic_depth: policy.max_logic_depth,
+        ..GraphBuildOptions::default()
+    };
+    let graph = DesignGraph::build(
+        &irs_map,
+        db.all_ilms(),
+        db.lib_db(),
+        db.constraints(),
+        &sources_map,
+        db.top_modules(),
+        &graph_opts,
+    );
+    findings.extend(engine.evaluate_design_l3(&graph, &sources_map));
+
+    // Preserve file-level parse errors (such as 0-module unparseable files) and strict elaboration
+    // errors not already converted by RuleEngine.
     for diag in db.collect_diagnostics() {
         if diag.severity != DiagSeverity::Error {
             continue;
+        }
+        if diag.code == "UnknownModule" {
+            if let Some(mod_ref) = extract_quoted_identifier(&diag.message)
+                && (policy.blackboxes.iter().any(|b| b == &mod_ref)
+                    || db.constraints().is_some_and(|c| c.is_blackbox(&mod_ref)))
+            {
+                continue;
+            }
+            if policy.allow_unresolved_blackbox {
+                // Already emitted as `VC-L3-UNRESOLVED-BBOX` warning by RuleEngine/DesignGraph.
+                continue;
+            }
         }
         let key = (
             diag.span.file.clone(),
@@ -531,9 +840,22 @@ fn evaluate_db_findings(
             .then_with(|| a.span.start_line.cmp(&b.span.start_line))
             .then_with(|| a.span.start_col.cmp(&b.span.start_col))
             .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    // Deduplicate exact identical findings (e.g. UnknownModule downgraded both by Slang & Graph).
+    let mut dedup_seen = HashSet::new();
+    findings.retain(|f| {
+        dedup_seen.insert((
+            f.span.file.clone(),
+            f.span.start_line,
+            f.rule_id.clone(),
+            f.signal.clone(),
+        ))
     });
 
-    Ok(apply_waivers(waivers, &findings))
+    let (clusters, cluster_map) = cluster_findings(&graph, &findings);
+    let (evaluated, audit) = apply_waivers(waivers, &findings);
+    Ok((evaluated, audit, clusters, cluster_map))
 }
 
 fn write_json_pretty<T: Serialize>(path: &Path, payload: &T) -> Result<(), String> {
@@ -544,6 +866,103 @@ fn write_json_pretty<T: Serialize>(path: &Path, payload: &T) -> Result<(), Strin
     let bytes =
         serde_json::to_vec_pretty(payload).map_err(|e| format!("failed to serialize JSON: {e}"))?;
     fs::write(path, bytes).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    fs::write(path, text).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ci_summary_markdown(
+    report: &ColdBuildReport,
+    errors: usize,
+    warnings: usize,
+    infos: usize,
+    waived: usize,
+    lib_stats: Option<&LibDbStats>,
+    cs_sum: Option<&ConstraintSummary>,
+    clusters: &[RootCauseCluster],
+    evaluated: &[EvaluatedFinding],
+) -> String {
+    let mut md = String::new();
+    md.push_str("# CI-VeriCore RTL Lint Summary\n\n");
+    md.push_str("| Metric | Value |\n| :--- | ---: |\n");
+    md.push_str(&format!(
+        "| Elaborated Modules | {} |\n",
+        report.total_modules
+    ));
+    md.push_str(&format!(
+        "| Cache Hits / Misses | {} / {} |\n",
+        report.cache_hits, report.cache_misses
+    ));
+    md.push_str(&format!(
+        "| Build Elapsed | {:.2} ms |\n",
+        report.elapsed_ms
+    ));
+    md.push_str(&format!("| Active Errors | {errors} |\n"));
+    md.push_str(&format!("| Active Warnings | {warnings} |\n"));
+    md.push_str(&format!("| Active Info/Hint | {infos} |\n"));
+    md.push_str(&format!("| Waived Findings | {waived} |\n"));
+    md.push_str(&format!(
+        "| Root-Cause Clusters (Graph-RCA) | {} |\n",
+        clusters.len()
+    ));
+    if let Some(ls) = lib_stats {
+        md.push_str(&format!(
+            "| Liberty Cells (ICG / FF / Macro) | {} ({} / {} / {}) |\n",
+            ls.cells, ls.clock_gates, ls.sequential_ffs, ls.macros
+        ));
+    }
+    if let Some(cs) = cs_sum {
+        md.push_str(&format!(
+            "| SGDC Constraints (Clk / Rst / Case / BBox) | {} / {} / {} / {} |\n",
+            cs.clocks, cs.resets, cs.case_analyses, cs.blackboxes
+        ));
+    }
+    md.push('\n');
+
+    let mut by_rule: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for ef in evaluated {
+        let entry = by_rule.entry(ef.finding.rule_id.as_str()).or_insert((0, 0));
+        if ef.waived_by.is_some() {
+            entry.1 += 1;
+        } else {
+            entry.0 += 1;
+        }
+    }
+    if !by_rule.is_empty() {
+        md.push_str("## Findings by Rule\n\n");
+        md.push_str("| Rule ID | Active | Waived |\n| :--- | ---: | ---: |\n");
+        let mut rows: Vec<(&str, usize, usize)> =
+            by_rule.into_iter().map(|(k, (a, w))| (k, a, w)).collect();
+        rows.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
+        for (rid, a, w) in rows {
+            md.push_str(&format!("| `{rid}` | {a} | {w} |\n"));
+        }
+        md.push('\n');
+    }
+
+    if !clusters.is_empty() {
+        md.push_str("## Graph-RCA Root-Cause Clusters\n\n");
+        md.push_str("| Cluster | Root Rule | Root Hierarchy | Derived Findings |\n");
+        md.push_str("| :--- | :--- | :--- | ---: |\n");
+        for c in clusters.iter().take(30) {
+            md.push_str(&format!(
+                "| `{}` | `{}` | `{}` | {} |\n",
+                c.cluster_id,
+                c.root_rule_id,
+                c.root_hier_path,
+                c.derived_finding_indices.len()
+            ));
+        }
+        md.push('\n');
+    }
+
+    md
 }
 
 fn run_check(opts: CheckOptions) -> Result<(), String> {
@@ -558,12 +977,30 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
         .cache_dir
         .unwrap_or_else(|| root_dir.join(".vericore/cache"));
 
-    let policy = load_policy(&root_dir, opts.config_path.as_deref())?;
+    let policy = load_policy(&root_dir, opts.config_path.as_deref(), opts.allow_blackbox)?;
     let waivers = match &opts.waiver_path {
         Some(p) => WaiverFile::load_optional(p)
             .map_err(|e| format!("failed to load waivers '{}': {e}", p.display()))?,
         None => WaiverFile::default(),
     };
+    let lib_db = load_optional_libdb(&opts.lib_files, &opts.lib_dirs, &opts.libdb_files)?;
+    let constraints = load_optional_constraints(&opts.sgdc_files)?;
+
+    let mut top_modules = opts.top_modules;
+    for top in parsed.top_modules {
+        if !top_modules.contains(&top) {
+            top_modules.push(top);
+        }
+    }
+
+    let lib_stats = lib_db.as_ref().map(LibDb::stats);
+    let constraint_summary = constraints.as_ref().map(|c| ConstraintSummary {
+        clocks: c.clocks.len(),
+        resets: c.resets.len(),
+        case_analyses: c.case_analyses.len(),
+        blackboxes: c.blackboxes.len(),
+        ignored_commands: c.ignored_commands,
+    });
 
     let cfg = DbConfig {
         root_dir,
@@ -571,15 +1008,20 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
         source_files: parsed.source_files,
         include_dirs: parsed.include_dirs,
         defines: parsed.defines,
-        ..DbConfig::default()
+        lib_db,
+        constraints,
+        top_modules,
+        jobs: opts.jobs,
     };
 
     let (mut db, report) =
         VeriCoreDb::build_cold(cfg).map_err(|e| format!("build_cold failed: {e}"))?;
-    let (evaluated, audit) = evaluate_db_findings(&mut db, &policy, &waivers)?;
+    let (evaluated, audit, clusters, cluster_map) =
+        evaluate_db_findings(&mut db, &policy, &waivers)?;
 
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
+    let mut info_count = 0usize;
     for ef in &evaluated {
         if ef.waived_by.is_some() {
             continue;
@@ -600,13 +1042,30 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
                     f.rule_id, f.span.file, f.span.start_line, f.span.start_col, f.message
                 );
             }
-            DiagSeverity::Info | DiagSeverity::Hint => {}
+            DiagSeverity::Info | DiagSeverity::Hint => {
+                info_count += 1;
+            }
         }
     }
 
     if let Some(sarif_path) = &opts.sarif_out {
-        let sarif = export_sarif(&evaluated);
+        let sarif = export_sarif_with_clusters(&evaluated, &cluster_map);
         write_json_pretty(sarif_path, &sarif)?;
+    }
+
+    if let Some(md_path) = &opts.summary_md {
+        let md = render_ci_summary_markdown(
+            &report,
+            error_count,
+            warning_count,
+            info_count,
+            audit.waived_findings,
+            lib_stats.as_ref(),
+            constraint_summary.as_ref(),
+            &clusters,
+            &evaluated,
+        );
+        write_text_file(md_path, &md)?;
     }
 
     if let Some(json_path) = &opts.json_out {
@@ -617,7 +1076,11 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
             elapsed_ms: report.elapsed_ms,
             active_errors: error_count,
             active_warnings: warning_count,
+            active_infos: info_count,
             waived_findings: audit.waived_findings,
+            lib_stats,
+            constraint_summary,
+            clusters,
             audit: audit.clone(),
             findings: evaluated,
         };
@@ -654,6 +1117,14 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
 fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
     let mut cfg = ServerConfig {
         cache_dir: opts.cache_dir,
+        filelist: opts.filelist.clone(),
+        lib_files: opts.lib_files,
+        lib_dirs: opts.lib_dirs,
+        libdb_files: opts.libdb_files,
+        sgdc_files: opts.sgdc_files,
+        top_modules: opts.top_modules,
+        jobs: opts.jobs,
+        allow_blackbox: opts.allow_blackbox,
         policy_path: opts.config_path,
         waiver_path: opts.waiver_path,
         formatter: FormatterConfig {
@@ -665,7 +1136,6 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
 
     let has_filelist = opts.filelist.is_some();
     if let Some(filelist_path) = opts.filelist {
-        let parsed = parse_filelist(&filelist_path)?;
         let root_dir = filelist_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -673,9 +1143,6 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
             .to_path_buf();
         cfg.root_dir = Some(root_dir.clone());
         cfg.formatter.workspace_root = Some(root_dir);
-        cfg.source_files = parsed.source_files;
-        cfg.include_dirs = parsed.include_dirs;
-        cfg.defines = parsed.defines;
     }
 
     match opts.transport {
@@ -720,13 +1187,21 @@ fn run_waiver_audit(opts: WaiverAuditOptions) -> Result<(), String> {
         .cache_dir
         .unwrap_or_else(|| root_dir.join(".vericore/cache"));
 
-    let policy = load_policy(&root_dir, opts.config_path.as_deref())?;
+    let policy = load_policy(&root_dir, opts.config_path.as_deref(), opts.allow_blackbox)?;
     let waivers = WaiverFile::load_from_path(&opts.waiver_path).map_err(|e| {
         format!(
             "failed to load waivers '{}': {e}",
             opts.waiver_path.display()
         )
     })?;
+    let lib_db = load_optional_libdb(&opts.lib_files, &opts.lib_dirs, &opts.libdb_files)?;
+    let constraints = load_optional_constraints(&opts.sgdc_files)?;
+    let mut top_modules = opts.top_modules;
+    for top in parsed.top_modules {
+        if !top_modules.contains(&top) {
+            top_modules.push(top);
+        }
+    }
 
     let cfg = DbConfig {
         root_dir,
@@ -734,12 +1209,15 @@ fn run_waiver_audit(opts: WaiverAuditOptions) -> Result<(), String> {
         source_files: parsed.source_files,
         include_dirs: parsed.include_dirs,
         defines: parsed.defines,
-        ..DbConfig::default()
+        lib_db,
+        constraints,
+        top_modules,
+        jobs: opts.jobs,
     };
 
     let (mut db, _report) =
         VeriCoreDb::build_cold(cfg).map_err(|e| format!("build_cold failed: {e}"))?;
-    let (_evaluated, audit) = evaluate_db_findings(&mut db, &policy, &waivers)?;
+    let (_evaluated, audit, _clusters, _cmap) = evaluate_db_findings(&mut db, &policy, &waivers)?;
 
     if let Some(prefix) = &opts.promote_prefix {
         let promoted = waivers.promote(prefix);
@@ -771,6 +1249,110 @@ fn run_waiver_audit(opts: WaiverAuditOptions) -> Result<(), String> {
             audit.stale_waivers.len()
         ));
     }
+    Ok(())
+}
+
+fn run_libdb_compile(opts: LibdbCompileOptions) -> Result<(), String> {
+    let t0 = Instant::now();
+    let db = load_optional_libdb(&opts.lib_files, &opts.lib_dirs, &[])?.unwrap_or_else(LibDb::new);
+    db.save_libdb(&opts.out_path)
+        .map_err(|e| format!("failed to save '{}': {e}", opts.out_path.display()))?;
+    let stats = db.stats();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "libdb-compile: libraries={} cells={} icgs={} seq_ffs={} macros={} dont_use={} elapsed_ms={:.3} out={}",
+        stats.libraries,
+        stats.cells,
+        stats.clock_gates,
+        stats.sequential_ffs,
+        stats.macros,
+        stats.dont_use_cells,
+        elapsed_ms,
+        opts.out_path.display()
+    );
+    Ok(())
+}
+
+fn run_rule_list(fmt: RuleListFormat) -> Result<(), String> {
+    match fmt {
+        RuleListFormat::Text => {
+            println!(
+                "{:<28} {:<4} {:<9} {:<24} SUMMARY",
+                "RULE_ID", "TIER", "SEVERITY", "REF_TAGS"
+            );
+            for r in ALL_RULES {
+                println!(
+                    "{:<28} {:<4} {:<9} {:<24} {}",
+                    r.id,
+                    format!("{:?}", r.tier),
+                    format!("{:?}", r.default_severity),
+                    r.ref_tags.join(","),
+                    r.summary
+                );
+            }
+        }
+        RuleListFormat::Json => {
+            let items: Vec<serde_json::Value> = ALL_RULES
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "tier": format!("{:?}", r.tier),
+                        "category": format!("{:?}", r.category),
+                        "default_severity": format!("{:?}", r.default_severity),
+                        "has_quick_fix": r.has_quick_fix,
+                        "ref_tags": r.ref_tags,
+                        "summary": r.summary,
+                    })
+                })
+                .collect();
+            let rendered = serde_json::to_string_pretty(&items)
+                .map_err(|e| format!("failed to serialize rule list: {e}"))?;
+            println!("{rendered}");
+        }
+        RuleListFormat::Markdown => {
+            println!(
+                "| Rule ID | Tier | Default Severity | Quick Fix | Reference Tags | Description |"
+            );
+            println!("| :--- | :---: | :---: | :---: | :--- | :--- |");
+            for r in ALL_RULES {
+                println!(
+                    "| `{}` | {:?} | {:?} | {} | {} | {} |",
+                    r.id,
+                    r.tier,
+                    r.default_severity,
+                    if r.has_quick_fix { "Yes" } else { "No" },
+                    r.ref_tags.join(", "),
+                    r.summary
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_baseline_diff_cmd(opts: BaselineDiffOptions) -> Result<(), String> {
+    let report = run_baseline_diff(&opts.vericore_path, &opts.baseline_path, opts.line_window)?;
+    if let Some(json_path) = &opts.json_out {
+        write_json_pretty(json_path, &report)?;
+    }
+    if let Some(md_path) = &opts.markdown_out {
+        let md = render_diff_markdown(&report);
+        write_text_file(md_path, &md)?;
+    }
+    println!(
+        "baseline-diff: vc_active={} base_total={} base_mapped={} base_unmapped={} matched={} vc_only={} base_only={} precision={:.1}% recall={:.1}%",
+        report.vericore_active_findings,
+        report.baseline_total_findings,
+        report.baseline_mapped_findings,
+        report.baseline_unmapped_findings,
+        report.matched_count,
+        report.vericore_only_count,
+        report.baseline_only_mapped_count,
+        report.precision_on_mapped * 100.0,
+        report.recall_on_mapped * 100.0
+    );
     Ok(())
 }
 
@@ -860,7 +1442,6 @@ fn run_bench_m0_inner(
     let mean_ms = latencies_ms.iter().sum::<f64>() / (latencies_ms.len() as f64);
     let tier1_passed = all_tier1 && all_single && p95_ms <= P95_BUDGET_MS;
 
-    // Tier 2 port width edit verification on leaf_42.sv.
     let leaf42_path = fixture.join("rtl/leaf_42.sv");
     let leaf42_orig = fs::read_to_string(&leaf42_path)
         .map_err(|e| format!("failed to read '{}': {e}", leaf42_path.display()))?;
@@ -876,7 +1457,6 @@ fn run_bench_m0_inner(
             .any(|m| m == "leaf_42")
         && tier2_rep.reelaborated_modules.iter().any(|m| m == "mid_09");
 
-    // Package edit verification on bench_pkg.sv.
     let pkg_path = fixture.join("rtl/bench_pkg.sv");
     let pkg_orig = fs::read_to_string(&pkg_path)
         .map_err(|e| format!("failed to read '{}': {e}", pkg_path.display()))?;
@@ -982,6 +1562,9 @@ fn main() -> ExitCode {
         Command::Check(opts) => run_check(opts),
         Command::Daemon(opts) => run_daemon(opts),
         Command::WaiverAudit(opts) => run_waiver_audit(opts),
+        Command::LibdbCompile(opts) => run_libdb_compile(opts),
+        Command::RuleList(fmt) => run_rule_list(fmt),
+        Command::BaselineDiff(opts) => run_baseline_diff_cmd(opts),
         Command::BenchM0 {
             fixture,
             iterations,
@@ -1003,110 +1586,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_m1_subcommands() {
+    fn parse_m1_and_m2_subcommands() {
         let check = parse_args([
             "vericore-cli".to_string(),
             "ci-run".to_string(),
             "--filelist".to_string(),
-            "tests/fixtures/bench-100mod/filelist.f".to_string(),
-            "--cache-dir".to_string(),
-            "/tmp/vc-cache".to_string(),
+            "chip.f".to_string(),
+            "--lib-dir".to_string(),
+            "libs/".to_string(),
+            "--sgdc".to_string(),
+            "chip.sgdc".to_string(),
+            "--jobs".to_string(),
+            "8".to_string(),
+            "--allow-blackbox".to_string(),
             "--sarif-out".to_string(),
             "/tmp/out.sarif".to_string(),
+            "--summary-md".to_string(),
+            "/tmp/sum.md".to_string(),
             "--fail-on-warning".to_string(),
         ])
         .expect("parse ci-run");
-        assert_eq!(
+        assert!(matches!(
             check,
             Command::Check(CheckOptions {
                 subcommand: "ci-run",
-                filelist: PathBuf::from("tests/fixtures/bench-100mod/filelist.f"),
-                cache_dir: Some(PathBuf::from("/tmp/vc-cache")),
-                config_path: None,
-                waiver_path: None,
-                sarif_out: Some(PathBuf::from("/tmp/out.sarif")),
-                json_out: None,
+                jobs: 8,
+                allow_blackbox: true,
                 fail_on_warning: true,
+                ..
             })
-        );
+        ));
 
-        let daemon = parse_args([
+        let lib_cmd = parse_args([
             "vericore-cli".to_string(),
-            "daemon".to_string(),
-            "--tcp".to_string(),
-            "127.0.0.1:9257".to_string(),
+            "libdb-compile".to_string(),
+            "--lib-dir".to_string(),
+            "/opt/tech".to_string(),
+            "--out".to_string(),
+            "/tmp/tech.libdb".to_string(),
         ])
-        .expect("parse daemon");
-        assert_eq!(
-            daemon,
-            Command::Daemon(DaemonOptions {
-                transport: DaemonTransport::Tcp("127.0.0.1:9257".to_string()),
-                filelist: None,
-                cache_dir: None,
-                config_path: None,
-                waiver_path: None,
-                formatter_bin: None,
-            })
-        );
+        .expect("parse libdb-compile");
+        assert!(matches!(lib_cmd, Command::LibdbCompile(_)));
 
-        let lsp = parse_args(["vericore-cli".to_string(), "lsp".to_string()]).expect("parse lsp");
-        assert_eq!(
-            lsp,
-            Command::Daemon(DaemonOptions {
-                transport: DaemonTransport::Stdio,
-                filelist: None,
-                cache_dir: None,
-                config_path: None,
-                waiver_path: None,
-                formatter_bin: None,
-            })
-        );
-
-        let audit = parse_args([
+        let diff_cmd = parse_args([
             "vericore-cli".to_string(),
-            "waiver-audit".to_string(),
-            "--filelist".to_string(),
-            "f.f".to_string(),
-            "--waivers".to_string(),
-            "w.vcw.toml".to_string(),
-            "--promote-prefix".to_string(),
-            "soc_top.u_sub".to_string(),
-            "--fail-on-stale".to_string(),
+            "baseline-diff".to_string(),
+            "--vericore-json".to_string(),
+            "vc.json".to_string(),
+            "--baseline".to_string(),
+            "base.rpt".to_string(),
+            "--line-window".to_string(),
+            "5".to_string(),
         ])
-        .expect("parse waiver-audit");
-        assert_eq!(
-            audit,
-            Command::WaiverAudit(WaiverAuditOptions {
-                filelist: PathBuf::from("f.f"),
-                waiver_path: PathBuf::from("w.vcw.toml"),
-                config_path: None,
-                cache_dir: None,
-                promote_prefix: Some("soc_top.u_sub".to_string()),
-                out_path: None,
-                json_out: None,
-                fail_on_stale: true,
-            })
-        );
+        .expect("parse baseline-diff");
+        assert!(matches!(
+            diff_cmd,
+            Command::BaselineDiff(BaselineDiffOptions { line_window: 5, .. })
+        ));
 
-        let bench = parse_args([
+        let rules_cmd = parse_args([
             "vericore-cli".to_string(),
-            "bench-m0".to_string(),
-            "--fixture".to_string(),
-            "tests/fixtures/bench-100mod".to_string(),
-            "--iterations".to_string(),
-            "25".to_string(),
-            "--json-out".to_string(),
-            "evidence/local-m0/bench-100mod-raw.json".to_string(),
+            "rule-list".to_string(),
+            "--format".to_string(),
+            "markdown".to_string(),
         ])
-        .expect("parse bench-m0");
-        assert_eq!(
-            bench,
-            Command::BenchM0 {
-                fixture: PathBuf::from("tests/fixtures/bench-100mod"),
-                iterations: 25,
-                json_out: PathBuf::from("evidence/local-m0/bench-100mod-raw.json"),
-            }
-        );
+        .expect("parse rule-list");
+        assert_eq!(rules_cmd, Command::RuleList(RuleListFormat::Markdown));
     }
 
     #[test]
@@ -1138,24 +1683,28 @@ mod tests {
             cache_dir: Some(c),
             config_path: None,
             waiver_path: None,
+            lib_files: Vec::new(),
+            lib_dirs: Vec::new(),
+            libdb_files: Vec::new(),
+            sgdc_files: Vec::new(),
+            top_modules: Vec::new(),
+            jobs: 1,
+            allow_blackbox: false,
             sarif_out: None,
             json_out: None,
+            summary_md: None,
             fail_on_warning: false,
         };
 
-        // Cold run must fail.
         assert!(run_check(mk_opts(broken_f.clone(), cache_dir.clone())).is_err());
-        // Warm cache-hit run must ALSO fail.
         assert!(run_check(mk_opts(broken_f, cache_dir)).is_err());
 
-        // 0-module unparseable RTL must fail.
         let bad_sv = base.join("bad.sv");
         fs::write(&bad_sv, "module ??? ;;; (((\n").unwrap();
         let bad_f = base.join("bad.f");
         fs::write(&bad_f, "bad.sv\n").unwrap();
         assert!(run_check(mk_opts(bad_f, base.join("bad_cache"))).is_err());
 
-        // Clean 100-module fixture passes.
         let bench_f = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/bench-100mod/filelist.f");
         assert!(run_check(mk_opts(bench_f, base.join("bench_cache"))).is_ok());

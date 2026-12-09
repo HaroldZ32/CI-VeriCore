@@ -360,10 +360,14 @@ dependencies = [
  "serde",
  "serde_json",
  "vericore-db",
+ "vericore-graph",
  "vericore-ir",
+ "vericore-libdb",
  "vericore-lsp",
+ "vericore-rca",
  "vericore-rpc",
  "vericore-rules",
+ "vericore-sgdc",
  "vericore-waiver",
 ]
 
@@ -447,9 +451,13 @@ dependencies = [
  "serde_json",
  "thiserror",
  "vericore-db",
+ "vericore-graph",
  "vericore-ir",
+ "vericore-libdb",
  "vericore-lsp",
+ "vericore-rca",
  "vericore-rules",
+ "vericore-sgdc",
  "vericore-waiver",
 ]
 
