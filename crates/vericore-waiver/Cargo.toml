@@ -5,5 +5,15 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+vericore-rules = { version = "0.1.0", path = "../vericore-rules" }
+
+[dev-dependencies]
+vericore-slang-bridge = { version = "0.1.0", path = "../vericore-slang-bridge" }
+
 [lints]
 workspace = true

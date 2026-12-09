@@ -437,6 +437,14 @@ dependencies = [
 [[package]]
 name = "vericore-waiver"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "toml",
+ "vericore-ir",
+ "vericore-rules",
+ "vericore-slang-bridge",
+]
 
 [[package]]
 name = "winapi-util"
