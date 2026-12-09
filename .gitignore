@@ -1,0 +1,29 @@
+# Local-only planning, design drafts, and private research evidence (never public)
+.internal/
+.planning/
+
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# C++ / CMake / Ninja / clangd build artifacts
+/build/
+compile_commands.json
+.cache/
+
+# Local CI-VeriCore runtime caches & scratch
+.vericore/
+*.libdb
+
+# Local unreviewed verification runs & benchmark logs
+evidence/local-*/
+*.log
+*.vcd
+*.fst
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
