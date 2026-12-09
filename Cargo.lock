@@ -387,6 +387,14 @@ version = "0.1.0"
 [[package]]
 name = "vericore-graph"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vericore-ir",
+ "vericore-libdb",
+ "vericore-sgdc",
+ "vericore-slang-bridge",
+]
 
 [[package]]
 name = "vericore-ir"
@@ -422,6 +430,14 @@ dependencies = [
 [[package]]
 name = "vericore-rca"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vericore-graph",
+ "vericore-ir",
+ "vericore-rules",
+ "vericore-slang-bridge",
+]
 
 [[package]]
 name = "vericore-rpc"
@@ -445,7 +461,10 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+ "vericore-graph",
  "vericore-ir",
+ "vericore-libdb",
+ "vericore-sgdc",
  "vericore-slang-bridge",
 ]
 

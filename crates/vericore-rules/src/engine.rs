@@ -4,9 +4,12 @@
 use crate::catalog::lookup_rule;
 use crate::config::PolicyConfig;
 use crate::finding::{RuleFinding, compute_ast_fingerprint};
+use crate::l2_extra::evaluate_m2_l2_rules;
+use crate::l3_eval::evaluate_design_l3;
 use crate::slang_map::map_slang_diagnostic;
 use crate::sv_scan::{scan_file_l1, scan_module_procedural_and_ports};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use vericore_graph::DesignGraph;
 use vericore_ir::{HierPath, ModuleIr, SymbolKind};
 
 /// Configurable lint rule engine for L1 and L2 checks.
@@ -55,7 +58,7 @@ impl RuleEngine {
         // 2. ModuleIr semantic naming convention checks (`VC-L1-NAMING-CONVENTION`).
         self.check_naming_conventions(ir, &source_lines, &mut findings);
 
-        // 3. Source-backed L1 lexical/style + L2 procedural/case/positional-port rules.
+        // 3. Source-backed L1 lexical/style + L2 procedural/case/positional-port + M2 X-prop rules.
         if let Some(src) = source {
             findings.extend(scan_file_l1(
                 &ir.source_file,
@@ -65,7 +68,20 @@ impl RuleEngine {
             ));
             findings.extend(scan_module_procedural_and_ports(ir, src, &self.policy));
         }
+        evaluate_m2_l2_rules(ir, source, &self.policy, &mut findings);
 
+        dedup_and_sort(&mut findings);
+        findings
+    }
+
+    /// Evaluates all enabled L3 structural rules against a built [`DesignGraph`].
+    #[must_use]
+    pub fn evaluate_design_l3(
+        &self,
+        graph: &DesignGraph,
+        sources: &BTreeMap<String, String>,
+    ) -> Vec<RuleFinding> {
+        let mut findings = evaluate_design_l3(graph, &self.policy, sources);
         dedup_and_sort(&mut findings);
         findings
     }

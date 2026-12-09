@@ -65,6 +65,9 @@ pub fn map_slang_code_to_rule_id(code: &str) -> Option<&'static str> {
         // Group D: Synthesizability & Language Hygiene
         "ImplicitNet" | "ImplicitNetPortNoDefault" => Some("VC-L1-IMPLICIT-NET"),
         "UnnamedGenerate" => Some("VC-L1-UNNAMED-GENERATE"),
+
+        // Group G: X-Propagation & Casez Hygiene
+        "CasezWithX" => Some("VC-L2-CASEZ-WITH-X"),
         _ => None,
     }
 }
@@ -78,6 +81,49 @@ pub fn map_slang_diagnostic(
     source_lines: &[&str],
     policy: &PolicyConfig,
 ) -> Option<RuleFinding> {
+    if diag.code == "UnknownModule" {
+        if let Some(mod_ref) = extract_quoted_identifier(&diag.message)
+            && policy.blackboxes.iter().any(|b| b == &mod_ref)
+        {
+            return None;
+        }
+        if policy.allow_unresolved_blackbox {
+            let meta = lookup_rule("VC-L3-UNRESOLVED-BBOX")?;
+            if !policy.is_rule_enabled(meta) {
+                return None;
+            }
+            let target = extract_quoted_identifier(&diag.message);
+            let hier_path = diag.hier_path.clone().unwrap_or_else(|| {
+                let base = HierPath::new(module_name);
+                if let Some(t) = &target {
+                    base.join(t)
+                } else {
+                    base
+                }
+            });
+            let line_snippet = source_lines
+                .get(diag.span.start_line.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or(&diag.message);
+            let ast_fingerprint =
+                compute_ast_fingerprint(meta.id, module_name, target.as_deref(), line_snippet);
+            return Some(RuleFinding {
+                rule_id: meta.id.to_string(),
+                rule_name: meta.name.to_string(),
+                tier: meta.tier,
+                severity: policy.effective_severity(meta),
+                message: diag.message.clone(),
+                span: diag.span.clone(),
+                hier_path,
+                signal: target,
+                ast_fingerprint,
+                ref_tags: meta.ref_tags.iter().map(|s| (*s).to_string()).collect(),
+                quick_fix: None,
+            });
+        }
+        return None;
+    }
+
     let rule_id = map_slang_code_to_rule_id(&diag.code)?;
     let meta: &RuleMetadata = lookup_rule(rule_id)?;
     if !policy.is_rule_enabled(meta) {

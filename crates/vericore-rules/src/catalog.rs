@@ -1,4 +1,4 @@
-//! Static catalog of the 40 core L1/L2 RTL lint rules for CI-VeriCore.
+//! Static catalog of the 60 core L1/L2/L3 RTL lint rules for CI-VeriCore.
 
 use serde::{Deserialize, Serialize};
 use vericore_ir::DiagSeverity;
@@ -10,6 +10,8 @@ pub enum RuleTier {
     L1,
     /// Elaborated semantic / type / DFA / procedural check (runs at Tier 1/2).
     L2,
+    /// Cross-module bit-level graph, Liberty `.lib`, SGDC, and clock/reset hygiene check.
+    L3,
 }
 
 /// High-level functional category of a lint rule.
@@ -19,6 +21,9 @@ pub enum RuleCategory {
     ProceduralCase,
     ConnectivityDrivers,
     SynthesisStyle,
+    HierarchyNetlist,
+    ClockResetHygiene,
+    XPropConsistency,
 }
 
 /// Immutable descriptor for a built-in lint rule.
@@ -440,6 +445,209 @@ pub const ALL_RULES: &[RuleMetadata] = &[
         ref_tags: &["STARC05-3.1.3.1"],
         has_quick_fix: true,
     },
+    // --- Group E: Cross-Module Bit-Level Graph, Netlist & Liberty L3 (7 rules) ---
+    RuleMetadata {
+        id: "VC-L3-COMB-LOOP",
+        name: "comb-loop",
+        tier: RuleTier::L3,
+        category: RuleCategory::HierarchyNetlist,
+        default_severity: DiagSeverity::Error,
+        summary: "Bit-accurate combinational feedback loop detected within or across module boundaries.",
+        ref_tags: &["CombLoop", "UNOPTFLAT"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-HIER-MULTI-DRIVEN",
+        name: "hier-multi-driven",
+        tier: RuleTier::L3,
+        category: RuleCategory::HierarchyNetlist,
+        default_severity: DiagSeverity::Error,
+        summary: "Net bit-slice is driven by multiple conflicting drivers across module/instance boundaries.",
+        ref_tags: &["W415", "MultiDrivenNet"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-UNDRIVEN-IN-TERM",
+        name: "undriven-in-term",
+        tier: RuleTier::L3,
+        category: RuleCategory::HierarchyNetlist,
+        default_severity: DiagSeverity::Warning,
+        summary: "Child module or Liberty cell input terminal is connected to an undriven signal.",
+        ref_tags: &["UndrivenInTerm-ML", "UndrivenInTerm"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-UNLOADED-OUT-TERM",
+        name: "unloaded-out-term",
+        tier: RuleTier::L3,
+        category: RuleCategory::HierarchyNetlist,
+        default_severity: DiagSeverity::Warning,
+        summary: "Child module or Liberty cell output terminal drives an internal net with zero loads.",
+        ref_tags: &["UnloadedOutTerm-ML", "UnloadedOutTerm"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-UNRESOLVED-BBOX",
+        name: "unresolved-blackbox",
+        tier: RuleTier::L3,
+        category: RuleCategory::HierarchyNetlist,
+        default_severity: DiagSeverity::Warning,
+        summary: "Instantiated module is absent from RTL sources, Liberty cell libraries, and SGDC blackboxes.",
+        ref_tags: &["ErrorAnalyzeBBox", "W241"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-LIB-DONT-USE",
+        name: "lib-dont-use-cell",
+        tier: RuleTier::L3,
+        category: RuleCategory::HierarchyNetlist,
+        default_severity: DiagSeverity::Warning,
+        summary: "Design instantiates a Liberty technology cell marked 'dont_use : true'.",
+        ref_tags: &["DontUseCell"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-LOGIC-DEPTH",
+        name: "comb-logic-depth",
+        tier: RuleTier::L3,
+        category: RuleCategory::HierarchyNetlist,
+        default_severity: DiagSeverity::Info,
+        summary: "Combinational dependency cone exceeds the configured logic-depth budget.",
+        ref_tags: &["LogicDepth", "LogicLevels"],
+        has_quick_fix: false,
+    },
+    // --- Group F: Clock & Reset Structural Hygiene L3 (7 rules) ---
+    RuleMetadata {
+        id: "VC-L3-CLK-AS-DATA",
+        name: "clock-as-data",
+        tier: RuleTier::L3,
+        category: RuleCategory::ClockResetHygiene,
+        default_severity: DiagSeverity::Warning,
+        summary: "Clock signal is sampled or combined as a non-clock data input.",
+        ref_tags: &["ClockAsData", "W402b"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-RST-AS-DATA",
+        name: "reset-as-data",
+        tier: RuleTier::L3,
+        category: RuleCategory::ClockResetHygiene,
+        default_severity: DiagSeverity::Warning,
+        summary: "Asynchronous reset signal is mixed into regular combinational data logic.",
+        ref_tags: &["ResetAsData"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-GATED-CLK-NON-ICG",
+        name: "gated-clock-non-icg",
+        tier: RuleTier::L3,
+        category: RuleCategory::ClockResetHygiene,
+        default_severity: DiagSeverity::Warning,
+        summary: "Clock net is gated with RTL combinational logic instead of an approved Liberty ICG cell.",
+        ref_tags: &["GatedClock", "STARC05-1.4.1.1"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-RIPPLE-CLK",
+        name: "ripple-clock",
+        tier: RuleTier::L3,
+        category: RuleCategory::ClockResetHygiene,
+        default_severity: DiagSeverity::Warning,
+        summary: "Sequential register output directly drives a downstream clock pin without SGDC declaration.",
+        ref_tags: &["RippleClock", "STARC05-1.3.1.3"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-RST-COMB-GLITCH",
+        name: "reset-comb-glitch",
+        tier: RuleTier::L3,
+        category: RuleCategory::ClockResetHygiene,
+        default_severity: DiagSeverity::Warning,
+        summary: "Asynchronous reset input is driven by multi-input combinational logic susceptible to glitches.",
+        ref_tags: &["W402a", "AsyncResetGlitch"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-FLOP-NO-RESET",
+        name: "flop-without-reset",
+        tier: RuleTier::L3,
+        category: RuleCategory::ClockResetHygiene,
+        default_severity: DiagSeverity::Info,
+        summary: "Sequential flip-flop lacks an asynchronous or synchronous reset path.",
+        ref_tags: &["FlopWithoutReset", "Ar_unsync01"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L3-MIXED-RST-POLARITY",
+        name: "mixed-reset-polarity",
+        tier: RuleTier::L3,
+        category: RuleCategory::ClockResetHygiene,
+        default_severity: DiagSeverity::Warning,
+        summary: "Same reset signal is used with both active-high and active-low edge sensitivity.",
+        ref_tags: &["STARC05-1.3.1.2", "ResetPolarity"],
+        has_quick_fix: false,
+    },
+    // --- Group G: X-Propagation, Constant Flops & Pre/Post-Synth Consistency (6 rules) ---
+    RuleMetadata {
+        id: "VC-L3-CONST-FLOP",
+        name: "const-flop",
+        tier: RuleTier::L3,
+        category: RuleCategory::XPropConsistency,
+        default_severity: DiagSeverity::Warning,
+        summary: "Sequential register data input resolves to a constant value across hierarchy.",
+        ref_tags: &["FlopDataConstant", "FlopEConst"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L2-SYNTH-OFF-PRAGMA",
+        name: "synth-off-pragma",
+        tier: RuleTier::L2,
+        category: RuleCategory::XPropConsistency,
+        default_severity: DiagSeverity::Warning,
+        summary: "Synthesis directive (translate_off / full_case / parallel_case) risks pre/post-synthesis mismatch.",
+        ref_tags: &["SynthOff", "W468", "SynthesisPragma"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L2-CASEZ-WITH-X",
+        name: "casez-with-x",
+        tier: RuleTier::L2,
+        category: RuleCategory::XPropConsistency,
+        default_severity: DiagSeverity::Warning,
+        summary: "casez branch literal contains explicit 'x' instead of '?' or 'z'.",
+        ref_tags: &["W193", "CasezWithX"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L2-TWO-STATE-PORT",
+        name: "two-state-boundary-port",
+        tier: RuleTier::L2,
+        category: RuleCategory::XPropConsistency,
+        default_severity: DiagSeverity::Info,
+        summary: "Module boundary port uses a 2-state type (bit/int/byte) that silently swallows X/Z values.",
+        ref_tags: &["TwoStatePort", "XOptimism"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L2-X-COMPARISON",
+        name: "x-equality-comparison",
+        tier: RuleTier::L2,
+        category: RuleCategory::XPropConsistency,
+        default_severity: DiagSeverity::Warning,
+        summary: "Logical equality ('==' / '!=') against an explicit 'x'/'z' literal always evaluates to X.",
+        ref_tags: &["W467", "XComparison"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L2-SENSITIVITY-LIST",
+        name: "incomplete-sensitivity-list",
+        tier: RuleTier::L2,
+        category: RuleCategory::XPropConsistency,
+        default_severity: DiagSeverity::Warning,
+        summary: "Explicit combinational sensitivity list 'always @(...)' omits a signal read in the block body.",
+        ref_tags: &["W122", "W456"],
+        has_quick_fix: false,
+    },
 ];
 
 /// Looks up built-in rule metadata by canonical rule ID (e.g., `"VC-L2-INFER-LATCH"`).
@@ -454,12 +662,12 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn catalog_contains_40_unique_rules() {
-        assert_eq!(ALL_RULES.len(), 40);
+    fn catalog_contains_60_unique_rules() {
+        assert_eq!(ALL_RULES.len(), 60);
         let ids: HashSet<&str> = ALL_RULES.iter().map(|r| r.id).collect();
         let names: HashSet<&str> = ALL_RULES.iter().map(|r| r.name).collect();
-        assert_eq!(ids.len(), 40);
-        assert_eq!(names.len(), 40);
+        assert_eq!(ids.len(), 60);
+        assert_eq!(names.len(), 60);
         for rule in ALL_RULES {
             assert!(lookup_rule(rule.id).is_some());
         }

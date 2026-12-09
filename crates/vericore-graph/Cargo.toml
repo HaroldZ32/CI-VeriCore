@@ -7,3 +7,13 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+vericore-libdb = { version = "0.1.0", path = "../vericore-libdb" }
+vericore-sgdc = { version = "0.1.0", path = "../vericore-sgdc" }
+
+[dev-dependencies]
+vericore-slang-bridge = { version = "0.1.0", path = "../vericore-slang-bridge" }
