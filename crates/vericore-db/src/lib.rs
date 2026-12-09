@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
-use vericore_ir::{LINT_ILM_SCHEMA_VERSION, LintIlm, ModuleIr, fnv1a_64};
+use vericore_ir::{Diagnostic, LINT_ILM_SCHEMA_VERSION, LintIlm, ModuleIr, fnv1a_64};
 use vericore_slang_bridge::{
     BridgeError, ChildStubInput, FileParseSummary, SandboxElabRequest, SlangSession,
 };
@@ -105,6 +105,7 @@ pub struct VeriCoreDb {
     module_stubs: BTreeMap<String, StoredStub>,
     ilms: BTreeMap<String, LintIlm>,
     irs: BTreeMap<String, ModuleIr>,
+    cached_diagnostics: HashMap<String, Vec<Diagnostic>>,
 }
 
 impl VeriCoreDb {
@@ -135,6 +136,7 @@ impl VeriCoreDb {
             module_stubs: BTreeMap::new(),
             ilms: BTreeMap::new(),
             irs: BTreeMap::new(),
+            cached_diagnostics: HashMap::new(),
         };
 
         let defines = db.config.defines.clone();
@@ -194,7 +196,7 @@ impl VeriCoreDb {
                 db.compute_child_interface_hashes(module_name);
 
             if all_children_ready
-                && let Some(cached_ilm) = try_load_valid_ilm(
+                && let Some(cached_record) = try_load_valid_ilm(
                     &db.config.cache_dir,
                     module_name,
                     0,
@@ -204,14 +206,17 @@ impl VeriCoreDb {
                 )
             {
                 cache_hits += 1;
-                db.ilms.insert(module_name.clone(), cached_ilm);
+                db.ilms.insert(module_name.clone(), cached_record.ilm);
+                db.cached_diagnostics
+                    .insert(module_name.clone(), cached_record.diagnostics);
                 continue;
             }
 
             cache_misses += 1;
             let ir = db.elaborate_module_internal(module_name)?;
             let ilm = ir.ilm.clone();
-            db.persist_ilm_record(module_name, &file_path, &ilm)?;
+            db.persist_ilm_record(module_name, &file_path, &ilm, &ir.diagnostics)?;
+            db.cached_diagnostics.remove(module_name);
             db.ilms.insert(module_name.clone(), ilm);
             db.irs.insert(module_name.clone(), ir);
         }
@@ -279,6 +284,7 @@ impl VeriCoreDb {
                 self.module_stubs.remove(old_mod);
                 self.ilms.remove(old_mod);
                 self.irs.remove(old_mod);
+                self.cached_diagnostics.remove(old_mod);
             }
         }
 
@@ -356,7 +362,8 @@ impl VeriCoreDb {
                 }
             }
 
-            self.persist_ilm_record(mod_name, &canonical, &new_ilm)?;
+            self.persist_ilm_record(mod_name, &canonical, &new_ilm, &ir.diagnostics)?;
+            self.cached_diagnostics.remove(mod_name);
             self.ilms.insert(mod_name.clone(), new_ilm);
             self.irs.insert(mod_name.clone(), ir);
             reelaborated.push(mod_name.clone());
@@ -407,6 +414,48 @@ impl VeriCoreDb {
     #[must_use]
     pub fn bridge_metrics(&self) -> BridgeMetrics {
         self.session.metrics()
+    }
+
+    /// Collects all file-level parse diagnostics (covering 0-module unparseable files) and
+    /// module-level diagnostics (from in-memory `ModuleIr` or disk-cached `CachedIlmRecord`),
+    /// deduplicated deterministically by `(span.file, span.start_line, span.start_col, code, message)`.
+    #[must_use]
+    pub fn collect_diagnostics(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, u32, u32, String, String)> = HashSet::new();
+
+        let mut push_diag = |diag: &Diagnostic| {
+            let key = (
+                diag.span.file.clone(),
+                diag.span.start_line,
+                diag.span.start_col,
+                diag.code.clone(),
+                diag.message.clone(),
+            );
+            if seen.insert(key) {
+                out.push(diag.clone());
+            }
+        };
+
+        for rec in self.file_records.values() {
+            for diag in &rec.summary.diagnostics {
+                push_diag(diag);
+            }
+        }
+
+        for module_name in &self.dag.modules {
+            if let Some(ir) = self.irs.get(module_name) {
+                for diag in &ir.diagnostics {
+                    push_diag(diag);
+                }
+            } else if let Some(diags) = self.cached_diagnostics.get(module_name) {
+                for diag in diags {
+                    push_diag(diag);
+                }
+            }
+        }
+
+        out
     }
 
     fn resolve_registered_path(&self, path: &Path) -> Option<PathBuf> {
@@ -586,6 +635,7 @@ impl VeriCoreDb {
         module_name: &str,
         file_path: &Path,
         ilm: &LintIlm,
+        diagnostics: &[Diagnostic],
     ) -> Result<(), DbError> {
         let source_content_hash = self
             .file_records
@@ -601,6 +651,7 @@ impl VeriCoreDb {
             package_hashes,
             child_interface_hashes,
             ilm: ilm.clone(),
+            diagnostics: diagnostics.to_vec(),
         };
         write_ilm_record_atomic(&self.config.cache_dir, module_name, ilm.param_hash, &record)
     }
@@ -734,7 +785,8 @@ impl VeriCoreDb {
                 None => true,
             };
 
-            self.persist_ilm_record(&mod_name, &file_path, &new_ilm)?;
+            self.persist_ilm_record(&mod_name, &file_path, &new_ilm, &ir.diagnostics)?;
+            self.cached_diagnostics.remove(&mod_name);
             self.ilms.insert(mod_name.clone(), new_ilm);
             self.irs.insert(mod_name.clone(), ir);
             reelaborated.push(mod_name.clone());
@@ -903,5 +955,102 @@ mod tests {
         assert!(!db.dag().parents["leaf_a"].contains("top"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn collect_diagnostics_preserves_errors_across_warm_cache_and_zero_module_files() {
+        use vericore_ir::DiagSeverity;
+
+        // 1. Broken module cached on disk -> warm build_cold (cache_hits=1) must still report errors.
+        let ws_broken = temp_workspace("cached_broken");
+        let broken_sv = ws_broken.join("broken.sv");
+        fs::write(
+            &broken_sv,
+            "module broken(\n  input logic a,\n  output logic y\n);\n  assign y = missing_signal;\nendmodule\n",
+        )
+        .unwrap();
+
+        let cfg_broken = DbConfig {
+            root_dir: ws_broken.clone(),
+            cache_dir: ws_broken.join(".cache"),
+            source_files: vec![broken_sv],
+            include_dirs: vec![],
+            defines: vec![],
+        };
+
+        let (db_cold, cold_rep) = VeriCoreDb::build_cold(cfg_broken.clone()).expect("cold build");
+        assert_eq!(cold_rep.total_modules, 1);
+        assert_eq!(cold_rep.cache_misses, 1);
+        let cold_errors: Vec<_> = db_cold
+            .collect_diagnostics()
+            .into_iter()
+            .filter(|d| d.severity == DiagSeverity::Error)
+            .collect();
+        assert!(
+            !cold_errors.is_empty(),
+            "expected error diagnostics on cold build of broken module"
+        );
+
+        let (db_warm, warm_rep) = VeriCoreDb::build_cold(cfg_broken).expect("warm build");
+        assert_eq!(warm_rep.total_modules, 1);
+        assert_eq!(warm_rep.cache_hits, 1);
+        assert_eq!(warm_rep.cache_misses, 0);
+        assert!(db_warm.get_ir("broken").is_none());
+        let warm_errors: Vec<_> = db_warm
+            .collect_diagnostics()
+            .into_iter()
+            .filter(|d| d.severity == DiagSeverity::Error)
+            .collect();
+        assert!(
+            !warm_errors.is_empty(),
+            "expected error diagnostics preserved on warm cache hit"
+        );
+        assert_eq!(cold_errors.len(), warm_errors.len());
+
+        let _ = fs::remove_dir_all(&ws_broken);
+
+        // 2. Unparseable RTL with 0 declared modules must still report parse errors.
+        let ws_unparse = temp_workspace("unparseable");
+        let bad_sv = ws_unparse.join("unparseable.sv");
+        fs::write(&bad_sv, "module ??? ;;; (((\n").unwrap();
+
+        let cfg_unparse = DbConfig {
+            root_dir: ws_unparse.clone(),
+            cache_dir: ws_unparse.join(".cache"),
+            source_files: vec![bad_sv],
+            include_dirs: vec![],
+            defines: vec![],
+        };
+
+        let (db_unparse, unparse_rep) =
+            VeriCoreDb::build_cold(cfg_unparse).expect("build_cold on unparseable RTL");
+        assert_eq!(unparse_rep.total_modules, 0);
+        let unparse_errors: Vec<_> = db_unparse
+            .collect_diagnostics()
+            .into_iter()
+            .filter(|d| d.severity == DiagSeverity::Error)
+            .collect();
+        assert!(
+            !unparse_errors.is_empty(),
+            "expected parse error diagnostics on 0-module unparseable RTL"
+        );
+
+        let _ = fs::remove_dir_all(&ws_unparse);
+    }
+
+    #[test]
+    fn cached_ilm_record_deserializes_without_diagnostics_field() {
+        let mut ilm = LintIlm::new("legacy_mod", 0);
+        ilm.compute_hashes();
+        let legacy_json = serde_json::json!({
+            "schema_version": LINT_ILM_SCHEMA_VERSION,
+            "source_content_hash": 42u64,
+            "package_hashes": {},
+            "child_interface_hashes": {},
+            "ilm": ilm,
+        });
+        let decoded: CachedIlmRecord =
+            serde_json::from_value(legacy_json).expect("deserialize legacy record");
+        assert!(decoded.diagnostics.is_empty());
     }
 }
