@@ -34,9 +34,11 @@ run_pkg_test vericore-lsp lsp_e2e
 echo "==> [verify-incremental] 2/4 vericore-rpc E2E (TCP + Unix socket unified LSP/vericore/* daemon)"
 run_pkg_test vericore-rpc rpc_e2e
 
-echo "==> [verify-incremental] 3/4 vericore-cli E2E (SARIF, waivers, waiver-audit, stdio lsp)"
+echo "==> [verify-incremental] 3/4 vericore-cli E2E (SARIF, waivers, waiver-audit, stdio lsp, libdb/diff/soc-smoke)"
 run_pkg_test vericore-cli check_diagnostics
 run_pkg_test vericore-cli m1_cli_e2e
+run_pkg_test vericore-cli m2_cli_diff_and_libdb
+run_pkg_test vericore-cli m2_soc_e2e
 
 echo "==> [verify-incremental] 4/4 100-module incremental Tier 1/Tier 2/package latency & cache-hit gate"
 CLI_BIN="${REPO_ROOT}/target/release/vericore-cli"

@@ -1,0 +1,7 @@
+# Clean-room synthetic SGDC constraints for soc-smoke fixture
+current_design soc_top
+
+clock -name clk_i -period 2.0
+reset -name rst_ni -value 0
+set_case_analysis -name scan_mode_i -value 0
+blackbox -module PLL_ANALOG_MACRO
