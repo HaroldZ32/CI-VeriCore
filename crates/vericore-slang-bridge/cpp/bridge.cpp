@@ -870,9 +870,20 @@ class TopModuleExtractor final
                     fc.has_connected_signal = true;
                     fc.connected_signal = rust::String(std::string(vs->name));
 
+                    const std::string connName(vs->name);
+                    if (outputPorts_.contains(connName) &&
+                        conn->port.kind == slang::ast::SymbolKind::Port) {
+                        const auto dir = conn->port.as<slang::ast::PortSymbol>().direction;
+                        if (dir != slang::ast::ArgumentDirection::In) {
+                            const uint32_t portW = outputPorts_.at(connName);
+                            const uint32_t msb = portW > 0 ? portW - 1 : 0;
+                            nonConstDrivers_[connName].emplace_back(msb, 0U);
+                        }
+                    }
+
                     FfiSymbolRef bindRef;
                     bindRef.target_name = fc.connected_signal;
-                    auto it = symbolIds_.find(std::string(vs->name));
+                    auto it = symbolIds_.find(connName);
                     if (it != symbolIds_.end()) {
                         bindRef.has_target_symbol_id = true;
                         bindRef.target_symbol_id = it->second;
@@ -1083,6 +1094,18 @@ class TopModuleExtractor final
         processAssignment(assign, hier, currentSequential_);
     }
 
+    void handle(const slang::ast::ConditionalStatement& stmt) {
+        ++conditionalDepth_;
+        visitDefault(stmt);
+        --conditionalDepth_;
+    }
+
+    void handle(const slang::ast::CaseStatement& stmt) {
+        ++conditionalDepth_;
+        visitDefault(stmt);
+        --conditionalDepth_;
+    }
+
     void handle(const slang::ast::SignalEventControl& evt) {
         if (evt.bad()) {
             return;
@@ -1103,6 +1126,58 @@ class TopModuleExtractor final
             entry.role = role;
             out_->ilm.clock_reset_roles.push_back(std::move(entry));
         }
+
+        auto rangesOverlap = [](uint32_t msbA, uint32_t lsbA, uint32_t msbB, uint32_t lsbB) {
+            return !(msbA < lsbB || msbB < lsbA);
+        };
+
+        std::unordered_set<std::string> emittedKeys;
+        for (size_t i = 0; i < candidateConstOutputs_.size(); ++i) {
+            const auto& cand = candidateConstOutputs_[i];
+            const std::string portName = toStdString(cand.port_name);
+
+            bool excluded = false;
+            if (const auto ncIt = nonConstDrivers_.find(portName); ncIt != nonConstDrivers_.end()) {
+                for (const auto& [ncMsb, ncLsb] : ncIt->second) {
+                    if (rangesOverlap(cand.msb, cand.lsb, ncMsb, ncLsb)) {
+                        excluded = true;
+                        break;
+                    }
+                }
+            }
+            if (excluded) {
+                continue;
+            }
+
+            const std::string candVal = toStdString(cand.const_value);
+            for (size_t j = 0; j < candidateConstOutputs_.size(); ++j) {
+                if (i == j) {
+                    continue;
+                }
+                const auto& other = candidateConstOutputs_[j];
+                if (toStdString(other.port_name) == portName &&
+                    rangesOverlap(cand.msb, cand.lsb, other.msb, other.lsb) &&
+                    toStdString(other.const_value) != candVal) {
+                    excluded = true;
+                    break;
+                }
+            }
+            if (excluded) {
+                continue;
+            }
+
+            std::string dedupKey = portName;
+            dedupKey.push_back(':');
+            dedupKey.append(std::to_string(cand.msb));
+            dedupKey.push_back(':');
+            dedupKey.append(std::to_string(cand.lsb));
+            dedupKey.push_back('=');
+            dedupKey.append(candVal);
+            if (emittedKeys.insert(std::move(dedupKey)).second) {
+                out_->ilm.const_outputs.push_back(cand);
+            }
+        }
+
         computeLintIlmHashes(out_->ilm);
     }
 
@@ -1243,27 +1318,34 @@ class TopModuleExtractor final
 
             const auto reads = collectRhsReads(assign.right(), readCtx);
 
-            if (!isSequential && outputPorts_.contains(targetName)) {
-                for (const auto& [inName, inMsb, inLsb] : reads) {
-                    if (inputPorts_.contains(inName)) {
-                        FfiBitFeedthrough ft;
-                        ft.in_port = rust::String(inName);
-                        ft.in_msb = inMsb;
-                        ft.in_lsb = inLsb;
-                        ft.out_port = rust::String(targetName);
-                        ft.out_msb = outMsb;
-                        ft.out_lsb = outLsb;
-                        out_->ilm.feedthroughs.push_back(std::move(ft));
+            if (outputPorts_.contains(targetName)) {
+                if (!isSequential) {
+                    for (const auto& [inName, inMsb, inLsb] : reads) {
+                        if (inputPorts_.contains(inName)) {
+                            FfiBitFeedthrough ft;
+                            ft.in_port = rust::String(inName);
+                            ft.in_msb = inMsb;
+                            ft.in_lsb = inLsb;
+                            ft.out_port = rust::String(targetName);
+                            ft.out_msb = outMsb;
+                            ft.out_lsb = outLsb;
+                            out_->ilm.feedthroughs.push_back(std::move(ft));
+                        }
                     }
                 }
-                if (const auto* rhsConst = assign.right().getConstant();
-                    reads.empty() && rhsConst != nullptr) {
+
+                const auto* rhsConst = assign.right().getConstant();
+                const std::string constStr =
+                    (rhsConst != nullptr && !rhsConst->bad()) ? rhsConst->toString() : "";
+                if (!isSequential && conditionalDepth_ == 0 && reads.empty() && !constStr.empty()) {
                     FfiConstPortSlice cs;
                     cs.port_name = rust::String(targetName);
                     cs.msb = outMsb;
                     cs.lsb = outLsb;
-                    cs.const_value = rust::String(rhsConst->toString());
-                    out_->ilm.const_outputs.push_back(std::move(cs));
+                    cs.const_value = rust::String(constStr);
+                    candidateConstOutputs_.push_back(std::move(cs));
+                } else {
+                    nonConstDrivers_[targetName].emplace_back(outMsb, outLsb);
                 }
             }
         } else {
@@ -1323,6 +1405,9 @@ class TopModuleExtractor final
     std::unordered_map<std::string, uint32_t> inputPorts_;
     std::unordered_map<std::string, uint32_t> outputPorts_;
     std::unordered_map<std::string, FfiClkRstRole> clkRstRoles_;
+    std::vector<FfiConstPortSlice> candidateConstOutputs_;
+    std::unordered_map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> nonConstDrivers_;
+    int conditionalDepth_ = 0;
     bool currentSequential_ = false;
     std::string currentProcHier_;
 };

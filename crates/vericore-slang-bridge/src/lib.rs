@@ -857,4 +857,82 @@ endmodule
     fn stub_text_bytes(s: &str) -> &[u8] {
         s.as_bytes()
     }
+
+    #[test]
+    fn const_outputs_excludes_conditional_and_invalid_rhs() {
+        let mut session = SlangSession::new().expect("create SlangSession");
+
+        let sv = r#"
+module const_probe (
+    input  logic       sel,
+    input  logic       d,
+    output logic       q,
+    output logic       q_cond_const,
+    output logic [3:0] c_out,
+    output logic       bad_out,
+    output logic [63:0] sys_out
+);
+    always_comb begin
+        q = 1'b0;
+        if (sel) begin
+            q = d;
+        end
+    end
+
+    always_comb begin
+        q_cond_const = 1'b0;
+        if (sel) begin
+            q_cond_const = 1'b1;
+        end
+    end
+
+    assign c_out = 4'hA;
+    assign bad_out = unknown_fn(sel);
+    assign sys_out = $time;
+endmodule
+"#;
+
+        session
+            .upsert_file("const_probe.sv", sv, &[], &[])
+            .expect("upsert const_probe");
+
+        let ir = session
+            .elaborate_module_sandbox(SandboxElabRequest {
+                target_module: "const_probe",
+                target_file: "const_probe.sv",
+                package_files: &[],
+                child_stubs: &[],
+                param_overrides: &[],
+            })
+            .expect("elaborate const_probe");
+
+        assert!(
+            !ir.ilm.const_outputs.iter().any(|c| c.port_name == "q"),
+            "conditionally overwritten output `q` must not appear in const_outputs: {:?}",
+            ir.ilm.const_outputs
+        );
+        assert!(
+            !ir.ilm
+                .const_outputs
+                .iter()
+                .any(|c| c.port_name == "q_cond_const"),
+            "conditionally reassigned output `q_cond_const` must not appear in const_outputs: {:?}",
+            ir.ilm.const_outputs
+        );
+        assert!(
+            !ir.ilm.const_outputs.iter().any(|c| c.port_name == "bad_out"
+                || c.port_name == "sys_out"
+                || c.const_value.is_empty()),
+            "non-constant / malformed RHS must not emit empty or invalid ConstPortSlice: {:?}",
+            ir.ilm.const_outputs
+        );
+        assert!(
+            ir.ilm
+                .const_outputs
+                .iter()
+                .any(|c| c.port_name == "c_out" && c.msb == 3 && c.lsb == 0),
+            "unconditional `assign c_out = 4'hA;` must appear in const_outputs: {:?}",
+            ir.ilm.const_outputs
+        );
+    }
 }
