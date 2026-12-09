@@ -1,17 +1,15 @@
-//! JSON-RPC (`vericore/*`) server and daemon transport layer for CI-VeriCore.
+//! Unified LSP 3.17 + `vericore/*` JSON-RPC 2.0 daemon and SARIF 2.1.0 exporter.
 
-/// Returns the crate name for workspace bootstrap verification.
-#[must_use]
-pub fn crate_name() -> &'static str {
-    env!("CARGO_PKG_NAME")
-}
+#![forbid(unsafe_code)]
 
-#[cfg(test)]
-mod tests {
-    use super::crate_name;
+pub mod framing;
+pub mod sarif;
+pub mod server;
+pub mod transport;
 
-    #[test]
-    fn smoke() {
-        assert_eq!(crate_name(), "vericore-rpc");
-    }
-}
+pub use framing::{read_frame, write_frame};
+pub use sarif::export_sarif;
+pub use server::{ServerConfig, VeriCoreServer, path_to_uri, uri_to_path};
+#[cfg(unix)]
+pub use transport::serve_unix;
+pub use transport::{ServerHandle, serve_stdio, serve_stream, serve_stream_local, serve_tcp};

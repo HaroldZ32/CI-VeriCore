@@ -410,6 +410,50 @@ impl VeriCoreDb {
         self.irs.get(module)
     }
 
+    /// Returns the full [`ModuleIr`] for `module`, lazily elaborating it on demand if it was
+    /// restored from on-disk `Lint-ILM` cache during warm restart.
+    pub fn ensure_ir(&mut self, module: &str) -> Result<Option<&ModuleIr>, DbError> {
+        if !self.dag.modules.contains(module) {
+            return Ok(None);
+        }
+        if !self.irs.contains_key(module) {
+            let ir = self.elaborate_module_internal(module)?;
+            self.ilms.insert(module.to_string(), ir.ilm.clone());
+            self.irs.insert(module.to_string(), ir);
+        }
+        Ok(self.irs.get(module))
+    }
+
+    /// Returns all cached or elaborated [`LintIlm`] summaries indexed by module name.
+    #[must_use]
+    pub fn all_ilms(&self) -> &BTreeMap<String, LintIlm> {
+        &self.ilms
+    }
+
+    /// Returns all in-memory [`ModuleIr`] payloads elaborated in this session.
+    #[must_use]
+    pub fn all_irs(&self) -> &BTreeMap<String, ModuleIr> {
+        &self.irs
+    }
+
+    /// Returns all registered package-name to file-path mappings.
+    #[must_use]
+    pub fn package_files(&self) -> &BTreeMap<String, PathBuf> {
+        &self.package_to_file
+    }
+
+    /// Returns canonical paths of all files registered in the database.
+    #[must_use]
+    pub fn file_paths(&self) -> Vec<PathBuf> {
+        self.file_records.keys().cloned().collect()
+    }
+
+    /// Resolves `path` against registered file aliases/canonical paths.
+    #[must_use]
+    pub fn resolve_path(&self, path: &Path) -> Option<PathBuf> {
+        self.resolve_registered_path(path)
+    }
+
     /// Returns cumulative bridge cache and sandbox elaboration counters.
     #[must_use]
     pub fn bridge_metrics(&self) -> BridgeMetrics {

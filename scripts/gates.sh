@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--job <all|static-lint|license-audit|clippy|cpp-bridge|test-nextest|ldd-closure>]" >&2
+            echo "Usage: $0 [--job <all|static-lint|license-audit|clippy|cpp-bridge|test-nextest|verify-incremental|ldd-closure>]" >&2
             exit 0
             ;;
         *)
@@ -183,6 +183,11 @@ run_test_nextest() {
     fi
 }
 
+run_verify_incremental() {
+    echo "==> [gate: verify-incremental] incremental LSP/RPC/CLI & 100-module latency gate"
+    bash "${SCRIPT_DIR}/verify-incremental.sh"
+}
+
 run_ldd_closure() {
     local cli_bin="${REPO_ROOT}/target/release/vericore-cli"
     echo "==> [gate: ldd-closure] auditing ${cli_bin}"
@@ -200,6 +205,7 @@ case "${JOB}" in
         run_clippy
         run_cpp_bridge
         run_test_nextest
+        run_verify_incremental
         run_ldd_closure
         ;;
     static-lint)
@@ -217,11 +223,14 @@ case "${JOB}" in
     test-nextest)
         run_test_nextest
         ;;
+    verify-incremental)
+        run_verify_incremental
+        ;;
     ldd-closure)
         run_ldd_closure
         ;;
     *)
-        echo "error: invalid --job '${JOB}' (expected: all|static-lint|license-audit|clippy|cpp-bridge|test-nextest|ldd-closure)" >&2
+        echo "error: invalid --job '${JOB}' (expected: all|static-lint|license-audit|clippy|cpp-bridge|test-nextest|verify-incremental|ldd-closure)" >&2
         exit 2
         ;;
 esac

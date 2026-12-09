@@ -338,6 +338,12 @@ class CollectingDiagnosticClient final : public slang::DiagnosticClient {
             item.span = makeSpan(*sm_, diag.location, fallbackFile_);
         }
 
+        // Suppress diagnostics emitted inside synthesized empty-body child stubs.
+        const std::string_view fileSv(item.span.file.data(), item.span.file.size());
+        if (fileSv.starts_with("<stub>/")) {
+            return;
+        }
+
         if (diag.originalDiagnostic.symbol != nullptr) {
             item.has_hier_path = true;
             item.hier_path = rust::String(diag.originalDiagnostic.symbol->getHierarchicalPath());
@@ -363,6 +369,35 @@ void collectDiagnostics(const slang::SourceManager& sm, const slang::Diagnostics
     collected.reserve(diags.size());
 
     slang::DiagnosticEngine engine(sm);
+    static const std::vector<std::string> kLintWarnOpts = {
+        "default",
+        "extra",
+        "conversion",
+        "unused",
+        "unconnected-port",
+        "empty-connection",
+        "shadow",
+        "parentheses",
+        "sign-compare",
+        "arith-op-mismatch",
+        "bitwise-op-mismatch",
+        "comparison-mismatch",
+        "implicit-net",
+        "case-not-wildcard",
+        "casez-with-x",
+        "unnamed-generate",
+        "signed-logical-shift",
+        "no-unused-def",
+        "no-unused-package-var",
+        "no-unused-package-typedef",
+        "no-unused-package-parameter",
+        "no-unused-package-type-parameter",
+        "no-unused-package-subroutine",
+        "no-unused-package-assertion-decl",
+        "no-unused-wildcard-import",
+        "no-unused-import",
+    };
+    (void)engine.setWarningOptions(kLintWarnOpts);
     auto client =
         std::make_shared<CollectingDiagnosticClient>(&collected, &sm, std::string(fallbackFile));
     engine.addClient(client);
@@ -1602,7 +1637,10 @@ FfiSandboxElabResult SlangSession::elaborate_module_sandbox(const FfiSandboxElab
         const auto frontDiags = compilation.getAllDiagnostics();
         compilation.freeze();
 
-        slang::analysis::AnalysisManager analysisManager(slang::analysis::AnalysisOptions{});
+        slang::analysis::AnalysisOptions analysisOpts;
+        analysisOpts.flags = slang::analysis::AnalysisFlags::CheckUnused |
+                             slang::analysis::AnalysisFlags::CheckShadow;
+        slang::analysis::AnalysisManager analysisManager(analysisOpts);
         analysisManager.analyze(compilation);
         const auto dfaDiags = analysisManager.getDiagnostics();
 

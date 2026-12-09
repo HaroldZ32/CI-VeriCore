@@ -1,24 +1,76 @@
-//! Headless CLI entry point for CI-VeriCore.
+//! Headless CLI & daemon entry point for CI-VeriCore.
 
 #![forbid(unsafe_code)]
 
 use serde::Serialize;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use vericore_db::{BridgeMetrics, ColdBuildReport, DbConfig, EditTier, VeriCoreDb};
-use vericore_ir::DiagSeverity;
+use vericore_ir::{DiagSeverity, HierPath};
+use vericore_lsp::FormatterConfig;
+#[cfg(unix)]
+use vericore_rpc::serve_unix;
+use vericore_rpc::{
+    ServerConfig, ServerHandle, VeriCoreServer, export_sarif, serve_stdio, serve_tcp,
+};
+use vericore_rules::{
+    PolicyConfig, RuleEngine, RuleFinding, RuleTier, compute_ast_fingerprint, discover_config,
+};
+use vericore_waiver::{EvaluatedFinding, WaiverAuditReport, WaiverFile, apply_waivers};
 
 const P95_BUDGET_MS: f64 = 150.0;
 
 #[derive(Debug, PartialEq, Eq)]
+enum DaemonTransport {
+    Stdio,
+    Tcp(String),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CheckOptions {
+    subcommand: &'static str,
+    filelist: PathBuf,
+    cache_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    waiver_path: Option<PathBuf>,
+    sarif_out: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+    fail_on_warning: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DaemonOptions {
+    transport: DaemonTransport,
+    filelist: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    waiver_path: Option<PathBuf>,
+    formatter_bin: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WaiverAuditOptions {
+    filelist: PathBuf,
+    waiver_path: PathBuf,
+    config_path: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    promote_prefix: Option<String>,
+    out_path: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+    fail_on_stale: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
-    Check {
-        filelist: PathBuf,
-        cache_dir: Option<PathBuf>,
-    },
+    Check(CheckOptions),
+    Daemon(DaemonOptions),
+    WaiverAudit(WaiverAuditOptions),
     BenchM0 {
         fixture: PathBuf,
         iterations: usize,
@@ -31,6 +83,19 @@ struct ParsedFilelist {
     source_files: Vec<PathBuf>,
     include_dirs: Vec<PathBuf>,
     defines: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CiJsonReport {
+    total_modules: usize,
+    cache_hits: usize,
+    cache_misses: usize,
+    elapsed_ms: f64,
+    active_errors: usize,
+    active_warnings: usize,
+    waived_findings: usize,
+    audit: WaiverAuditReport,
+    findings: Vec<EvaluatedFinding>,
 }
 
 #[derive(Serialize)]
@@ -81,11 +146,193 @@ struct BenchM0JsonReport {
 
 fn print_usage() {
     println!(
-        "vericore-cli - CI-VeriCore headless RTL Lint & incremental DB CLI\n\n\
+        "vericore-cli - CI-VeriCore headless RTL Lint, LSP 3.17 & incremental DB CLI\n\n\
          USAGE:\n\
-         \x20 vericore-cli check --filelist <filelist.f> [--cache-dir <dir>]\n\
+         \x20 vericore-cli check --filelist <filelist.f> [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--sarif-out <path>] [--json-out <path>] [--fail-on-warning]\n\
+         \x20 vericore-cli ci-run --filelist <filelist.f> [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--sarif-out <path>] [--json-out <path>] [--fail-on-warning]\n\
+         \x20 vericore-cli daemon [--stdio | --tcp <addr> | --socket <path>] [--filelist <filelist.f>] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--formatter <bin>]\n\
+         \x20 vericore-cli lsp [--filelist <filelist.f>] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--formatter <bin>]\n\
+         \x20 vericore-cli waiver-audit --filelist <filelist.f> --waivers <.vcw.toml> [--config <.vericore.toml>] [--cache-dir <dir>] [--promote-prefix <prefix>] [--out <path>] [--json-out <path>] [--fail-on-stale]\n\
          \x20 vericore-cli bench-m0 --fixture <dir> [--iterations <n>] --json-out <path>"
     );
+}
+
+fn next_flag_value<I>(it: &mut I, flag: &str) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    it.next().ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_check_args<I>(subcommand: &'static str, mut it: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut filelist: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut waiver_path: Option<PathBuf> = None;
+    let mut sarif_out: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut fail_on_warning = false;
+
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--filelist" => filelist = Some(PathBuf::from(next_flag_value(&mut it, "--filelist")?)),
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_flag_value(&mut it, "--cache-dir")?));
+            }
+            "--config" => {
+                config_path = Some(PathBuf::from(next_flag_value(&mut it, "--config")?));
+            }
+            "--waivers" => {
+                waiver_path = Some(PathBuf::from(next_flag_value(&mut it, "--waivers")?));
+            }
+            "--sarif-out" => {
+                sarif_out = Some(PathBuf::from(next_flag_value(&mut it, "--sarif-out")?));
+            }
+            "--json-out" => {
+                json_out = Some(PathBuf::from(next_flag_value(&mut it, "--json-out")?));
+            }
+            "--fail-on-warning" => fail_on_warning = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => return Err(format!("unknown flag for {subcommand}: {other}")),
+        }
+    }
+
+    let filelist = filelist.ok_or_else(|| format!("{subcommand} requires --filelist <path>"))?;
+    Ok(Command::Check(CheckOptions {
+        subcommand,
+        filelist,
+        cache_dir,
+        config_path,
+        waiver_path,
+        sarif_out,
+        json_out,
+        fail_on_warning,
+    }))
+}
+
+fn parse_daemon_args<I>(force_stdio: bool, mut it: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut transport = DaemonTransport::Stdio;
+    let mut transport_set = false;
+    let mut filelist: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut waiver_path: Option<PathBuf> = None;
+    let mut formatter_bin: Option<PathBuf> = None;
+
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--stdio" if !force_stdio => {
+                if transport_set {
+                    return Err("only one of --stdio, --tcp, or --socket may be specified".into());
+                }
+                transport = DaemonTransport::Stdio;
+                transport_set = true;
+            }
+            "--tcp" if !force_stdio => {
+                if transport_set {
+                    return Err("only one of --stdio, --tcp, or --socket may be specified".into());
+                }
+                transport = DaemonTransport::Tcp(next_flag_value(&mut it, "--tcp")?);
+                transport_set = true;
+            }
+            #[cfg(unix)]
+            "--socket" if !force_stdio => {
+                if transport_set {
+                    return Err("only one of --stdio, --tcp, or --socket may be specified".into());
+                }
+                transport =
+                    DaemonTransport::Unix(PathBuf::from(next_flag_value(&mut it, "--socket")?));
+                transport_set = true;
+            }
+            "--filelist" => filelist = Some(PathBuf::from(next_flag_value(&mut it, "--filelist")?)),
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_flag_value(&mut it, "--cache-dir")?));
+            }
+            "--config" => {
+                config_path = Some(PathBuf::from(next_flag_value(&mut it, "--config")?));
+            }
+            "--waivers" => {
+                waiver_path = Some(PathBuf::from(next_flag_value(&mut it, "--waivers")?));
+            }
+            "--formatter" => {
+                formatter_bin = Some(PathBuf::from(next_flag_value(&mut it, "--formatter")?));
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                let name = if force_stdio { "lsp" } else { "daemon" };
+                return Err(format!("unknown flag for {name}: {other}"));
+            }
+        }
+    }
+
+    Ok(Command::Daemon(DaemonOptions {
+        transport,
+        filelist,
+        cache_dir,
+        config_path,
+        waiver_path,
+        formatter_bin,
+    }))
+}
+
+fn parse_waiver_audit_args<I>(mut it: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut filelist: Option<PathBuf> = None;
+    let mut waiver_path: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut promote_prefix: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut fail_on_stale = false;
+
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--filelist" => filelist = Some(PathBuf::from(next_flag_value(&mut it, "--filelist")?)),
+            "--waivers" => {
+                waiver_path = Some(PathBuf::from(next_flag_value(&mut it, "--waivers")?));
+            }
+            "--config" => {
+                config_path = Some(PathBuf::from(next_flag_value(&mut it, "--config")?));
+            }
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_flag_value(&mut it, "--cache-dir")?));
+            }
+            "--promote-prefix" => {
+                promote_prefix = Some(next_flag_value(&mut it, "--promote-prefix")?);
+            }
+            "--out" => out_path = Some(PathBuf::from(next_flag_value(&mut it, "--out")?)),
+            "--json-out" => {
+                json_out = Some(PathBuf::from(next_flag_value(&mut it, "--json-out")?));
+            }
+            "--fail-on-stale" => fail_on_stale = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => return Err(format!("unknown flag for waiver-audit: {other}")),
+        }
+    }
+
+    let filelist = filelist.ok_or_else(|| "waiver-audit requires --filelist <path>".to_string())?;
+    let waiver_path =
+        waiver_path.ok_or_else(|| "waiver-audit requires --waivers <path>".to_string())?;
+
+    Ok(Command::WaiverAudit(WaiverAuditOptions {
+        filelist,
+        waiver_path,
+        config_path,
+        cache_dir,
+        promote_prefix,
+        out_path,
+        json_out,
+        fail_on_stale,
+    }))
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -100,34 +347,11 @@ where
 
     match sub.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
-        "check" => {
-            let mut filelist: Option<PathBuf> = None;
-            let mut cache_dir: Option<PathBuf> = None;
-            while let Some(flag) = it.next() {
-                match flag.as_str() {
-                    "--filelist" => {
-                        let val = it
-                            .next()
-                            .ok_or_else(|| "--filelist requires a path".to_string())?;
-                        filelist = Some(PathBuf::from(val));
-                    }
-                    "--cache-dir" => {
-                        let val = it
-                            .next()
-                            .ok_or_else(|| "--cache-dir requires a path".to_string())?;
-                        cache_dir = Some(PathBuf::from(val));
-                    }
-                    "-h" | "--help" => return Ok(Command::Help),
-                    other => return Err(format!("unknown flag for check: {other}")),
-                }
-            }
-            let filelist =
-                filelist.ok_or_else(|| "check requires --filelist <path>".to_string())?;
-            Ok(Command::Check {
-                filelist,
-                cache_dir,
-            })
-        }
+        "check" => parse_check_args("check", it),
+        "ci-run" => parse_check_args("ci-run", it),
+        "daemon" => parse_daemon_args(false, it),
+        "lsp" => parse_daemon_args(true, it),
+        "waiver-audit" => parse_waiver_audit_args(it),
         "bench-m0" => {
             let mut fixture: Option<PathBuf> = None;
             let mut iterations: usize = 25;
@@ -135,15 +359,10 @@ where
             while let Some(flag) = it.next() {
                 match flag.as_str() {
                     "--fixture" => {
-                        let val = it
-                            .next()
-                            .ok_or_else(|| "--fixture requires a path".to_string())?;
-                        fixture = Some(PathBuf::from(val));
+                        fixture = Some(PathBuf::from(next_flag_value(&mut it, "--fixture")?));
                     }
                     "--iterations" => {
-                        let val = it.next().ok_or_else(|| {
-                            "--iterations requires a positive integer".to_string()
-                        })?;
+                        let val = next_flag_value(&mut it, "--iterations")?;
                         iterations = val
                             .parse::<usize>()
                             .map_err(|e| format!("invalid --iterations '{val}': {e}"))?;
@@ -152,10 +371,7 @@ where
                         }
                     }
                     "--json-out" => {
-                        let val = it
-                            .next()
-                            .ok_or_else(|| "--json-out requires a path".to_string())?;
-                        json_out = Some(PathBuf::from(val));
+                        json_out = Some(PathBuf::from(next_flag_value(&mut it, "--json-out")?));
                     }
                     "-h" | "--help" => return Ok(Command::Help),
                     other => return Err(format!("unknown flag for bench-m0: {other}")),
@@ -236,21 +452,118 @@ fn resolve_rel(base_dir: &Path, token: &str) -> PathBuf {
     }
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    let idx = ((p * sorted.len() as f64).ceil() as usize)
-        .saturating_sub(1)
-        .min(sorted.len() - 1);
-    sorted[idx]
+fn load_policy(root_dir: &Path, explicit: Option<&Path>) -> Result<PolicyConfig, String> {
+    if let Some(path) = explicit {
+        return PolicyConfig::load_from_path(path)
+            .map_err(|e| format!("failed to load config '{}': {e}", path.display()));
+    }
+    match discover_config(root_dir) {
+        Ok(Some((_, cfg))) => Ok(cfg),
+        Ok(None) => Ok(PolicyConfig::default()),
+        Err(e) => Err(format!("failed to discover .vericore.toml: {e}")),
+    }
 }
 
-fn run_check(filelist: PathBuf, cache_dir: Option<PathBuf>) -> Result<(), String> {
-    let parsed = parse_filelist(&filelist)?;
-    let root_dir = filelist
+fn evaluate_db_findings(
+    db: &mut VeriCoreDb,
+    policy: &PolicyConfig,
+    waivers: &WaiverFile,
+) -> Result<(Vec<EvaluatedFinding>, WaiverAuditReport), String> {
+    let engine = RuleEngine::new(policy.clone());
+    let modules: Vec<String> = db.dag().modules.iter().cloned().collect();
+    let mut findings: Vec<RuleFinding> = Vec::new();
+    let mut covered_error_keys: HashSet<(String, u32, u32, String)> = HashSet::new();
+
+    for module_name in &modules {
+        let ir = db
+            .ensure_ir(module_name)
+            .map_err(|e| format!("failed to elaborate '{module_name}': {e}"))?
+            .cloned();
+        if let Some(ir) = ir {
+            let src = fs::read_to_string(&ir.source_file).ok();
+            let mod_findings = engine.evaluate_module(&ir, src.as_deref());
+            for f in &mod_findings {
+                covered_error_keys.insert((
+                    f.span.file.clone(),
+                    f.span.start_line,
+                    f.span.start_col,
+                    f.message.clone(),
+                ));
+            }
+            findings.extend(mod_findings);
+        }
+    }
+
+    // Preserve file-level parse errors (such as 0-module unparseable files) not tied to any ModuleIr.
+    for diag in db.collect_diagnostics() {
+        if diag.severity != DiagSeverity::Error {
+            continue;
+        }
+        let key = (
+            diag.span.file.clone(),
+            diag.span.start_line,
+            diag.span.start_col,
+            diag.message.clone(),
+        );
+        if !covered_error_keys.insert(key) {
+            continue;
+        }
+        let fp = compute_ast_fingerprint("VC-L1-SYNTAX-ERR", "<file>", None, &diag.message);
+        findings.push(RuleFinding {
+            rule_id: "VC-L1-SYNTAX-ERR".to_string(),
+            rule_name: "Syntax or elaboration error".to_string(),
+            tier: RuleTier::L1,
+            severity: DiagSeverity::Error,
+            message: format!("[{}] {}", diag.code, diag.message),
+            span: diag.span,
+            hier_path: diag.hier_path.unwrap_or_else(|| HierPath::new("<file>")),
+            signal: None,
+            ast_fingerprint: fp,
+            ref_tags: Vec::new(),
+            quick_fix: None,
+        });
+    }
+
+    findings.sort_by(|a, b| {
+        a.span
+            .file
+            .cmp(&b.span.file)
+            .then_with(|| a.span.start_line.cmp(&b.span.start_line))
+            .then_with(|| a.span.start_col.cmp(&b.span.start_col))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+
+    Ok(apply_waivers(waivers, &findings))
+}
+
+fn write_json_pretty<T: Serialize>(path: &Path, payload: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    let bytes =
+        serde_json::to_vec_pretty(payload).map_err(|e| format!("failed to serialize JSON: {e}"))?;
+    fs::write(path, bytes).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+fn run_check(opts: CheckOptions) -> Result<(), String> {
+    let parsed = parse_filelist(&opts.filelist)?;
+    let root_dir = opts
+        .filelist
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let cache_dir = cache_dir.unwrap_or_else(|| root_dir.join(".vericore/cache"));
+    let cache_dir = opts
+        .cache_dir
+        .unwrap_or_else(|| root_dir.join(".vericore/cache"));
+
+    let policy = load_policy(&root_dir, opts.config_path.as_deref())?;
+    let waivers = match &opts.waiver_path {
+        Some(p) => WaiverFile::load_optional(p)
+            .map_err(|e| format!("failed to load waivers '{}': {e}", p.display()))?,
+        None => WaiverFile::default(),
+    };
 
     let cfg = DbConfig {
         root_dir,
@@ -260,55 +573,210 @@ fn run_check(filelist: PathBuf, cache_dir: Option<PathBuf>) -> Result<(), String
         defines: parsed.defines,
     };
 
-    let (db, report) =
+    let (mut db, report) =
         VeriCoreDb::build_cold(cfg).map_err(|e| format!("build_cold failed: {e}"))?;
+    let (evaluated, audit) = evaluate_db_findings(&mut db, &policy, &waivers)?;
 
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
-    for diag in db.collect_diagnostics() {
-        match diag.severity {
+    for ef in &evaluated {
+        if ef.waived_by.is_some() {
+            continue;
+        }
+        let f = &ef.finding;
+        match f.severity {
             DiagSeverity::Error => {
                 error_count += 1;
                 eprintln!(
                     "error[{}] {}:{}:{}: {}",
-                    diag.code,
-                    diag.span.file,
-                    diag.span.start_line,
-                    diag.span.start_col,
-                    diag.message
+                    f.rule_id, f.span.file, f.span.start_line, f.span.start_col, f.message
                 );
             }
             DiagSeverity::Warning => {
                 warning_count += 1;
                 eprintln!(
                     "warning[{}] {}:{}:{}: {}",
-                    diag.code,
-                    diag.span.file,
-                    diag.span.start_line,
-                    diag.span.start_col,
-                    diag.message
+                    f.rule_id, f.span.file, f.span.start_line, f.span.start_col, f.message
                 );
             }
             DiagSeverity::Info | DiagSeverity::Hint => {}
         }
     }
 
+    if let Some(sarif_path) = &opts.sarif_out {
+        let sarif = export_sarif(&evaluated);
+        write_json_pretty(sarif_path, &sarif)?;
+    }
+
+    if let Some(json_path) = &opts.json_out {
+        let summary = CiJsonReport {
+            total_modules: report.total_modules,
+            cache_hits: report.cache_hits,
+            cache_misses: report.cache_misses,
+            elapsed_ms: report.elapsed_ms,
+            active_errors: error_count,
+            active_warnings: warning_count,
+            waived_findings: audit.waived_findings,
+            audit: audit.clone(),
+            findings: evaluated,
+        };
+        write_json_pretty(json_path, &summary)?;
+    }
+
     println!(
-        "check: modules={} cache_hits={} cache_misses={} errors={} warnings={} elapsed_ms={:.3}",
+        "{}: modules={} cache_hits={} cache_misses={} errors={} warnings={} waived={} elapsed_ms={:.3}",
+        opts.subcommand,
         report.total_modules,
         report.cache_hits,
         report.cache_misses,
         error_count,
         warning_count,
+        audit.waived_findings,
         report.elapsed_ms
     );
 
     if error_count > 0 {
         return Err(format!(
-            "check failed with {error_count} error diagnostic(s)"
+            "{} failed with {error_count} error diagnostic(s)",
+            opts.subcommand
+        ));
+    }
+    if opts.fail_on_warning && warning_count > 0 {
+        return Err(format!(
+            "{} failed with {warning_count} active warning(s) (--fail-on-warning)",
+            opts.subcommand
         ));
     }
     Ok(())
+}
+
+fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
+    let mut cfg = ServerConfig {
+        cache_dir: opts.cache_dir,
+        policy_path: opts.config_path,
+        waiver_path: opts.waiver_path,
+        formatter: FormatterConfig {
+            explicit_bin: opts.formatter_bin,
+            ..FormatterConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+
+    let has_filelist = opts.filelist.is_some();
+    if let Some(filelist_path) = opts.filelist {
+        let parsed = parse_filelist(&filelist_path)?;
+        let root_dir = filelist_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        cfg.root_dir = Some(root_dir.clone());
+        cfg.formatter.workspace_root = Some(root_dir);
+        cfg.source_files = parsed.source_files;
+        cfg.include_dirs = parsed.include_dirs;
+        cfg.defines = parsed.defines;
+    }
+
+    match opts.transport {
+        DaemonTransport::Stdio => {
+            let mut server = VeriCoreServer::new(cfg);
+            if has_filelist {
+                let _ = server.build_index()?;
+            }
+            serve_stdio(&mut server).map_err(|e| format!("stdio transport error: {e}"))
+        }
+        DaemonTransport::Tcp(addr) => {
+            let handle =
+                ServerHandle::spawn(cfg).map_err(|e| format!("failed to spawn server: {e}"))?;
+            if has_filelist {
+                let _ = handle.build_index()?;
+            }
+            eprintln!("vericore-daemon listening on tcp://{addr}");
+            serve_tcp(&addr, handle).map_err(|e| format!("tcp transport error: {e}"))
+        }
+        #[cfg(unix)]
+        DaemonTransport::Unix(path) => {
+            let handle =
+                ServerHandle::spawn(cfg).map_err(|e| format!("failed to spawn server: {e}"))?;
+            if has_filelist {
+                let _ = handle.build_index()?;
+            }
+            eprintln!("vericore-daemon listening on unix://{}", path.display());
+            serve_unix(&path, handle).map_err(|e| format!("unix socket transport error: {e}"))
+        }
+    }
+}
+
+fn run_waiver_audit(opts: WaiverAuditOptions) -> Result<(), String> {
+    let parsed = parse_filelist(&opts.filelist)?;
+    let root_dir = opts
+        .filelist
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let cache_dir = opts
+        .cache_dir
+        .unwrap_or_else(|| root_dir.join(".vericore/cache"));
+
+    let policy = load_policy(&root_dir, opts.config_path.as_deref())?;
+    let waivers = WaiverFile::load_from_path(&opts.waiver_path).map_err(|e| {
+        format!(
+            "failed to load waivers '{}': {e}",
+            opts.waiver_path.display()
+        )
+    })?;
+
+    let cfg = DbConfig {
+        root_dir,
+        cache_dir,
+        source_files: parsed.source_files,
+        include_dirs: parsed.include_dirs,
+        defines: parsed.defines,
+    };
+
+    let (mut db, _report) =
+        VeriCoreDb::build_cold(cfg).map_err(|e| format!("build_cold failed: {e}"))?;
+    let (_evaluated, audit) = evaluate_db_findings(&mut db, &policy, &waivers)?;
+
+    if let Some(prefix) = &opts.promote_prefix {
+        let promoted = waivers.promote(prefix);
+        if let Some(out_path) = &opts.out_path {
+            promoted
+                .save_to_path(out_path)
+                .map_err(|e| format!("failed to save promoted waivers: {e}"))?;
+        }
+    }
+
+    if let Some(json_path) = &opts.json_out {
+        write_json_pretty(json_path, &audit)?;
+    }
+
+    println!(
+        "waiver-audit: total={} active={} waived={} stale={}",
+        audit.total_findings,
+        audit.active_findings,
+        audit.waived_findings,
+        audit.stale_waivers.len()
+    );
+    for stale in &audit.stale_waivers {
+        eprintln!("stale waiver: {} ({})", stale.id, stale.rule_id);
+    }
+
+    if opts.fail_on_stale && !audit.stale_waivers.is_empty() {
+        return Err(format!(
+            "waiver-audit found {} stale waiver(s)",
+            audit.stale_waivers.len()
+        ));
+    }
+    Ok(())
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    let idx = ((p * sorted.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[idx]
 }
 
 fn run_bench_m0(fixture: PathBuf, iterations: usize, json_out: PathBuf) -> Result<(), String> {
@@ -454,14 +922,7 @@ fn run_bench_m0_inner(
         bridge_metrics,
     };
 
-    if let Some(parent) = json_out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
-    }
-    let json_bytes = serde_json::to_vec_pretty(&json_report)
-        .map_err(|e| format!("failed to serialize JSON report: {e}"))?;
-    fs::write(json_out, json_bytes)
-        .map_err(|e| format!("failed to write '{}': {e}", json_out.display()))?;
+    write_json_pretty(json_out, &json_report)?;
 
     println!(
         "bench-m0: modules={} cold_ms={:.3} warm_hits={}/{} warm_ms={:.3} \
@@ -515,10 +976,9 @@ fn main() -> ExitCode {
             print_usage();
             Ok(())
         }
-        Command::Check {
-            filelist,
-            cache_dir,
-        } => run_check(filelist, cache_dir),
+        Command::Check(opts) => run_check(opts),
+        Command::Daemon(opts) => run_daemon(opts),
+        Command::WaiverAudit(opts) => run_waiver_audit(opts),
         Command::BenchM0 {
             fixture,
             iterations,
@@ -540,22 +1000,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_check_and_bench_args() {
+    fn parse_m1_subcommands() {
         let check = parse_args([
             "vericore-cli".to_string(),
-            "check".to_string(),
+            "ci-run".to_string(),
             "--filelist".to_string(),
             "tests/fixtures/bench-100mod/filelist.f".to_string(),
             "--cache-dir".to_string(),
             "/tmp/vc-cache".to_string(),
+            "--sarif-out".to_string(),
+            "/tmp/out.sarif".to_string(),
+            "--fail-on-warning".to_string(),
         ])
-        .expect("parse check");
+        .expect("parse ci-run");
         assert_eq!(
             check,
-            Command::Check {
+            Command::Check(CheckOptions {
+                subcommand: "ci-run",
                 filelist: PathBuf::from("tests/fixtures/bench-100mod/filelist.f"),
                 cache_dir: Some(PathBuf::from("/tmp/vc-cache")),
-            }
+                config_path: None,
+                waiver_path: None,
+                sarif_out: Some(PathBuf::from("/tmp/out.sarif")),
+                json_out: None,
+                fail_on_warning: true,
+            })
+        );
+
+        let daemon = parse_args([
+            "vericore-cli".to_string(),
+            "daemon".to_string(),
+            "--tcp".to_string(),
+            "127.0.0.1:9257".to_string(),
+        ])
+        .expect("parse daemon");
+        assert_eq!(
+            daemon,
+            Command::Daemon(DaemonOptions {
+                transport: DaemonTransport::Tcp("127.0.0.1:9257".to_string()),
+                filelist: None,
+                cache_dir: None,
+                config_path: None,
+                waiver_path: None,
+                formatter_bin: None,
+            })
+        );
+
+        let lsp = parse_args(["vericore-cli".to_string(), "lsp".to_string()]).expect("parse lsp");
+        assert_eq!(
+            lsp,
+            Command::Daemon(DaemonOptions {
+                transport: DaemonTransport::Stdio,
+                filelist: None,
+                cache_dir: None,
+                config_path: None,
+                waiver_path: None,
+                formatter_bin: None,
+            })
+        );
+
+        let audit = parse_args([
+            "vericore-cli".to_string(),
+            "waiver-audit".to_string(),
+            "--filelist".to_string(),
+            "f.f".to_string(),
+            "--waivers".to_string(),
+            "w.vcw.toml".to_string(),
+            "--promote-prefix".to_string(),
+            "soc_top.u_sub".to_string(),
+            "--fail-on-stale".to_string(),
+        ])
+        .expect("parse waiver-audit");
+        assert_eq!(
+            audit,
+            Command::WaiverAudit(WaiverAuditOptions {
+                filelist: PathBuf::from("f.f"),
+                waiver_path: PathBuf::from("w.vcw.toml"),
+                config_path: None,
+                cache_dir: None,
+                promote_prefix: Some("soc_top.u_sub".to_string()),
+                out_path: None,
+                json_out: None,
+                fail_on_stale: true,
+            })
         );
 
         let bench = parse_args([
@@ -602,22 +1129,33 @@ mod tests {
         fs::write(&broken_f, "broken.sv\n").unwrap();
         let cache_dir = base.join("cache");
 
+        let mk_opts = |f: PathBuf, c: PathBuf| CheckOptions {
+            subcommand: "check",
+            filelist: f,
+            cache_dir: Some(c),
+            config_path: None,
+            waiver_path: None,
+            sarif_out: None,
+            json_out: None,
+            fail_on_warning: false,
+        };
+
         // Cold run must fail.
-        assert!(run_check(broken_f.clone(), Some(cache_dir.clone())).is_err());
+        assert!(run_check(mk_opts(broken_f.clone(), cache_dir.clone())).is_err());
         // Warm cache-hit run must ALSO fail.
-        assert!(run_check(broken_f, Some(cache_dir)).is_err());
+        assert!(run_check(mk_opts(broken_f, cache_dir)).is_err());
 
         // 0-module unparseable RTL must fail.
         let bad_sv = base.join("bad.sv");
         fs::write(&bad_sv, "module ??? ;;; (((\n").unwrap();
         let bad_f = base.join("bad.f");
         fs::write(&bad_f, "bad.sv\n").unwrap();
-        assert!(run_check(bad_f, Some(base.join("bad_cache"))).is_err());
+        assert!(run_check(mk_opts(bad_f, base.join("bad_cache"))).is_err());
 
         // Clean 100-module fixture passes.
         let bench_f = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/bench-100mod/filelist.f");
-        assert!(run_check(bench_f, Some(base.join("bench_cache"))).is_ok());
+        assert!(run_check(mk_opts(bench_f, base.join("bench_cache"))).is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }
