@@ -13,3 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 vericore-db = { version = "0.1.0", path = "../vericore-db" }
 vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+vericore-lsp = { version = "0.1.0", path = "../vericore-lsp" }
+vericore-rpc = { version = "0.1.0", path = "../vericore-rpc" }
+vericore-rules = { version = "0.1.0", path = "../vericore-rules" }
+vericore-waiver = { version = "0.1.0", path = "../vericore-waiver" }

@@ -361,6 +361,10 @@ dependencies = [
  "serde_json",
  "vericore-db",
  "vericore-ir",
+ "vericore-lsp",
+ "vericore-rpc",
+ "vericore-rules",
+ "vericore-waiver",
 ]
 
 [[package]]
@@ -414,6 +418,16 @@ version = "0.1.0"
 [[package]]
 name = "vericore-rpc"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vericore-db",
+ "vericore-ir",
+ "vericore-lsp",
+ "vericore-rules",
+ "vericore-waiver",
+]
 
 [[package]]
 name = "vericore-rules"
