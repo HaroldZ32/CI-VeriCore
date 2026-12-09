@@ -265,35 +265,31 @@ fn run_check(filelist: PathBuf, cache_dir: Option<PathBuf>) -> Result<(), String
 
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
-    for module in &db.dag().modules {
-        if let Some(ir) = db.get_ir(module) {
-            for diag in &ir.diagnostics {
-                match diag.severity {
-                    DiagSeverity::Error => {
-                        error_count += 1;
-                        eprintln!(
-                            "error[{}] {}:{}:{}: {}",
-                            diag.code,
-                            diag.span.file,
-                            diag.span.start_line,
-                            diag.span.start_col,
-                            diag.message
-                        );
-                    }
-                    DiagSeverity::Warning => {
-                        warning_count += 1;
-                        eprintln!(
-                            "warning[{}] {}:{}:{}: {}",
-                            diag.code,
-                            diag.span.file,
-                            diag.span.start_line,
-                            diag.span.start_col,
-                            diag.message
-                        );
-                    }
-                    DiagSeverity::Info | DiagSeverity::Hint => {}
-                }
+    for diag in db.collect_diagnostics() {
+        match diag.severity {
+            DiagSeverity::Error => {
+                error_count += 1;
+                eprintln!(
+                    "error[{}] {}:{}:{}: {}",
+                    diag.code,
+                    diag.span.file,
+                    diag.span.start_line,
+                    diag.span.start_col,
+                    diag.message
+                );
             }
+            DiagSeverity::Warning => {
+                warning_count += 1;
+                eprintln!(
+                    "warning[{}] {}:{}:{}: {}",
+                    diag.code,
+                    diag.span.file,
+                    diag.span.start_line,
+                    diag.span.start_col,
+                    diag.message
+                );
+            }
+            DiagSeverity::Info | DiagSeverity::Hint => {}
         }
     }
 
@@ -581,5 +577,48 @@ mod tests {
                 json_out: PathBuf::from("evidence/local-m0/bench-100mod-raw.json"),
             }
         );
+    }
+
+    #[test]
+    fn run_check_fails_on_cold_and_warm_broken_rtl_and_zero_module_unparseable_rtl() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = env::temp_dir().join(format!(
+            "vericore_cli_unit_check_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let broken_sv = base.join("broken.sv");
+        fs::write(
+            &broken_sv,
+            "module broken(input logic a, output logic y);\n  assign y = undeclared_sig;\nendmodule\n",
+        )
+        .unwrap();
+        let broken_f = base.join("err.f");
+        fs::write(&broken_f, "broken.sv\n").unwrap();
+        let cache_dir = base.join("cache");
+
+        // Cold run must fail.
+        assert!(run_check(broken_f.clone(), Some(cache_dir.clone())).is_err());
+        // Warm cache-hit run must ALSO fail.
+        assert!(run_check(broken_f, Some(cache_dir)).is_err());
+
+        // 0-module unparseable RTL must fail.
+        let bad_sv = base.join("bad.sv");
+        fs::write(&bad_sv, "module ??? ;;; (((\n").unwrap();
+        let bad_f = base.join("bad.f");
+        fs::write(&bad_f, "bad.sv\n").unwrap();
+        assert!(run_check(bad_f, Some(base.join("bad_cache"))).is_err());
+
+        // Clean 100-module fixture passes.
+        let bench_f = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/bench-100mod/filelist.f");
+        assert!(run_check(bench_f, Some(base.join("bench_cache"))).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

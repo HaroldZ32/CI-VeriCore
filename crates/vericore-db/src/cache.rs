@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use vericore_ir::{LINT_ILM_SCHEMA_VERSION, LintIlm};
+use vericore_ir::{Diagnostic, LINT_ILM_SCHEMA_VERSION, LintIlm};
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -16,6 +16,8 @@ pub struct CachedIlmRecord {
     pub package_hashes: BTreeMap<String, u64>,
     pub child_interface_hashes: BTreeMap<String, u64>,
     pub ilm: LintIlm,
+    #[serde(default)]
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 fn sanitize_module_filename(module_name: &str) -> String {
@@ -45,7 +47,7 @@ pub(crate) fn try_load_valid_ilm(
     expected_source_hash: u64,
     expected_package_hashes: &BTreeMap<String, u64>,
     expected_child_interface_hashes: &BTreeMap<String, u64>,
-) -> Option<LintIlm> {
+) -> Option<CachedIlmRecord> {
     let path = ilm_cache_path(cache_dir, module_name, param_hash);
     let bytes = fs::read(&path).ok()?;
     let record: CachedIlmRecord = serde_json::from_slice(&bytes).ok()?;
@@ -69,7 +71,7 @@ pub(crate) fn try_load_valid_ilm(
         return None;
     }
 
-    Some(record.ilm)
+    Some(record)
 }
 
 pub(crate) fn write_ilm_record_atomic(
