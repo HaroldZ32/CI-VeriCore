@@ -5,5 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vericore-db = { version = "0.1.0", path = "../vericore-db" }
+vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+vericore-rules = { version = "0.1.0", path = "../vericore-rules" }
+vericore-waiver = { version = "0.1.0", path = "../vericore-waiver" }
+
 [lints]
 workspace = true

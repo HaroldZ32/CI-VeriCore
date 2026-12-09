@@ -397,6 +397,15 @@ version = "0.1.0"
 [[package]]
 name = "vericore-lsp"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vericore-db",
+ "vericore-ir",
+ "vericore-rules",
+ "vericore-waiver",
+]
 
 [[package]]
 name = "vericore-rca"
