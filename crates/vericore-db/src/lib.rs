@@ -1,0 +1,1056 @@
+//! Incremental Module DAG and on-disk Lint-ILM cache database for CI-VeriCore.
+
+#![forbid(unsafe_code)]
+
+mod cache;
+mod dag;
+
+pub use cache::CachedIlmRecord;
+pub use dag::ModuleDag;
+pub use vericore_slang_bridge::BridgeMetrics;
+
+use cache::{ilm_cache_path, try_load_valid_ilm, write_ilm_record_atomic};
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
+use thiserror::Error;
+use vericore_ir::{Diagnostic, LINT_ILM_SCHEMA_VERSION, LintIlm, ModuleIr, fnv1a_64};
+use vericore_slang_bridge::{
+    BridgeError, ChildStubInput, FileParseSummary, SandboxElabRequest, SlangSession,
+};
+
+const MISSING_PKG_SENTINEL: &[u8] = b"__vericore_missing_pkg__";
+
+/// Configuration for building and querying a [`VeriCoreDb`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbConfig {
+    pub root_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub source_files: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub defines: Vec<String>,
+}
+
+/// Classification of an incremental file edit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EditTier {
+    NoOp,
+    Tier1BodyOnly,
+    Tier2InterfaceChange,
+}
+
+/// Summary report produced by [`VeriCoreDb::build_cold`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColdBuildReport {
+    pub total_modules: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub elapsed_ms: f64,
+}
+
+/// Summary report produced by [`VeriCoreDb::apply_file_edit`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditReport {
+    pub tier: EditTier,
+    pub reelaborated_modules: Vec<String>,
+    pub dirty_cone_modules: Vec<String>,
+    pub elapsed_ms: f64,
+}
+
+/// Errors returned by [`VeriCoreDb`] operations.
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("unknown file not registered in database: {0}")]
+    UnknownFile(PathBuf),
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("JSON serialization/deserialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Slang bridge error: {0}")]
+    Bridge(#[from] BridgeError),
+}
+
+#[derive(Clone, Debug)]
+struct StoredStub {
+    module_name: String,
+    stub_text: String,
+    stub_text_hash: u64,
+}
+
+#[derive(Clone, Debug)]
+struct FileRecord {
+    path_str: String,
+    content_hash: u64,
+    summary: FileParseSummary,
+}
+
+/// IncrementalRTL database maintaining a [`ModuleDag`], Slang `SyntaxTree` + stub session, and
+/// on-disk `Lint-ILM` cache.
+pub struct VeriCoreDb {
+    config: DbConfig,
+    include_dir_strs: Vec<String>,
+    session: SlangSession,
+    dag: ModuleDag,
+    file_records: BTreeMap<PathBuf, FileRecord>,
+    path_aliases: HashMap<PathBuf, PathBuf>,
+    package_to_file: BTreeMap<String, PathBuf>,
+    module_stubs: BTreeMap<String, StoredStub>,
+    ilms: BTreeMap<String, LintIlm>,
+    irs: BTreeMap<String, ModuleIr>,
+    cached_diagnostics: HashMap<String, Vec<Diagnostic>>,
+}
+
+impl VeriCoreDb {
+    /// Parses all configured source files, constructs the [`ModuleDag`], and validates/populates
+    /// the on-disk `Lint-ILM` cache in bottom-up topological order.
+    pub fn build_cold(config: DbConfig) -> Result<(Self, ColdBuildReport), DbError> {
+        let start = Instant::now();
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let root_dir = resolve_base_dir(&cwd, &config.root_dir);
+
+        let include_dir_strs: Vec<String> = config
+            .include_dirs
+            .iter()
+            .map(|dir| {
+                let resolved = resolve_against_root(&cwd, &root_dir, dir);
+                resolved.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        let mut db = Self {
+            config,
+            include_dir_strs: include_dir_strs.clone(),
+            session: SlangSession::new()?,
+            dag: ModuleDag::default(),
+            file_records: BTreeMap::new(),
+            path_aliases: HashMap::new(),
+            package_to_file: BTreeMap::new(),
+            module_stubs: BTreeMap::new(),
+            ilms: BTreeMap::new(),
+            irs: BTreeMap::new(),
+            cached_diagnostics: HashMap::new(),
+        };
+
+        let defines = db.config.defines.clone();
+        let inc_refs: Vec<&str> = include_dir_strs.iter().map(String::as_str).collect();
+        let def_refs: Vec<&str> = defines.iter().map(String::as_str).collect();
+
+        let source_files = db.config.source_files.clone();
+        for orig_path in source_files {
+            let canonical = resolve_against_root(&cwd, &root_dir, &orig_path);
+            db.path_aliases.insert(orig_path.clone(), canonical.clone());
+            db.path_aliases.insert(canonical.clone(), canonical.clone());
+            if let Ok(rel) = canonical.strip_prefix(&root_dir) {
+                db.path_aliases.insert(rel.to_path_buf(), canonical.clone());
+            }
+
+            if db.file_records.contains_key(&canonical) {
+                continue;
+            }
+
+            let content = fs::read_to_string(&canonical).map_err(|source| DbError::Io {
+                path: canonical.clone(),
+                source,
+            })?;
+            let path_str = canonical.to_string_lossy().into_owned();
+            let summary = db
+                .session
+                .upsert_file(&path_str, &content, &inc_refs, &def_refs)?;
+            let content_hash = summary.content_hash;
+            db.update_stubs_from_summary(&summary);
+            db.file_records.insert(
+                canonical,
+                FileRecord {
+                    path_str,
+                    content_hash,
+                    summary,
+                },
+            );
+        }
+
+        db.rebuild_dag();
+
+        let topo_order = db.dag.bottom_up_order();
+        let mut cache_hits = 0usize;
+        let mut cache_misses = 0usize;
+
+        for module_name in &topo_order {
+            let Some(file_path) = db.dag.module_to_file.get(module_name).cloned() else {
+                continue;
+            };
+            let source_hash = db
+                .file_records
+                .get(&file_path)
+                .map(|r| r.content_hash)
+                .unwrap_or(0);
+            let expected_pkgs = db.compute_package_hashes_for_file(&file_path);
+            let (expected_children, all_children_ready) =
+                db.compute_child_interface_hashes(module_name);
+
+            if all_children_ready
+                && let Some(cached_record) = try_load_valid_ilm(
+                    &db.config.cache_dir,
+                    module_name,
+                    0,
+                    source_hash,
+                    &expected_pkgs,
+                    &expected_children,
+                )
+            {
+                cache_hits += 1;
+                db.ilms.insert(module_name.clone(), cached_record.ilm);
+                db.cached_diagnostics
+                    .insert(module_name.clone(), cached_record.diagnostics);
+                continue;
+            }
+
+            cache_misses += 1;
+            let ir = db.elaborate_module_internal(module_name)?;
+            let ilm = ir.ilm.clone();
+            db.persist_ilm_record(module_name, &file_path, &ilm, &ir.diagnostics)?;
+            db.cached_diagnostics.remove(module_name);
+            db.ilms.insert(module_name.clone(), ilm);
+            db.irs.insert(module_name.clone(), ir);
+        }
+
+        let report = ColdBuildReport {
+            total_modules: db.dag.modules.len(),
+            cache_hits,
+            cache_misses,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        };
+        Ok((db, report))
+    }
+
+    /// Incrementally applies an in-memory content edit to a registered source file.
+    pub fn apply_file_edit(
+        &mut self,
+        path: &Path,
+        new_content: &str,
+    ) -> Result<EditReport, DbError> {
+        let start = Instant::now();
+        let canonical = self
+            .resolve_registered_path(path)
+            .ok_or_else(|| DbError::UnknownFile(path.to_path_buf()))?;
+
+        let new_hash = fnv1a_64(new_content.as_bytes());
+        let old_record = self
+            .file_records
+            .get(&canonical)
+            .ok_or_else(|| DbError::UnknownFile(path.to_path_buf()))?
+            .clone();
+
+        if new_hash == old_record.content_hash {
+            return Ok(EditReport {
+                tier: EditTier::NoOp,
+                reelaborated_modules: Vec::new(),
+                dirty_cone_modules: Vec::new(),
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        let inc_refs: Vec<&str> = self.include_dir_strs.iter().map(String::as_str).collect();
+        let def_refs: Vec<&str> = self.config.defines.iter().map(String::as_str).collect();
+        let new_summary =
+            self.session
+                .upsert_file(&old_record.path_str, new_content, &inc_refs, &def_refs)?;
+
+        let old_declared_modules = old_record.summary.declared_modules.clone();
+        let old_declared_packages = old_record.summary.declared_packages.clone();
+        let new_declared_modules = new_summary.declared_modules.clone();
+        let new_declared_packages = new_summary.declared_packages.clone();
+
+        // Capture old parents of modules previously declared in this file before DAG reconciliation.
+        let mut old_parents_of_removed: BTreeSet<String> = BTreeSet::new();
+        for old_mod in &old_declared_modules {
+            if !new_declared_modules.contains(old_mod)
+                && let Some(parents) = self.dag.parents.get(old_mod)
+            {
+                old_parents_of_removed.extend(parents.iter().cloned());
+            }
+        }
+
+        // Remove stale stubs for modules that disappeared from this file.
+        for old_mod in &old_declared_modules {
+            if !new_declared_modules.contains(old_mod) {
+                self.module_stubs.remove(old_mod);
+                self.ilms.remove(old_mod);
+                self.irs.remove(old_mod);
+                self.cached_diagnostics.remove(old_mod);
+            }
+        }
+
+        self.update_stubs_from_summary(&new_summary);
+        self.file_records.insert(
+            canonical.clone(),
+            FileRecord {
+                path_str: old_record.path_str,
+                content_hash: new_summary.content_hash,
+                summary: new_summary,
+            },
+        );
+        self.rebuild_dag();
+
+        // Package edits conservatively propagate as Tier2InterfaceChange across package dependents.
+        if !old_declared_packages.is_empty() || !new_declared_packages.is_empty() {
+            let mut seed_pkgs: BTreeSet<String> = BTreeSet::new();
+            seed_pkgs.extend(old_declared_packages);
+            seed_pkgs.extend(new_declared_packages);
+
+            let mut seed_dirty = self.collect_transitive_package_dependents(&seed_pkgs);
+            seed_dirty.extend(new_declared_modules);
+            seed_dirty.extend(old_parents_of_removed);
+
+            let reelaborated = self.reelaborate_dirty_cone(seed_dirty)?;
+            return Ok(EditReport {
+                tier: EditTier::Tier2InterfaceChange,
+                dirty_cone_modules: reelaborated.clone(),
+                reelaborated_modules: reelaborated,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        let declared_changed = old_declared_modules != new_declared_modules;
+        if new_declared_modules.is_empty() {
+            let reelaborated = if old_parents_of_removed.is_empty() {
+                Vec::new()
+            } else {
+                self.reelaborate_dirty_cone(old_parents_of_removed)?
+            };
+            let tier = if declared_changed {
+                EditTier::Tier2InterfaceChange
+            } else {
+                EditTier::Tier1BodyOnly
+            };
+            return Ok(EditReport {
+                tier,
+                dirty_cone_modules: reelaborated.clone(),
+                reelaborated_modules: reelaborated,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        let mut reelaborated = Vec::with_capacity(new_declared_modules.len());
+        let mut tier2_triggers: BTreeSet<String> = old_parents_of_removed;
+        let mut any_hash_changed = declared_changed;
+
+        for mod_name in &new_declared_modules {
+            let prev_ilm = self.ilms.get(mod_name).cloned();
+            let ir = self.elaborate_module_internal(mod_name)?;
+            let new_ilm = ir.ilm.clone();
+
+            let changed = match &prev_ilm {
+                Some(prev) => {
+                    prev.interface_hash != new_ilm.interface_hash
+                        || prev.summary_hash != new_ilm.summary_hash
+                }
+                None => true,
+            };
+
+            if changed {
+                any_hash_changed = true;
+                if let Some(parents) = self.dag.parents.get(mod_name) {
+                    tier2_triggers.extend(parents.iter().cloned());
+                }
+            }
+
+            self.persist_ilm_record(mod_name, &canonical, &new_ilm, &ir.diagnostics)?;
+            self.cached_diagnostics.remove(mod_name);
+            self.ilms.insert(mod_name.clone(), new_ilm);
+            self.irs.insert(mod_name.clone(), ir);
+            reelaborated.push(mod_name.clone());
+        }
+
+        if !any_hash_changed {
+            return Ok(EditReport {
+                tier: EditTier::Tier1BodyOnly,
+                dirty_cone_modules: reelaborated.clone(),
+                reelaborated_modules: reelaborated,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        if !tier2_triggers.is_empty() {
+            let parent_reelab = self.reelaborate_dirty_cone(tier2_triggers)?;
+            reelaborated.extend(parent_reelab);
+        }
+
+        Ok(EditReport {
+            tier: EditTier::Tier2InterfaceChange,
+            dirty_cone_modules: reelaborated.clone(),
+            reelaborated_modules: reelaborated,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Returns the current [`ModuleDag`].
+    #[must_use]
+    pub fn dag(&self) -> &ModuleDag {
+        &self.dag
+    }
+
+    /// Returns the cached or elaborated [`LintIlm`] for the canonical default-parameter
+    /// specialization (`param_hash == 0`) of `module`.
+    #[must_use]
+    pub fn get_ilm(&self, module: &str) -> Option<&LintIlm> {
+        self.ilms.get(module)
+    }
+
+    /// Returns the full in-memory [`ModuleIr`] for `module` if elaborated during this session.
+    #[must_use]
+    pub fn get_ir(&self, module: &str) -> Option<&ModuleIr> {
+        self.irs.get(module)
+    }
+
+    /// Returns cumulative bridge cache and sandbox elaboration counters.
+    #[must_use]
+    pub fn bridge_metrics(&self) -> BridgeMetrics {
+        self.session.metrics()
+    }
+
+    /// Collects all file-level parse diagnostics (covering 0-module unparseable files) and
+    /// module-level diagnostics (from in-memory `ModuleIr` or disk-cached `CachedIlmRecord`),
+    /// deduplicated deterministically by `(span.file, span.start_line, span.start_col, code, message)`.
+    #[must_use]
+    pub fn collect_diagnostics(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, u32, u32, String, String)> = HashSet::new();
+
+        let mut push_diag = |diag: &Diagnostic| {
+            let key = (
+                diag.span.file.clone(),
+                diag.span.start_line,
+                diag.span.start_col,
+                diag.code.clone(),
+                diag.message.clone(),
+            );
+            if seen.insert(key) {
+                out.push(diag.clone());
+            }
+        };
+
+        for rec in self.file_records.values() {
+            for diag in &rec.summary.diagnostics {
+                push_diag(diag);
+            }
+        }
+
+        for module_name in &self.dag.modules {
+            if let Some(ir) = self.irs.get(module_name) {
+                for diag in &ir.diagnostics {
+                    push_diag(diag);
+                }
+            } else if let Some(diags) = self.cached_diagnostics.get(module_name) {
+                for diag in diags {
+                    push_diag(diag);
+                }
+            }
+        }
+
+        out
+    }
+
+    fn resolve_registered_path(&self, path: &Path) -> Option<PathBuf> {
+        if let Some(canon) = self.path_aliases.get(path)
+            && self.file_records.contains_key(canon)
+        {
+            return Some(canon.clone());
+        }
+
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let root_dir = resolve_base_dir(&cwd, &self.config.root_dir);
+        let candidate = resolve_against_root(&cwd, &root_dir, path);
+        if self.file_records.contains_key(&candidate) {
+            return Some(candidate);
+        }
+
+        let cwd_cand = canonical_or_lexical(&absolutize_with_base(&cwd, path));
+        if self.file_records.contains_key(&cwd_cand) {
+            return Some(cwd_cand);
+        }
+
+        let root_cand = canonical_or_lexical(&absolutize_with_base(&root_dir, path));
+        if self.file_records.contains_key(&root_cand) {
+            return Some(root_cand);
+        }
+
+        None
+    }
+
+    fn update_stubs_from_summary(&mut self, summary: &FileParseSummary) {
+        for stub in &summary.module_stubs {
+            let stub_text = stub.to_sv_stub();
+            let stub_text_hash = fnv1a_64(stub_text.as_bytes());
+            self.module_stubs.insert(
+                stub.module_name.clone(),
+                StoredStub {
+                    module_name: stub.module_name.clone(),
+                    stub_text,
+                    stub_text_hash,
+                },
+            );
+        }
+    }
+
+    fn rebuild_dag(&mut self) {
+        let mut dag = ModuleDag::default();
+        let mut pkg_to_file = BTreeMap::new();
+
+        for (file_path, rec) in &self.file_records {
+            for pkg in &rec.summary.declared_packages {
+                pkg_to_file.insert(pkg.clone(), file_path.clone());
+            }
+
+            if !rec.summary.declared_modules.is_empty() {
+                dag.file_to_modules
+                    .insert(file_path.clone(), rec.summary.declared_modules.clone());
+            }
+
+            for mod_name in &rec.summary.declared_modules {
+                dag.modules.insert(mod_name.clone());
+                dag.module_to_file
+                    .insert(mod_name.clone(), file_path.clone());
+                dag.children.entry(mod_name.clone()).or_default();
+                dag.parents.entry(mod_name.clone()).or_default();
+
+                for inst_mod in &rec.summary.instantiated_modules {
+                    if inst_mod == mod_name {
+                        continue;
+                    }
+                    dag.children
+                        .entry(mod_name.clone())
+                        .or_default()
+                        .insert(inst_mod.clone());
+                    dag.parents
+                        .entry(inst_mod.clone())
+                        .or_default()
+                        .insert(mod_name.clone());
+                }
+
+                for pkg in &rec.summary.referenced_packages {
+                    dag.package_dependents
+                        .entry(pkg.clone())
+                        .or_default()
+                        .insert(mod_name.clone());
+                }
+            }
+        }
+
+        self.package_to_file = pkg_to_file;
+        self.dag = dag;
+    }
+
+    fn collect_transitive_package_dependents(
+        &self,
+        seed_packages: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        // Expand package-to-package dependencies first: if pkg_b imports pkg_a and pkg_a changed,
+        // modules depending on pkg_b are also affected.
+        let mut affected_pkgs: BTreeSet<String> = seed_packages.clone();
+        let mut queue: Vec<String> = seed_packages.iter().cloned().collect();
+        while let Some(pkg) = queue.pop() {
+            for rec in self.file_records.values() {
+                if rec.summary.referenced_packages.contains(&pkg) {
+                    for decl_pkg in &rec.summary.declared_packages {
+                        if affected_pkgs.insert(decl_pkg.clone()) {
+                            queue.push(decl_pkg.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut dependents = BTreeSet::new();
+        for pkg in &affected_pkgs {
+            if let Some(mods) = self.dag.package_dependents.get(pkg) {
+                dependents.extend(mods.iter().cloned());
+            }
+        }
+        dependents
+    }
+
+    fn collect_referenced_packages_transitive(&self, seed_file: &Path) -> BTreeSet<String> {
+        let mut pkgs = BTreeSet::new();
+        let mut visited_files: HashSet<PathBuf> = HashSet::new();
+        let mut stack: Vec<PathBuf> = vec![seed_file.to_path_buf()];
+
+        while let Some(f) = stack.pop() {
+            if !visited_files.insert(f.clone()) {
+                continue;
+            }
+            if let Some(rec) = self.file_records.get(&f) {
+                for pkg in &rec.summary.referenced_packages {
+                    if pkgs.insert(pkg.clone())
+                        && let Some(pkg_file) = self.package_to_file.get(pkg)
+                    {
+                        stack.push(pkg_file.clone());
+                    }
+                }
+            }
+        }
+        pkgs
+    }
+
+    fn compute_package_hashes_for_file(&self, file_path: &Path) -> BTreeMap<String, u64> {
+        let mut hashes = BTreeMap::new();
+        for pkg in self.collect_referenced_packages_transitive(file_path) {
+            let hash = self
+                .package_to_file
+                .get(&pkg)
+                .and_then(|pf| self.file_records.get(pf))
+                .map_or_else(|| fnv1a_64(MISSING_PKG_SENTINEL), |r| r.content_hash);
+            hashes.insert(pkg, hash);
+        }
+        hashes
+    }
+
+    fn compute_child_interface_hashes(&self, module_name: &str) -> (BTreeMap<String, u64>, bool) {
+        let mut hashes = BTreeMap::new();
+        let mut all_ready = true;
+        if let Some(children) = self.dag.children.get(module_name) {
+            for child in children {
+                if child == module_name || !self.dag.modules.contains(child) {
+                    continue;
+                }
+                if let Some(child_ilm) = self.ilms.get(child) {
+                    hashes.insert(child.clone(), child_ilm.interface_hash);
+                } else {
+                    all_ready = false;
+                }
+            }
+        }
+        (hashes, all_ready)
+    }
+
+    fn persist_ilm_record(
+        &self,
+        module_name: &str,
+        file_path: &Path,
+        ilm: &LintIlm,
+        diagnostics: &[Diagnostic],
+    ) -> Result<(), DbError> {
+        let source_content_hash = self
+            .file_records
+            .get(file_path)
+            .map(|r| r.content_hash)
+            .unwrap_or(0);
+        let package_hashes = self.compute_package_hashes_for_file(file_path);
+        let (child_interface_hashes, _) = self.compute_child_interface_hashes(module_name);
+
+        let record = CachedIlmRecord {
+            schema_version: LINT_ILM_SCHEMA_VERSION,
+            source_content_hash,
+            package_hashes,
+            child_interface_hashes,
+            ilm: ilm.clone(),
+            diagnostics: diagnostics.to_vec(),
+        };
+        write_ilm_record_atomic(&self.config.cache_dir, module_name, ilm.param_hash, &record)
+    }
+
+    fn elaborate_module_internal(&mut self, module_name: &str) -> Result<ModuleIr, DbError> {
+        let target_file = self
+            .dag
+            .module_to_file
+            .get(module_name)
+            .cloned()
+            .ok_or_else(|| {
+                DbError::Bridge(BridgeError::FfiError(format!(
+                    "module '{module_name}' not mapped to any source file"
+                )))
+            })?;
+
+        let target_rec = self
+            .file_records
+            .get(&target_file)
+            .ok_or_else(|| DbError::UnknownFile(target_file.clone()))?;
+
+        // Gather package files needed by target_file and its instantiated child stubs,
+        // plus any transitive package dependencies, excluding target_file itself.
+        let mut needed_pkg_files: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut pkg_queue: Vec<String> = target_rec.summary.referenced_packages.clone();
+
+        for inst_mod in &target_rec.summary.instantiated_modules {
+            if let Some(child_file) = self.dag.module_to_file.get(inst_mod)
+                && let Some(child_rec) = self.file_records.get(child_file)
+            {
+                pkg_queue.extend(child_rec.summary.referenced_packages.iter().cloned());
+            }
+        }
+
+        let mut seen_pkgs: HashSet<String> = HashSet::new();
+        while let Some(pkg) = pkg_queue.pop() {
+            if !seen_pkgs.insert(pkg.clone()) {
+                continue;
+            }
+            if let Some(pkg_file) = self.package_to_file.get(&pkg) {
+                if pkg_file != &target_file {
+                    needed_pkg_files.insert(pkg_file.clone());
+                }
+                if let Some(pkg_rec) = self.file_records.get(pkg_file) {
+                    pkg_queue.extend(pkg_rec.summary.referenced_packages.iter().cloned());
+                }
+            }
+        }
+
+        // Strictly exclude modules declared in target_file or any package_files from child_stubs.
+        let mut excluded_modules: HashSet<&str> = HashSet::new();
+        for m in &target_rec.summary.declared_modules {
+            excluded_modules.insert(m.as_str());
+        }
+        for pkg_file in &needed_pkg_files {
+            if let Some(pkg_rec) = self.file_records.get(pkg_file) {
+                for m in &pkg_rec.summary.declared_modules {
+                    excluded_modules.insert(m.as_str());
+                }
+            }
+        }
+
+        let package_file_strs: Vec<&str> = needed_pkg_files
+            .iter()
+            .filter_map(|p| self.file_records.get(p).map(|r| r.path_str.as_str()))
+            .collect();
+
+        let mut stub_inputs: Vec<ChildStubInput<'_>> = Vec::new();
+        let mut seen_stubs: HashSet<&str> = HashSet::new();
+        for inst_mod in &target_rec.summary.instantiated_modules {
+            let name = inst_mod.as_str();
+            if excluded_modules.contains(name) || !seen_stubs.insert(name) {
+                continue;
+            }
+            if let Some(stub) = self.module_stubs.get(name) {
+                stub_inputs.push(ChildStubInput {
+                    module_name: stub.module_name.as_str(),
+                    stub_text: stub.stub_text.as_str(),
+                    stub_text_hash: stub.stub_text_hash,
+                });
+            }
+        }
+
+        let ir = self.session.elaborate_module_sandbox(SandboxElabRequest {
+            target_module: module_name,
+            target_file: target_rec.path_str.as_str(),
+            package_files: &package_file_strs,
+            child_stubs: &stub_inputs,
+            param_overrides: &[],
+        })?;
+
+        Ok(ir)
+    }
+
+    fn reelaborate_dirty_cone(
+        &mut self,
+        seed_modules: BTreeSet<String>,
+    ) -> Result<Vec<String>, DbError> {
+        let topo_order = self.dag.bottom_up_order();
+        let topo_rank: HashMap<String, usize> = topo_order
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| (m.clone(), idx))
+            .collect();
+
+        let mut heap: BinaryHeap<Reverse<(usize, String)>> = BinaryHeap::new();
+        let mut scheduled: HashSet<String> = HashSet::new();
+
+        for mod_name in seed_modules {
+            if let Some(&rank) = topo_rank.get(&mod_name)
+                && scheduled.insert(mod_name.clone())
+            {
+                heap.push(Reverse((rank, mod_name)));
+            }
+        }
+
+        let mut reelaborated = Vec::new();
+        while let Some(Reverse((_, mod_name))) = heap.pop() {
+            let Some(file_path) = self.dag.module_to_file.get(&mod_name).cloned() else {
+                continue;
+            };
+            let prev_ilm = self.ilms.get(&mod_name).cloned();
+            let ir = self.elaborate_module_internal(&mod_name)?;
+            let new_ilm = ir.ilm.clone();
+
+            let changed = match &prev_ilm {
+                Some(prev) => {
+                    prev.interface_hash != new_ilm.interface_hash
+                        || prev.summary_hash != new_ilm.summary_hash
+                }
+                None => true,
+            };
+
+            self.persist_ilm_record(&mod_name, &file_path, &new_ilm, &ir.diagnostics)?;
+            self.cached_diagnostics.remove(&mod_name);
+            self.ilms.insert(mod_name.clone(), new_ilm);
+            self.irs.insert(mod_name.clone(), ir);
+            reelaborated.push(mod_name.clone());
+
+            if changed && let Some(parents) = self.dag.parents.get(&mod_name) {
+                for parent in parents {
+                    if let Some(&rank) = topo_rank.get(parent)
+                        && scheduled.insert(parent.clone())
+                    {
+                        heap.push(Reverse((rank, parent.clone())));
+                    }
+                }
+            }
+        }
+
+        Ok(reelaborated)
+    }
+
+    /// Returns the expected on-disk `Lint-ILM` cache file path for `module_name` (`param_hash = 0`).
+    #[must_use]
+    pub fn ilm_record_path(&self, module_name: &str) -> PathBuf {
+        ilm_cache_path(&self.config.cache_dir, module_name, 0)
+    }
+}
+
+fn resolve_base_dir(cwd: &Path, dir: &Path) -> PathBuf {
+    let abs = absolutize_with_base(cwd, dir);
+    canonical_or_lexical(&abs)
+}
+
+fn resolve_against_root(cwd: &Path, root_dir: &Path, path: &Path) -> PathBuf {
+    let candidate = if path.is_absolute() || path.exists() {
+        absolutize_with_base(cwd, path)
+    } else {
+        root_dir.join(path)
+    };
+    canonical_or_lexical(&candidate)
+}
+
+fn absolutize_with_base(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_workspace(name: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "vericore_db_unit_{name}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    #[test]
+    fn dag_bottom_up_handles_cycles_without_panicking() {
+        let mut dag = ModuleDag::default();
+        dag.modules.insert("a".to_string());
+        dag.modules.insert("b".to_string());
+        dag.modules.insert("top".to_string());
+
+        dag.children
+            .insert("a".to_string(), ["b".to_string()].into());
+        dag.children
+            .insert("b".to_string(), ["a".to_string()].into());
+        dag.children
+            .insert("top".to_string(), ["a".to_string()].into());
+
+        dag.parents
+            .insert("b".to_string(), ["a".to_string()].into());
+        dag.parents
+            .insert("a".to_string(), ["b".to_string(), "top".to_string()].into());
+
+        let order = dag.bottom_up_order();
+        assert_eq!(order.len(), 3);
+        let pos_a = order.iter().position(|m| m == "a").expect("a present");
+        let pos_top = order.iter().position(|m| m == "top").expect("top present");
+        assert!(pos_a < pos_top);
+    }
+
+    #[test]
+    fn unknown_file_and_noop_and_dag_reconcile() {
+        let ws = temp_workspace("reconcile");
+        let leaf_a = ws.join("leaf_a.sv");
+        let leaf_b = ws.join("leaf_b.sv");
+        let top = ws.join("top.sv");
+
+        fs::write(
+            &leaf_a,
+            "module leaf_a(input logic clk, input logic d, output logic q);\n  always_ff @(posedge clk) q <= d;\nendmodule\n",
+        )
+        .unwrap();
+        fs::write(
+            &leaf_b,
+            "module leaf_b(input logic clk, input logic d, output logic q);\n  always_ff @(posedge clk) q <= ~d;\nendmodule\n",
+        )
+        .unwrap();
+        let top_v1 = "module top(input logic clk, input logic d, output logic q);\n  leaf_a u_a(.clk(clk), .d(d), .q(q));\nendmodule\n";
+        fs::write(&top, top_v1).unwrap();
+
+        let cfg = DbConfig {
+            root_dir: ws.clone(),
+            cache_dir: ws.join(".cache"),
+            source_files: vec![leaf_a.clone(), leaf_b.clone(), top.clone()],
+            include_dirs: vec![],
+            defines: vec![],
+        };
+
+        let (mut db, cold) = VeriCoreDb::build_cold(cfg).expect("cold build");
+        assert_eq!(cold.total_modules, 3);
+        assert_eq!(cold.cache_misses, 3);
+        assert!(db.dag().children["top"].contains("leaf_a"));
+        assert!(!db.dag().children["top"].contains("leaf_b"));
+
+        // Unknown file edit returns DbError::UnknownFile.
+        let err = db
+            .apply_file_edit(Path::new("does_not_exist.sv"), "module x; endmodule")
+            .expect_err("unknown file must error");
+        assert!(matches!(err, DbError::UnknownFile(_)));
+
+        // Identical content returns EditTier::NoOp.
+        let noop = db.apply_file_edit(&top, top_v1).expect("noop edit");
+        assert_eq!(noop.tier, EditTier::NoOp);
+        assert!(noop.reelaborated_modules.is_empty());
+
+        // Edit top body to instantiate leaf_b instead of leaf_a -> DAG edges must reconcile!
+        let top_v2 = "module top(input logic clk, input logic d, output logic q);\n  logic w;\n  leaf_b u_b(.clk(clk), .d(d), .q(w));\n  assign q = w;\nendmodule\n";
+        let _rep = db.apply_file_edit(&top, top_v2).expect("reconcile edit");
+        assert!(!db.dag().children["top"].contains("leaf_a"));
+        assert!(db.dag().children["top"].contains("leaf_b"));
+        assert!(db.dag().parents["leaf_b"].contains("top"));
+        assert!(!db.dag().parents["leaf_a"].contains("top"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn collect_diagnostics_preserves_errors_across_warm_cache_and_zero_module_files() {
+        use vericore_ir::DiagSeverity;
+
+        // 1. Broken module cached on disk -> warm build_cold (cache_hits=1) must still report errors.
+        let ws_broken = temp_workspace("cached_broken");
+        let broken_sv = ws_broken.join("broken.sv");
+        fs::write(
+            &broken_sv,
+            "module broken(\n  input logic a,\n  output logic y\n);\n  assign y = missing_signal;\nendmodule\n",
+        )
+        .unwrap();
+
+        let cfg_broken = DbConfig {
+            root_dir: ws_broken.clone(),
+            cache_dir: ws_broken.join(".cache"),
+            source_files: vec![broken_sv],
+            include_dirs: vec![],
+            defines: vec![],
+        };
+
+        let (db_cold, cold_rep) = VeriCoreDb::build_cold(cfg_broken.clone()).expect("cold build");
+        assert_eq!(cold_rep.total_modules, 1);
+        assert_eq!(cold_rep.cache_misses, 1);
+        let cold_errors: Vec<_> = db_cold
+            .collect_diagnostics()
+            .into_iter()
+            .filter(|d| d.severity == DiagSeverity::Error)
+            .collect();
+        assert!(
+            !cold_errors.is_empty(),
+            "expected error diagnostics on cold build of broken module"
+        );
+
+        let (db_warm, warm_rep) = VeriCoreDb::build_cold(cfg_broken).expect("warm build");
+        assert_eq!(warm_rep.total_modules, 1);
+        assert_eq!(warm_rep.cache_hits, 1);
+        assert_eq!(warm_rep.cache_misses, 0);
+        assert!(db_warm.get_ir("broken").is_none());
+        let warm_errors: Vec<_> = db_warm
+            .collect_diagnostics()
+            .into_iter()
+            .filter(|d| d.severity == DiagSeverity::Error)
+            .collect();
+        assert!(
+            !warm_errors.is_empty(),
+            "expected error diagnostics preserved on warm cache hit"
+        );
+        assert_eq!(cold_errors.len(), warm_errors.len());
+
+        let _ = fs::remove_dir_all(&ws_broken);
+
+        // 2. Unparseable RTL with 0 declared modules must still report parse errors.
+        let ws_unparse = temp_workspace("unparseable");
+        let bad_sv = ws_unparse.join("unparseable.sv");
+        fs::write(&bad_sv, "module ??? ;;; (((\n").unwrap();
+
+        let cfg_unparse = DbConfig {
+            root_dir: ws_unparse.clone(),
+            cache_dir: ws_unparse.join(".cache"),
+            source_files: vec![bad_sv],
+            include_dirs: vec![],
+            defines: vec![],
+        };
+
+        let (db_unparse, unparse_rep) =
+            VeriCoreDb::build_cold(cfg_unparse).expect("build_cold on unparseable RTL");
+        assert_eq!(unparse_rep.total_modules, 0);
+        let unparse_errors: Vec<_> = db_unparse
+            .collect_diagnostics()
+            .into_iter()
+            .filter(|d| d.severity == DiagSeverity::Error)
+            .collect();
+        assert!(
+            !unparse_errors.is_empty(),
+            "expected parse error diagnostics on 0-module unparseable RTL"
+        );
+
+        let _ = fs::remove_dir_all(&ws_unparse);
+    }
+
+    #[test]
+    fn cached_ilm_record_deserializes_without_diagnostics_field() {
+        let mut ilm = LintIlm::new("legacy_mod", 0);
+        ilm.compute_hashes();
+        let legacy_json = serde_json::json!({
+            "schema_version": LINT_ILM_SCHEMA_VERSION,
+            "source_content_hash": 42u64,
+            "package_hashes": {},
+            "child_interface_hashes": {},
+            "ilm": ilm,
+        });
+        let decoded: CachedIlmRecord =
+            serde_json::from_value(legacy_json).expect("deserialize legacy record");
+        assert!(decoded.diagnostics.is_empty());
+    }
+}

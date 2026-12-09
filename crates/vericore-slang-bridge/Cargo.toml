@@ -1,0 +1,19 @@
+[package]
+name = "vericore-slang-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+cxx.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+cxx-build.workspace = true
