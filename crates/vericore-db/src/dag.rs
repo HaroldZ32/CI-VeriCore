@@ -19,6 +19,13 @@ impl ModuleDag {
     /// before parents). Falls back cleanly if cyclic instantiations appear in malformed RTL.
     #[must_use]
     pub fn bottom_up_order(&self) -> Vec<String> {
+        self.bottom_up_waves().into_iter().flatten().collect()
+    }
+
+    /// Groups `self.modules` into bottom-up topological waves where every module in a wave
+    /// has zero dependencies on any other module in the same wave (safe for parallel elaboration).
+    #[must_use]
+    pub fn bottom_up_waves(&self) -> Vec<Vec<String>> {
         let mut remaining_children: BTreeMap<String, usize> = BTreeMap::new();
         let mut ready: BTreeSet<String> = BTreeSet::new();
         let mut unvisited: BTreeSet<String> = self.modules.clone();
@@ -39,41 +46,50 @@ impl ModuleDag {
             }
         }
 
-        let mut order = Vec::with_capacity(self.modules.len());
+        let mut waves = Vec::new();
         while !unvisited.is_empty() {
-            let next = if let Some(m) = ready.pop_first() {
-                m
+            let current_wave: Vec<String> = if !ready.is_empty() {
+                std::mem::take(&mut ready).into_iter().collect()
             } else {
                 // Cycle-safe fallback: break cycle deterministically by picking smallest unvisited.
-                unvisited
-                    .iter()
-                    .next()
-                    .cloned()
-                    .expect("unvisited is non-empty")
+                vec![
+                    unvisited
+                        .iter()
+                        .next()
+                        .cloned()
+                        .expect("unvisited is non-empty"),
+                ]
             };
 
-            if !unvisited.remove(&next) {
-                continue;
-            }
-            order.push(next.clone());
+            let mut emitted = Vec::with_capacity(current_wave.len());
+            for next in current_wave {
+                if !unvisited.remove(&next) {
+                    continue;
+                }
+                emitted.push(next.clone());
 
-            if let Some(parents) = self.parents.get(&next) {
-                for parent in parents {
-                    if !unvisited.contains(parent) || parent == &next {
-                        continue;
-                    }
-                    if let Some(rem) = remaining_children.get_mut(parent) {
-                        if *rem > 0 {
-                            *rem -= 1;
+                if let Some(parents) = self.parents.get(&next) {
+                    for parent in parents {
+                        if !unvisited.contains(parent) || parent == &next {
+                            continue;
                         }
-                        if *rem == 0 {
-                            ready.insert(parent.clone());
+                        if let Some(rem) = remaining_children.get_mut(parent) {
+                            if *rem > 0 {
+                                *rem -= 1;
+                            }
+                            if *rem == 0 {
+                                ready.insert(parent.clone());
+                            }
                         }
                     }
                 }
             }
+
+            if !emitted.is_empty() {
+                waves.push(emitted);
+            }
         }
 
-        order
+        waves
     }
 }

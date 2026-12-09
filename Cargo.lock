@@ -375,6 +375,8 @@ dependencies = [
  "serde_json",
  "thiserror",
  "vericore-ir",
+ "vericore-libdb",
+ "vericore-sgdc",
  "vericore-slang-bridge",
 ]
 
@@ -397,6 +399,12 @@ dependencies = [
 [[package]]
 name = "vericore-libdb"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vericore-ir",
+]
 
 [[package]]
 name = "vericore-lsp"
@@ -444,6 +452,11 @@ dependencies = [
 [[package]]
 name = "vericore-sgdc"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "vericore-slang-bridge"

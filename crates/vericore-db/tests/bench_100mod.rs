@@ -70,6 +70,7 @@ fn cold_build_warm_restart_and_tier1_after_disk_write() {
         source_files: source_files.clone(),
         include_dirs: vec![],
         defines: vec![],
+        ..DbConfig::default()
     };
 
     // 1. Cold build >= 100 modules.
@@ -136,6 +137,7 @@ fn tier1_25_iterations_and_tier2_port_unknown_and_package_edits() {
         source_files,
         include_dirs: vec![],
         defines: vec![],
+        ..DbConfig::default()
     };
 
     let (mut db, cold) = VeriCoreDb::build_cold(cfg).expect("cold build");

@@ -91,6 +91,7 @@ endmodule
         source_files: vec![pkg_path.clone(), child_path.clone(), top_path.clone()],
         include_dirs: vec![],
         defines: vec![],
+        ..DbConfig::default()
     };
     let (db, _report) = VeriCoreDb::build_cold(cfg).expect("build cold");
     (dir, pkg_path, child_path, top_path, db)

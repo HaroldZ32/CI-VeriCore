@@ -1,12 +1,15 @@
-//! Incremental Module DAG and on-disk Lint-ILM cache database for CI-VeriCore.
+//! Incremental Module DAG, industrial filelist parser, Liberty/SGDC integration, and on-disk
+//! Lint-ILM cache database for CI-VeriCore.
 
 #![forbid(unsafe_code)]
 
 mod cache;
 mod dag;
+pub mod filelist;
 
 pub use cache::CachedIlmRecord;
 pub use dag::ModuleDag;
+pub use filelist::{ParsedFilelist, expand_env_vars, parse_filelist};
 pub use vericore_slang_bridge::BridgeMetrics;
 
 use cache::{ilm_cache_path, try_load_valid_ilm, write_ilm_record_atomic};
@@ -16,23 +19,61 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Instant;
 use thiserror::Error;
 use vericore_ir::{Diagnostic, LINT_ILM_SCHEMA_VERSION, LintIlm, ModuleIr, fnv1a_64};
+use vericore_libdb::LibDb;
+use vericore_sgdc::ConstraintSet;
 use vericore_slang_bridge::{
     BridgeError, ChildStubInput, FileParseSummary, SandboxElabRequest, SlangSession,
 };
 
 const MISSING_PKG_SENTINEL: &[u8] = b"__vericore_missing_pkg__";
+const PARALLEL_FILE_THRESHOLD: usize = 16;
+
+fn default_jobs_one() -> usize {
+    1
+}
 
 /// Configuration for building and querying a [`VeriCoreDb`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DbConfig {
     pub root_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub source_files: Vec<PathBuf>,
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
+    /// Optional Liberty cell library database providing pin-accurate stubs and ILMs for
+    /// standard cells, ICGs, IO pads, and SRAM macros.
+    #[serde(default)]
+    pub lib_db: Option<LibDb>,
+    /// Optional SGDC / SDC constraint set (`clock`, `reset`, `set_case_analysis`, `blackbox`).
+    #[serde(default)]
+    pub constraints: Option<ConstraintSet>,
+    /// Optional explicit top module names.
+    #[serde(default)]
+    pub top_modules: Vec<String>,
+    /// Worker thread count for cold-build parsing & elaboration (`1` = single-threaded, `0` = auto).
+    #[serde(default = "default_jobs_one")]
+    pub jobs: usize,
+}
+
+impl Default for DbConfig {
+    fn default() -> Self {
+        Self {
+            root_dir: PathBuf::from("."),
+            cache_dir: PathBuf::from(".vericore/cache"),
+            source_files: Vec::new(),
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
+            lib_db: None,
+            constraints: None,
+            top_modules: Vec::new(),
+            jobs: 1,
+        }
+    }
 }
 
 /// Classification of an incremental file edit.
@@ -92,12 +133,22 @@ struct FileRecord {
     summary: FileParseSummary,
 }
 
-/// IncrementalRTL database maintaining a [`ModuleDag`], Slang `SyntaxTree` + stub session, and
-/// on-disk `Lint-ILM` cache.
+struct ParallelElabTask {
+    module_name: String,
+    target_file: PathBuf,
+    target_path_str: String,
+    package_files: Vec<(PathBuf, String)>,
+    child_stubs: Vec<(String, String, u64)>,
+}
+
+/// Incremental RTL database maintaining a [`ModuleDag`], Slang `SyntaxTree` + stub session,
+/// optional Liberty/SGDC models, and on-disk `Lint-ILM` cache.
 pub struct VeriCoreDb {
     config: DbConfig,
     include_dir_strs: Vec<String>,
     session: SlangSession,
+    main_session_files: HashSet<PathBuf>,
+    file_contents: BTreeMap<PathBuf, String>,
     dag: ModuleDag,
     file_records: BTreeMap<PathBuf, FileRecord>,
     path_aliases: HashMap<PathBuf, PathBuf>,
@@ -109,8 +160,10 @@ pub struct VeriCoreDb {
 }
 
 impl VeriCoreDb {
-    /// Parses all configured source files, constructs the [`ModuleDag`], and validates/populates
-    /// the on-disk `Lint-ILM` cache in bottom-up topological order.
+    /// Parses all configured source files, injects optional Liberty cell stubs/ILMs, constructs
+    /// the [`ModuleDag`], and validates/populates the on-disk `Lint-ILM` cache in bottom-up
+    /// topological order (using multi-core scoped worker threads when `jobs != 1` and there are
+    /// at least 16 files).
     pub fn build_cold(config: DbConfig) -> Result<(Self, ColdBuildReport), DbError> {
         let start = Instant::now();
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -125,10 +178,20 @@ impl VeriCoreDb {
             })
             .collect();
 
+        let eff_jobs = if config.jobs == 0 {
+            thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+        } else {
+            config.jobs
+        };
+
         let mut db = Self {
             config,
             include_dir_strs: include_dir_strs.clone(),
             session: SlangSession::new()?,
+            main_session_files: HashSet::new(),
+            file_contents: BTreeMap::new(),
             dag: ModuleDag::default(),
             file_records: BTreeMap::new(),
             path_aliases: HashMap::new(),
@@ -143,82 +206,98 @@ impl VeriCoreDb {
         let inc_refs: Vec<&str> = include_dir_strs.iter().map(String::as_str).collect();
         let def_refs: Vec<&str> = defines.iter().map(String::as_str).collect();
 
-        let source_files = db.config.source_files.clone();
-        for orig_path in source_files {
+        // Deduplicate canonical source file paths while recording all lookup aliases.
+        let mut unique_files: Vec<PathBuf> = Vec::new();
+        let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+        for orig_path in db.config.source_files.clone() {
             let canonical = resolve_against_root(&cwd, &root_dir, &orig_path);
-            db.path_aliases.insert(orig_path.clone(), canonical.clone());
+            db.path_aliases.insert(orig_path, canonical.clone());
             db.path_aliases.insert(canonical.clone(), canonical.clone());
             if let Ok(rel) = canonical.strip_prefix(&root_dir) {
                 db.path_aliases.insert(rel.to_path_buf(), canonical.clone());
             }
-
-            if db.file_records.contains_key(&canonical) {
-                continue;
+            if seen_canon.insert(canonical.clone()) {
+                unique_files.push(canonical);
             }
-
-            let content = fs::read_to_string(&canonical).map_err(|source| DbError::Io {
-                path: canonical.clone(),
-                source,
-            })?;
-            let path_str = canonical.to_string_lossy().into_owned();
-            let summary = db
-                .session
-                .upsert_file(&path_str, &content, &inc_refs, &def_refs)?;
-            let content_hash = summary.content_hash;
-            db.update_stubs_from_summary(&summary);
-            db.file_records.insert(
-                canonical,
-                FileRecord {
-                    path_str,
-                    content_hash,
-                    summary,
-                },
-            );
         }
 
+        let use_parallel = eff_jobs > 1 && unique_files.len() >= PARALLEL_FILE_THRESHOLD;
+
+        if !use_parallel {
+            for canonical in unique_files {
+                let content = fs::read_to_string(&canonical).map_err(|source| DbError::Io {
+                    path: canonical.clone(),
+                    source,
+                })?;
+                let path_str = canonical.to_string_lossy().into_owned();
+                let summary = db
+                    .session
+                    .upsert_file(&path_str, &content, &inc_refs, &def_refs)?;
+                let content_hash = summary.content_hash;
+                db.main_session_files.insert(canonical.clone());
+                db.file_contents.insert(canonical.clone(), content);
+                db.update_stubs_from_summary(&summary);
+                db.file_records.insert(
+                    canonical,
+                    FileRecord {
+                        path_str,
+                        content_hash,
+                        summary,
+                    },
+                );
+            }
+        } else {
+            let parsed_files = parallel_parse_files(&unique_files, &inc_refs, &def_refs, eff_jobs)?;
+            for (canonical, path_str, content, summary) in parsed_files {
+                let content_hash = summary.content_hash;
+                db.file_contents.insert(canonical.clone(), content);
+                db.update_stubs_from_summary(&summary);
+                db.file_records.insert(
+                    canonical,
+                    FileRecord {
+                        path_str,
+                        content_hash,
+                        summary,
+                    },
+                );
+            }
+        }
+
+        // Inject Liberty cell stubs & LintIlms for technology cells not overridden by RTL source.
+        db.inject_liberty_cells();
         db.rebuild_dag();
 
-        let topo_order = db.dag.bottom_up_order();
+        let waves = db.dag.bottom_up_waves();
         let mut cache_hits = 0usize;
         let mut cache_misses = 0usize;
 
-        for module_name in &topo_order {
-            let Some(file_path) = db.dag.module_to_file.get(module_name).cloned() else {
-                continue;
-            };
-            let source_hash = db
-                .file_records
-                .get(&file_path)
-                .map(|r| r.content_hash)
-                .unwrap_or(0);
-            let expected_pkgs = db.compute_package_hashes_for_file(&file_path);
-            let (expected_children, all_children_ready) =
-                db.compute_child_interface_hashes(module_name);
+        if !use_parallel {
+            for wave in &waves {
+                for module_name in wave {
+                    if db.is_explicit_blackbox_module(module_name) {
+                        continue;
+                    }
+                    let Some(file_path) = db.dag.module_to_file.get(module_name).cloned() else {
+                        continue;
+                    };
+                    if db.try_hit_cache(module_name, &file_path) {
+                        cache_hits += 1;
+                        continue;
+                    }
 
-            if all_children_ready
-                && let Some(cached_record) = try_load_valid_ilm(
-                    &db.config.cache_dir,
-                    module_name,
-                    0,
-                    source_hash,
-                    &expected_pkgs,
-                    &expected_children,
-                )
-            {
-                cache_hits += 1;
-                db.ilms.insert(module_name.clone(), cached_record.ilm);
-                db.cached_diagnostics
-                    .insert(module_name.clone(), cached_record.diagnostics);
-                continue;
+                    cache_misses += 1;
+                    let ir = db.elaborate_module_internal(module_name)?;
+                    let ilm = ir.ilm.clone();
+                    db.persist_ilm_record(module_name, &file_path, &ilm, &ir.diagnostics)?;
+                    db.cached_diagnostics.remove(module_name);
+                    db.ilms.insert(module_name.clone(), ilm);
+                    db.irs.insert(module_name.clone(), ir);
+                }
             }
-
-            cache_misses += 1;
-            let ir = db.elaborate_module_internal(module_name)?;
-            let ilm = ir.ilm.clone();
-            db.persist_ilm_record(module_name, &file_path, &ilm, &ir.diagnostics)?;
-            db.cached_diagnostics.remove(module_name);
-            db.ilms.insert(module_name.clone(), ilm);
-            db.irs.insert(module_name.clone(), ir);
+        } else {
+            let (hits, misses) = db.elaborate_waves_parallel(&waves, eff_jobs)?;
+            cache_hits = hits;
+            cache_misses = misses;
         }
 
         let report = ColdBuildReport {
@@ -228,6 +307,322 @@ impl VeriCoreDb {
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         };
         Ok((db, report))
+    }
+
+    fn inject_liberty_cells(&mut self) {
+        let Some(lib_db) = &self.config.lib_db else {
+            return;
+        };
+        for (cell_name, cell) in &lib_db.cells {
+            if !self.module_stubs.contains_key(cell_name) {
+                let stub = cell.to_module_stub();
+                let stub_text = stub.to_sv_stub();
+                let stub_text_hash = fnv1a_64(stub_text.as_bytes());
+                self.module_stubs.insert(
+                    cell_name.clone(),
+                    StoredStub {
+                        module_name: cell_name.clone(),
+                        stub_text,
+                        stub_text_hash,
+                    },
+                );
+            }
+            if !self.ilms.contains_key(cell_name) {
+                self.ilms.insert(cell_name.clone(), cell.to_lint_ilm());
+            }
+        }
+    }
+
+    fn is_explicit_blackbox_module(&self, module_name: &str) -> bool {
+        self.config
+            .constraints
+            .as_ref()
+            .is_some_and(|c| c.is_blackbox(module_name))
+    }
+
+    fn filter_blackbox_diagnostics(&self, ir: &mut ModuleIr) {
+        let Some(constraints) = &self.config.constraints else {
+            return;
+        };
+        if constraints.blackboxes.is_empty() {
+            return;
+        }
+        ir.diagnostics.retain(|d| {
+            if d.code != "UnknownModule" {
+                return true;
+            }
+            !constraints
+                .blackboxes
+                .iter()
+                .any(|bbox| d.message.contains(&format!("'{bbox}'")))
+        });
+    }
+
+    fn try_hit_cache(&mut self, module_name: &str, file_path: &Path) -> bool {
+        let source_hash = self
+            .file_records
+            .get(file_path)
+            .map(|r| r.content_hash)
+            .unwrap_or(0);
+        let expected_pkgs = self.compute_package_hashes_for_file(file_path);
+        let (expected_children, all_children_ready) =
+            self.compute_child_interface_hashes(module_name);
+
+        if all_children_ready
+            && let Some(cached_record) = try_load_valid_ilm(
+                &self.config.cache_dir,
+                module_name,
+                0,
+                source_hash,
+                &expected_pkgs,
+                &expected_children,
+            )
+        {
+            self.ilms.insert(module_name.to_string(), cached_record.ilm);
+            self.cached_diagnostics
+                .insert(module_name.to_string(), cached_record.diagnostics);
+            return true;
+        }
+        false
+    }
+
+    fn elaborate_waves_parallel(
+        &mut self,
+        waves: &[Vec<String>],
+        eff_jobs: usize,
+    ) -> Result<(usize, usize), DbError> {
+        let mut cache_hits = 0usize;
+        let mut cache_misses = 0usize;
+
+        let num_workers = eff_jobs.max(1);
+        let inc_refs: Vec<String> = self.include_dir_strs.clone();
+        let defines: Vec<String> = self.config.defines.clone();
+
+        // Temporarily move `file_contents` out so worker threads can borrow it read-only across
+        // all waves with zero cloning while the main thread updates `self.ilms` and `self.irs`.
+        let file_contents = std::mem::take(&mut self.file_contents);
+        let file_contents_ref = &file_contents;
+        let mut wave_error: Option<DbError> = None;
+
+        thread::scope(|scope| {
+            let (res_tx, res_rx) = mpsc::channel::<Result<(String, PathBuf, ModuleIr), DbError>>();
+            let mut worker_txs: Vec<mpsc::Sender<ParallelElabTask>> =
+                Vec::with_capacity(num_workers);
+
+            for _ in 0..num_workers {
+                let (job_tx, job_rx) = mpsc::channel::<ParallelElabTask>();
+                let rtx = res_tx.clone();
+                let incs = &inc_refs;
+                let defs = &defines;
+                worker_txs.push(job_tx);
+
+                scope.spawn(move || {
+                    let mut session = match SlangSession::new() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            while let Ok(task) = job_rx.recv() {
+                                let _ = rtx.send(Err(DbError::Bridge(BridgeError::FfiError(
+                                    format!("worker init failed for {}: {e}", task.module_name),
+                                ))));
+                            }
+                            return;
+                        }
+                    };
+                    let mut loaded: HashSet<PathBuf> = HashSet::new();
+                    let inc_slices: Vec<&str> = incs.iter().map(String::as_str).collect();
+                    let def_slices: Vec<&str> = defs.iter().map(String::as_str).collect();
+
+                    while let Ok(task) = job_rx.recv() {
+                        let res = (|| -> Result<(String, PathBuf, ModuleIr), DbError> {
+                            // Ensure target file and needed package files are loaded in this worker's SlangSession.
+                            if !loaded.contains(&task.target_file) {
+                                let content =
+                                    file_contents_ref.get(&task.target_file).ok_or_else(|| {
+                                        DbError::UnknownFile(task.target_file.clone())
+                                    })?;
+                                let _ = session.upsert_file(
+                                    &task.target_path_str,
+                                    content,
+                                    &inc_slices,
+                                    &def_slices,
+                                )?;
+                                loaded.insert(task.target_file.clone());
+                            }
+                            let mut pkg_strs: Vec<&str> =
+                                Vec::with_capacity(task.package_files.len());
+                            for (pkg_path, pkg_str) in &task.package_files {
+                                if !loaded.contains(pkg_path) {
+                                    let content = file_contents_ref
+                                        .get(pkg_path)
+                                        .ok_or_else(|| DbError::UnknownFile(pkg_path.clone()))?;
+                                    let _ = session.upsert_file(
+                                        pkg_str,
+                                        content,
+                                        &inc_slices,
+                                        &def_slices,
+                                    )?;
+                                    loaded.insert(pkg_path.clone());
+                                }
+                                pkg_strs.push(pkg_str.as_str());
+                            }
+
+                            let stub_inputs: Vec<ChildStubInput<'_>> = task
+                                .child_stubs
+                                .iter()
+                                .map(|(m, txt, h)| ChildStubInput {
+                                    module_name: m.as_str(),
+                                    stub_text: txt.as_str(),
+                                    stub_text_hash: *h,
+                                })
+                                .collect();
+
+                            let ir = session.elaborate_module_sandbox(SandboxElabRequest {
+                                target_module: &task.module_name,
+                                target_file: &task.target_path_str,
+                                package_files: &pkg_strs,
+                                child_stubs: &stub_inputs,
+                                param_overrides: &[],
+                            })?;
+                            Ok((task.module_name, task.target_file, ir))
+                        })();
+                        let _ = rtx.send(res);
+                    }
+                });
+            }
+            drop(res_tx);
+
+            for wave in waves {
+                let mut miss_tasks: Vec<ParallelElabTask> = Vec::new();
+                for module_name in wave {
+                    if self.is_explicit_blackbox_module(module_name) {
+                        continue;
+                    }
+                    let Some(file_path) = self.dag.module_to_file.get(module_name).cloned() else {
+                        continue;
+                    };
+                    if self.try_hit_cache(module_name, &file_path) {
+                        cache_hits += 1;
+                        continue;
+                    }
+                    cache_misses += 1;
+                    match self.prepare_parallel_elab_task(module_name, &file_path) {
+                        Ok(task) => miss_tasks.push(task),
+                        Err(e) => {
+                            wave_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if wave_error.is_some() {
+                    break;
+                }
+
+                let pending = miss_tasks.len();
+                for (idx, task) in miss_tasks.into_iter().enumerate() {
+                    let _ = worker_txs[idx % num_workers].send(task);
+                }
+
+                let mut wave_results: Vec<(String, PathBuf, ModuleIr)> =
+                    Vec::with_capacity(pending);
+                for _ in 0..pending {
+                    match res_rx.recv() {
+                        Ok(Ok(item)) => wave_results.push(item),
+                        Ok(Err(e)) => {
+                            if wave_error.is_none() {
+                                wave_error = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if wave_error.is_none() {
+                                wave_error = Some(DbError::Bridge(BridgeError::FfiError(
+                                    "parallel elaboration worker terminated unexpectedly"
+                                        .to_string(),
+                                )));
+                            }
+                        }
+                    }
+                }
+                if wave_error.is_some() {
+                    break;
+                }
+
+                // Sort results deterministically by module name before persisting & inserting.
+                wave_results.sort_by(|a, b| a.0.cmp(&b.0));
+                for (module_name, file_path, mut ir) in wave_results {
+                    self.filter_blackbox_diagnostics(&mut ir);
+                    let ilm = ir.ilm.clone();
+                    if let Err(e) =
+                        self.persist_ilm_record(&module_name, &file_path, &ilm, &ir.diagnostics)
+                    {
+                        wave_error = Some(e);
+                        break;
+                    }
+                    self.cached_diagnostics.remove(&module_name);
+                    self.ilms.insert(module_name.clone(), ilm);
+                    self.irs.insert(module_name, ir);
+                }
+                if wave_error.is_some() {
+                    break;
+                }
+            }
+
+            // Dropping worker_txs signals every worker thread to exit cleanly before scope joins.
+            drop(worker_txs);
+        });
+
+        self.file_contents = file_contents;
+
+        if let Some(err) = wave_error {
+            return Err(err);
+        }
+        Ok((cache_hits, cache_misses))
+    }
+
+    fn prepare_parallel_elab_task(
+        &self,
+        module_name: &str,
+        target_file: &Path,
+    ) -> Result<ParallelElabTask, DbError> {
+        let target_rec = self
+            .file_records
+            .get(target_file)
+            .ok_or_else(|| DbError::UnknownFile(target_file.to_path_buf()))?;
+
+        let (needed_pkg_files, excluded_modules) =
+            self.collect_elab_packages_and_exclusions(target_file, target_rec);
+
+        let package_files: Vec<(PathBuf, String)> = needed_pkg_files
+            .iter()
+            .filter_map(|p| {
+                self.file_records
+                    .get(p)
+                    .map(|r| (p.clone(), r.path_str.clone()))
+            })
+            .collect();
+
+        let mut child_stubs: Vec<(String, String, u64)> = Vec::new();
+        let mut seen_stubs: HashSet<&str> = HashSet::new();
+        for inst_mod in &target_rec.summary.instantiated_modules {
+            let name = inst_mod.as_str();
+            if excluded_modules.contains(name) || !seen_stubs.insert(name) {
+                continue;
+            }
+            if let Some(stub) = self.module_stubs.get(name) {
+                child_stubs.push((
+                    stub.module_name.clone(),
+                    stub.stub_text.clone(),
+                    stub.stub_text_hash,
+                ));
+            }
+        }
+
+        Ok(ParallelElabTask {
+            module_name: module_name.to_string(),
+            target_file: target_file.to_path_buf(),
+            target_path_str: target_rec.path_str.clone(),
+            package_files,
+            child_stubs,
+        })
     }
 
     /// Incrementally applies an in-memory content edit to a registered source file.
@@ -262,6 +657,9 @@ impl VeriCoreDb {
         let new_summary =
             self.session
                 .upsert_file(&old_record.path_str, new_content, &inc_refs, &def_refs)?;
+        self.main_session_files.insert(canonical.clone());
+        self.file_contents
+            .insert(canonical.clone(), new_content.to_string());
 
         let old_declared_modules = old_record.summary.declared_modules.clone();
         let old_declared_packages = old_record.summary.declared_packages.clone();
@@ -289,6 +687,7 @@ impl VeriCoreDb {
         }
 
         self.update_stubs_from_summary(&new_summary);
+        self.inject_liberty_cells();
         self.file_records.insert(
             canonical.clone(),
             FileRecord {
@@ -397,8 +796,33 @@ impl VeriCoreDb {
         &self.dag
     }
 
-    /// Returns the cached or elaborated [`LintIlm`] for the canonical default-parameter
-    /// specialization (`param_hash == 0`) of `module`.
+    /// Returns the optional loaded Liberty [`LibDb`].
+    #[must_use]
+    pub fn lib_db(&self) -> Option<&LibDb> {
+        self.config.lib_db.as_ref()
+    }
+
+    /// Returns the optional loaded SGDC/SDC [`ConstraintSet`].
+    #[must_use]
+    pub fn constraints(&self) -> Option<&ConstraintSet> {
+        self.config.constraints.as_ref()
+    }
+
+    /// Returns configured explicit top module names.
+    #[must_use]
+    pub fn top_modules(&self) -> &[String] {
+        &self.config.top_modules
+    }
+
+    /// Returns cached source text for a registered file path, if loaded.
+    #[must_use]
+    pub fn file_content(&self, path: &Path) -> Option<&str> {
+        self.resolve_registered_path(path)
+            .and_then(|c| self.file_contents.get(&c))
+            .map(String::as_str)
+    }
+
+    /// Returns the cached or elaborated [`LintIlm`] for `module`.
     #[must_use]
     pub fn get_ilm(&self, module: &str) -> Option<&LintIlm> {
         self.ilms.get(module)
@@ -413,7 +837,7 @@ impl VeriCoreDb {
     /// Returns the full [`ModuleIr`] for `module`, lazily elaborating it on demand if it was
     /// restored from on-disk `Lint-ILM` cache during warm restart.
     pub fn ensure_ir(&mut self, module: &str) -> Result<Option<&ModuleIr>, DbError> {
-        if !self.dag.modules.contains(module) {
+        if !self.dag.modules.contains(module) || self.is_explicit_blackbox_module(module) {
             return Ok(None);
         }
         if !self.irs.contains_key(module) {
@@ -424,7 +848,8 @@ impl VeriCoreDb {
         Ok(self.irs.get(module))
     }
 
-    /// Returns all cached or elaborated [`LintIlm`] summaries indexed by module name.
+    /// Returns all cached or elaborated [`LintIlm`] summaries indexed by module name (including
+    /// technology cells injected from `.libdb`).
     #[must_use]
     pub fn all_ilms(&self) -> &BTreeMap<String, LintIlm> {
         &self.ilms
@@ -500,6 +925,29 @@ impl VeriCoreDb {
         }
 
         out
+    }
+
+    fn ensure_file_in_main_session(&mut self, canonical: &Path) -> Result<(), DbError> {
+        if self.main_session_files.contains(canonical) {
+            return Ok(());
+        }
+        let rec = self
+            .file_records
+            .get(canonical)
+            .ok_or_else(|| DbError::UnknownFile(canonical.to_path_buf()))?;
+        let path_str = rec.path_str.clone();
+        let content = self
+            .file_contents
+            .get(canonical)
+            .cloned()
+            .ok_or_else(|| DbError::UnknownFile(canonical.to_path_buf()))?;
+        let inc_refs: Vec<&str> = self.include_dir_strs.iter().map(String::as_str).collect();
+        let def_refs: Vec<&str> = self.config.defines.iter().map(String::as_str).collect();
+        let _ = self
+            .session
+            .upsert_file(&path_str, &content, &inc_refs, &def_refs)?;
+        self.main_session_files.insert(canonical.to_path_buf());
+        Ok(())
     }
 
     fn resolve_registered_path(&self, path: &Path) -> Option<PathBuf> {
@@ -596,8 +1044,6 @@ impl VeriCoreDb {
         &self,
         seed_packages: &BTreeSet<String>,
     ) -> BTreeSet<String> {
-        // Expand package-to-package dependencies first: if pkg_b imports pkg_a and pkg_a changed,
-        // modules depending on pkg_b are also affected.
         let mut affected_pkgs: BTreeSet<String> = seed_packages.clone();
         let mut queue: Vec<String> = seed_packages.iter().cloned().collect();
         while let Some(pkg) = queue.pop() {
@@ -661,7 +1107,17 @@ impl VeriCoreDb {
         let mut all_ready = true;
         if let Some(children) = self.dag.children.get(module_name) {
             for child in children {
-                if child == module_name || !self.dag.modules.contains(child) {
+                if child == module_name {
+                    continue;
+                }
+                if !self.dag.modules.contains(child) {
+                    // Include Liberty cell interface hash if present so `.lib` updates invalidate cache.
+                    if let Some(lib_ilm) = self.ilms.get(child) {
+                        hashes.insert(child.clone(), lib_ilm.interface_hash);
+                    }
+                    continue;
+                }
+                if self.is_explicit_blackbox_module(child) {
                     continue;
                 }
                 if let Some(child_ilm) = self.ilms.get(child) {
@@ -700,25 +1156,11 @@ impl VeriCoreDb {
         write_ilm_record_atomic(&self.config.cache_dir, module_name, ilm.param_hash, &record)
     }
 
-    fn elaborate_module_internal(&mut self, module_name: &str) -> Result<ModuleIr, DbError> {
-        let target_file = self
-            .dag
-            .module_to_file
-            .get(module_name)
-            .cloned()
-            .ok_or_else(|| {
-                DbError::Bridge(BridgeError::FfiError(format!(
-                    "module '{module_name}' not mapped to any source file"
-                )))
-            })?;
-
-        let target_rec = self
-            .file_records
-            .get(&target_file)
-            .ok_or_else(|| DbError::UnknownFile(target_file.clone()))?;
-
-        // Gather package files needed by target_file and its instantiated child stubs,
-        // plus any transitive package dependencies, excluding target_file itself.
+    fn collect_elab_packages_and_exclusions<'a>(
+        &'a self,
+        target_file: &Path,
+        target_rec: &'a FileRecord,
+    ) -> (BTreeSet<PathBuf>, HashSet<&'a str>) {
         let mut needed_pkg_files: BTreeSet<PathBuf> = BTreeSet::new();
         let mut pkg_queue: Vec<String> = target_rec.summary.referenced_packages.clone();
 
@@ -736,7 +1178,7 @@ impl VeriCoreDb {
                 continue;
             }
             if let Some(pkg_file) = self.package_to_file.get(&pkg) {
-                if pkg_file != &target_file {
+                if pkg_file != target_file {
                     needed_pkg_files.insert(pkg_file.clone());
                 }
                 if let Some(pkg_rec) = self.file_records.get(pkg_file) {
@@ -745,8 +1187,7 @@ impl VeriCoreDb {
             }
         }
 
-        // Strictly exclude modules declared in target_file or any package_files from child_stubs.
-        let mut excluded_modules: HashSet<&str> = HashSet::new();
+        let mut excluded_modules: HashSet<&'a str> = HashSet::new();
         for m in &target_rec.summary.declared_modules {
             excluded_modules.insert(m.as_str());
         }
@@ -757,6 +1198,43 @@ impl VeriCoreDb {
                 }
             }
         }
+
+        (needed_pkg_files, excluded_modules)
+    }
+
+    fn elaborate_module_internal(&mut self, module_name: &str) -> Result<ModuleIr, DbError> {
+        let target_file = self
+            .dag
+            .module_to_file
+            .get(module_name)
+            .cloned()
+            .ok_or_else(|| {
+                DbError::Bridge(BridgeError::FfiError(format!(
+                    "module '{module_name}' not mapped to any source file"
+                )))
+            })?;
+
+        // Ensure target & package files are loaded in main `self.session` (needed after parallel cold build).
+        self.ensure_file_in_main_session(&target_file)?;
+        let needed_pkg_paths: Vec<PathBuf> = {
+            let target_rec = self
+                .file_records
+                .get(&target_file)
+                .ok_or_else(|| DbError::UnknownFile(target_file.clone()))?;
+            let (pkgs, _) = self.collect_elab_packages_and_exclusions(&target_file, target_rec);
+            pkgs.into_iter().collect()
+        };
+        for pkg_path in &needed_pkg_paths {
+            self.ensure_file_in_main_session(pkg_path)?;
+        }
+
+        let target_rec = self
+            .file_records
+            .get(&target_file)
+            .ok_or_else(|| DbError::UnknownFile(target_file.clone()))?;
+
+        let (needed_pkg_files, excluded_modules) =
+            self.collect_elab_packages_and_exclusions(&target_file, target_rec);
 
         let package_file_strs: Vec<&str> = needed_pkg_files
             .iter()
@@ -779,14 +1257,14 @@ impl VeriCoreDb {
             }
         }
 
-        let ir = self.session.elaborate_module_sandbox(SandboxElabRequest {
+        let mut ir = self.session.elaborate_module_sandbox(SandboxElabRequest {
             target_module: module_name,
             target_file: target_rec.path_str.as_str(),
             package_files: &package_file_strs,
             child_stubs: &stub_inputs,
             param_overrides: &[],
         })?;
-
+        self.filter_blackbox_diagnostics(&mut ir);
         Ok(ir)
     }
 
@@ -814,6 +1292,9 @@ impl VeriCoreDb {
 
         let mut reelaborated = Vec::new();
         while let Some(Reverse((_, mod_name))) = heap.pop() {
+            if self.is_explicit_blackbox_module(&mod_name) {
+                continue;
+            }
             let Some(file_path) = self.dag.module_to_file.get(&mod_name).cloned() else {
                 continue;
             };
@@ -854,6 +1335,58 @@ impl VeriCoreDb {
     pub fn ilm_record_path(&self, module_name: &str) -> PathBuf {
         ilm_cache_path(&self.config.cache_dir, module_name, 0)
     }
+}
+
+type ParsedFileTuple = (PathBuf, String, String, FileParseSummary);
+
+fn parallel_parse_files(
+    unique_files: &[PathBuf],
+    inc_refs: &[&str],
+    def_refs: &[&str],
+    eff_jobs: usize,
+) -> Result<Vec<ParsedFileTuple>, DbError> {
+    let workers = eff_jobs.min(unique_files.len()).max(1);
+    let chunk_size = unique_files.len().div_ceil(workers);
+
+    let chunk_results: Vec<Result<Vec<ParsedFileTuple>, DbError>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in unique_files.chunks(chunk_size) {
+            handles.push(
+                scope.spawn(move || -> Result<Vec<ParsedFileTuple>, DbError> {
+                    let mut session = SlangSession::new()?;
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for canonical in chunk {
+                        let content =
+                            fs::read_to_string(canonical).map_err(|source| DbError::Io {
+                                path: canonical.clone(),
+                                source,
+                            })?;
+                        let path_str = canonical.to_string_lossy().into_owned();
+                        let summary =
+                            session.upsert_file(&path_str, &content, inc_refs, def_refs)?;
+                        out.push((canonical.clone(), path_str, content, summary));
+                    }
+                    Ok(out)
+                }),
+            );
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(DbError::Bridge(BridgeError::FfiError(
+                        "parallel parse worker panicked".to_string(),
+                    )))
+                })
+            })
+            .collect()
+    });
+
+    let mut merged = Vec::with_capacity(unique_files.len());
+    for res in chunk_results {
+        merged.extend(res?);
+    }
+    Ok(merged)
 }
 
 fn resolve_base_dir(cwd: &Path, dir: &Path) -> PathBuf {
@@ -971,6 +1504,7 @@ mod tests {
             source_files: vec![leaf_a.clone(), leaf_b.clone(), top.clone()],
             include_dirs: vec![],
             defines: vec![],
+            ..DbConfig::default()
         };
 
         let (mut db, cold) = VeriCoreDb::build_cold(cfg).expect("cold build");
@@ -979,18 +1513,15 @@ mod tests {
         assert!(db.dag().children["top"].contains("leaf_a"));
         assert!(!db.dag().children["top"].contains("leaf_b"));
 
-        // Unknown file edit returns DbError::UnknownFile.
         let err = db
             .apply_file_edit(Path::new("does_not_exist.sv"), "module x; endmodule")
             .expect_err("unknown file must error");
         assert!(matches!(err, DbError::UnknownFile(_)));
 
-        // Identical content returns EditTier::NoOp.
         let noop = db.apply_file_edit(&top, top_v1).expect("noop edit");
         assert_eq!(noop.tier, EditTier::NoOp);
         assert!(noop.reelaborated_modules.is_empty());
 
-        // Edit top body to instantiate leaf_b instead of leaf_a -> DAG edges must reconcile!
         let top_v2 = "module top(input logic clk, input logic d, output logic q);\n  logic w;\n  leaf_b u_b(.clk(clk), .d(d), .q(w));\n  assign q = w;\nendmodule\n";
         let _rep = db.apply_file_edit(&top, top_v2).expect("reconcile edit");
         assert!(!db.dag().children["top"].contains("leaf_a"));
@@ -1005,7 +1536,6 @@ mod tests {
     fn collect_diagnostics_preserves_errors_across_warm_cache_and_zero_module_files() {
         use vericore_ir::DiagSeverity;
 
-        // 1. Broken module cached on disk -> warm build_cold (cache_hits=1) must still report errors.
         let ws_broken = temp_workspace("cached_broken");
         let broken_sv = ws_broken.join("broken.sv");
         fs::write(
@@ -1020,6 +1550,7 @@ mod tests {
             source_files: vec![broken_sv],
             include_dirs: vec![],
             defines: vec![],
+            ..DbConfig::default()
         };
 
         let (db_cold, cold_rep) = VeriCoreDb::build_cold(cfg_broken.clone()).expect("cold build");
@@ -1030,10 +1561,7 @@ mod tests {
             .into_iter()
             .filter(|d| d.severity == DiagSeverity::Error)
             .collect();
-        assert!(
-            !cold_errors.is_empty(),
-            "expected error diagnostics on cold build of broken module"
-        );
+        assert!(!cold_errors.is_empty());
 
         let (db_warm, warm_rep) = VeriCoreDb::build_cold(cfg_broken).expect("warm build");
         assert_eq!(warm_rep.total_modules, 1);
@@ -1045,15 +1573,11 @@ mod tests {
             .into_iter()
             .filter(|d| d.severity == DiagSeverity::Error)
             .collect();
-        assert!(
-            !warm_errors.is_empty(),
-            "expected error diagnostics preserved on warm cache hit"
-        );
+        assert!(!warm_errors.is_empty());
         assert_eq!(cold_errors.len(), warm_errors.len());
 
         let _ = fs::remove_dir_all(&ws_broken);
 
-        // 2. Unparseable RTL with 0 declared modules must still report parse errors.
         let ws_unparse = temp_workspace("unparseable");
         let bad_sv = ws_unparse.join("unparseable.sv");
         fs::write(&bad_sv, "module ??? ;;; (((\n").unwrap();
@@ -1064,6 +1588,7 @@ mod tests {
             source_files: vec![bad_sv],
             include_dirs: vec![],
             defines: vec![],
+            ..DbConfig::default()
         };
 
         let (db_unparse, unparse_rep) =
@@ -1074,10 +1599,7 @@ mod tests {
             .into_iter()
             .filter(|d| d.severity == DiagSeverity::Error)
             .collect();
-        assert!(
-            !unparse_errors.is_empty(),
-            "expected parse error diagnostics on 0-module unparseable RTL"
-        );
+        assert!(!unparse_errors.is_empty());
 
         let _ = fs::remove_dir_all(&ws_unparse);
     }

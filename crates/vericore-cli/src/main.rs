@@ -571,6 +571,7 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
         source_files: parsed.source_files,
         include_dirs: parsed.include_dirs,
         defines: parsed.defines,
+        ..DbConfig::default()
     };
 
     let (mut db, report) =
@@ -733,6 +734,7 @@ fn run_waiver_audit(opts: WaiverAuditOptions) -> Result<(), String> {
         source_files: parsed.source_files,
         include_dirs: parsed.include_dirs,
         defines: parsed.defines,
+        ..DbConfig::default()
     };
 
     let (mut db, _report) =
@@ -805,6 +807,7 @@ fn run_bench_m0_inner(
         source_files: parsed.source_files.clone(),
         include_dirs: parsed.include_dirs.clone(),
         defines: parsed.defines.clone(),
+        ..DbConfig::default()
     };
 
     let (_db_cold, cold_report) =

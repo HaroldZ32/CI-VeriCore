@@ -275,6 +275,7 @@ impl VeriCoreServer {
             source_files: self.config.source_files.clone(),
             include_dirs: self.config.include_dirs.clone(),
             defines: self.config.defines.clone(),
+            ..DbConfig::default()
         };
 
         let (mut db, report) = VeriCoreDb::build_cold(db_cfg).map_err(|e| e.to_string())?;
