@@ -8,6 +8,74 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Fast zero-subprocess resolution of `(vhdl_worker_bin, ghdl_bin)` using identical precedence
+/// (`explicit > bundled > local checkout > PATH > env`) without spawning `--version` probes.
+#[must_use]
+pub fn resolve_vhdl_tool_paths(cfg: &VhdlConfig) -> (Option<PathBuf>, Option<PathBuf>) {
+    let worker = resolve_tool_path_fast(
+        cfg.explicit_worker.as_deref(),
+        cfg.bundled_dir.as_deref(),
+        cfg.workspace_root.as_deref(),
+        &["vericore-vhdl-worker", "rust_hdl_worker"],
+        "VERICORE_VHDL_WORKER",
+    );
+    let ghdl = resolve_tool_path_fast(
+        cfg.explicit_ghdl.as_deref(),
+        cfg.bundled_dir.as_deref(),
+        cfg.workspace_root.as_deref(),
+        &["ghdl"],
+        "VERICORE_GHDL",
+    );
+    (worker, ghdl)
+}
+
+fn resolve_tool_path_fast(
+    explicit: Option<&Path>,
+    bundled_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    binary_names: &[&str],
+    env_var: &str,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return is_executable_file(p).then(|| p.to_path_buf());
+    }
+    if let Some(bdir) = bundled_dir {
+        for bin in binary_names {
+            let cand = bdir.join(bin);
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(root) = workspace_root {
+        for rel in ["tools/bin", ".vericore/tools"] {
+            for bin in binary_names {
+                let cand = root.join(rel).join(bin);
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Some(path_os) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_os) {
+            for bin in binary_names {
+                let cand = dir.join(bin);
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Some(raw) = env::var_os(env_var) {
+        let p = PathBuf::from(raw);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Discovers optional external VHDL worker binaries (`vericore-vhdl-worker` / `ghdl`) without
 /// failing when absent.
 #[must_use]

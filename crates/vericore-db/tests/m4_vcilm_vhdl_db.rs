@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vericore_db::{
-    DbConfig, EditTier, SourceLanguage, VeriCoreDb, classify_source_language, parse_filelist,
+    DbConfig, EditTier, SourceLanguage, VeriCoreDb, VhdlConfig, classify_source_language,
+    parse_filelist,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -190,6 +191,136 @@ endmodule
         r_port.reelaborated_modules
     );
     assert_eq!(db.get_ilm("vhdl_leaf").unwrap().ports[0].width, 16);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_build_overlaps_ghdl_with_slang_and_live_edits_never_respawn_ghdl() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("ghdl_parallel_live");
+    let cache_dir = dir.join(".cache");
+    let log_file = dir.join("ghdl_invocations.log");
+    let vhd_path = dir.join("vhdl_leaf.vhd");
+    let sv_path = dir.join("sv_top.sv");
+
+    let vhd_v1 = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity vhdl_leaf is
+    port (
+        a : in  std_logic_vector(7 downto 0);
+        y : out std_logic_vector(7 downto 0)
+    );
+end entity vhdl_leaf;
+
+architecture rtl of vhdl_leaf is
+begin
+    y <= a;
+end architecture rtl;
+"#;
+    let sv_v1 = r#"
+module sv_top (
+    input  logic [7:0] din,
+    output logic [7:0] dout
+);
+    vhdl_leaf u_leaf (.a(din), .y(dout));
+endmodule
+"#;
+    fs::write(&vhd_path, vhd_v1).unwrap();
+    fs::write(&sv_path, sv_v1).unwrap();
+
+    let mock_ghdl = dir.join("ghdl");
+    let script = format!(
+        r#"#!/bin/sh
+echo "call $*" >> '{}'
+for a in "$@"; do
+  case "$a" in
+    *.vhd|*.vhdl) echo "$a:4:1:warning: mock ghdl diagnostic" >&2 ;;
+  esac
+done
+exit 0
+"#,
+        log_file.display()
+    );
+    fs::write(&mock_ghdl, script).unwrap();
+    let mut perms = fs::metadata(&mock_ghdl).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_ghdl, perms).unwrap();
+
+    let count_calls = || -> usize {
+        fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    let mk_cfg = || DbConfig {
+        root_dir: dir.clone(),
+        cache_dir: cache_dir.clone(),
+        source_files: vec![sv_path.clone()],
+        vhdl_files: vec![vhd_path.clone()],
+        vhdl_config: VhdlConfig {
+            explicit_worker: Some(dir.join("absent_worker")),
+            explicit_ghdl: Some(mock_ghdl.clone()),
+            ..VhdlConfig::default()
+        },
+        ..DbConfig::default()
+    };
+
+    // 1. Cold build overlaps `ghdl -a` with Slang elaboration (exactly 1 spawn) and merges
+    //    GHDL diagnostics cleanly into `collect_diagnostics()`.
+    let (db1, rep1) = VeriCoreDb::build_cold(mk_cfg()).expect("cold mixed build with ghdl");
+    assert_eq!(rep1.vhdl_entities, 1);
+    assert_eq!(db1.vhdl_result().backend_used, "ghdl_and_builtin");
+    assert_eq!(count_calls(), 1, "expected 1 ghdl spawn on cold build");
+    assert!(
+        db1.collect_diagnostics()
+            .iter()
+            .any(|d| d.source == "ghdl" && d.message.contains("mock ghdl diagnostic")),
+        "expected merged ghdl diagnostic in collect_diagnostics(): {:?}",
+        db1.collect_diagnostics()
+    );
+
+    // 2. Warm rebuild reusing `cache_dir` hits persistent GHDL cache -> ZERO new spawns!
+    let (mut db2, _) = VeriCoreDb::build_cold(mk_cfg()).expect("warm mixed build with ghdl");
+    assert_eq!(db2.vhdl_result().backend_used, "ghdl_and_builtin");
+    assert_eq!(
+        count_calls(),
+        1,
+        "warm build must reuse persistent GHDL cache with zero subprocess spawns"
+    );
+    assert!(
+        db2.collect_diagnostics()
+            .iter()
+            .any(|d| d.source == "ghdl" && d.message.contains("mock ghdl diagnostic")),
+        "warm build must retain cached ghdl diagnostics"
+    );
+
+    // 3. Live incremental edits (both VHDL and SV) stay strictly on pure-Rust engine and
+    //    NEVER respawn external `ghdl -a` on keystrokes!
+    let vhd_v2 = vhd_v1.replace("7 downto 0", "15 downto 0");
+    let edit_vhd = db2
+        .apply_file_edit(&vhd_path, &vhd_v2)
+        .expect("live VHDL edit");
+    assert_eq!(edit_vhd.tier, EditTier::Tier2InterfaceChange);
+    assert_eq!(db2.get_ilm("vhdl_leaf").unwrap().ports[0].width, 16);
+    assert_eq!(
+        count_calls(),
+        1,
+        "live VHDL editor edits must never respawn external ghdl"
+    );
+
+    let sv_v2 = sv_v1.replace("[7:0]", "[15:0]");
+    let _edit_sv = db2.apply_file_edit(&sv_path, &sv_v2).expect("live SV edit");
+    assert_eq!(
+        count_calls(),
+        1,
+        "live SV edits touching VHDL hierarchy must never respawn external ghdl"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

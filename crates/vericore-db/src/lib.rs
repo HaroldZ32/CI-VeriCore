@@ -34,7 +34,9 @@ use vericore_sgdc::ConstraintSet;
 use vericore_slang_bridge::{
     BridgeError, ChildStubInput, FileParseSummary, SandboxElabRequest, SlangSession,
 };
-use vericore_vhdl::analyze_vhdl_files_with_stubs;
+use vericore_vhdl::{
+    analyze_vhdl_files_with_stubs, augment_vhdl_with_ghdl, resolve_vhdl_tool_paths,
+};
 
 const MISSING_PKG_SENTINEL: &[u8] = b"__vericore_missing_pkg__";
 const PARALLEL_FILE_THRESHOLD: usize = 16;
@@ -327,45 +329,62 @@ impl VeriCoreDb {
         // instantiating `.lib` cells or SV modules resolve exact port directions & widths.
         db.inject_liberty_cells();
 
-        // Extract VHDL entities (built-in pure-Rust full-IR parser + optional isolated ghdl/worker)
-        // and register their full `ModuleIr`, `LintIlm`, and SV `ModuleStub`s as first-class modules.
-        db.inject_vhdl_entities(&unique_vhdl_files)?;
+        // Extract VHDL entities (built-in pure-Rust full-IR parser) and register their full
+        // `ModuleIr`, `LintIlm`, and SV `ModuleStub`s immediately so Slang has every cross-language
+        // stub. If optional `ghdl` is configured (and no custom JSON worker overrides entities),
+        // defer `ghdl -a` to run IN PARALLEL with Slang Verilog/SV elaboration below!
+        let deferred_ghdl = db.inject_vhdl_entities(&unique_vhdl_files, true)?;
         db.rebuild_dag();
 
         let waves = db.dag.bottom_up_waves();
         let mut cache_hits = 0usize;
         let mut cache_misses = 0usize;
 
-        if !use_parallel {
-            for wave in &waves {
-                for module_name in wave {
-                    if db.is_explicit_blackbox_module(module_name)
-                        || db.is_abstracted_vcilm_module(module_name)
-                        || db.is_vhdl_module(module_name)
-                    {
-                        continue;
-                    }
-                    let Some(file_path) = db.dag.module_to_file.get(module_name).cloned() else {
-                        continue;
-                    };
-                    if db.try_hit_cache(module_name, &file_path) {
-                        cache_hits += 1;
-                        continue;
-                    }
+        let ghdl_outcome = thread::scope(|scope| -> Result<_, DbError> {
+            let ghdl_handle = deferred_ghdl.map(|(inputs, entities, pkg_files, cfg)| {
+                scope.spawn(move || augment_vhdl_with_ghdl(&inputs, &entities, &pkg_files, &cfg))
+            });
 
-                    cache_misses += 1;
-                    let ir = db.elaborate_module_internal(module_name)?;
-                    let ilm = ir.ilm.clone();
-                    db.persist_ilm_record(module_name, &file_path, &ilm, &ir.diagnostics)?;
-                    db.cached_diagnostics.remove(module_name);
-                    db.ilms.insert(module_name.clone(), ilm);
-                    db.irs.insert(module_name.clone(), ir);
+            if !use_parallel {
+                for wave in &waves {
+                    for module_name in wave {
+                        if db.is_explicit_blackbox_module(module_name)
+                            || db.is_abstracted_vcilm_module(module_name)
+                            || db.is_vhdl_module(module_name)
+                        {
+                            continue;
+                        }
+                        let Some(file_path) = db.dag.module_to_file.get(module_name).cloned()
+                        else {
+                            continue;
+                        };
+                        if db.try_hit_cache(module_name, &file_path) {
+                            cache_hits += 1;
+                            continue;
+                        }
+
+                        cache_misses += 1;
+                        let ir = db.elaborate_module_internal(module_name)?;
+                        let ilm = ir.ilm.clone();
+                        db.persist_ilm_record(module_name, &file_path, &ilm, &ir.diagnostics)?;
+                        db.cached_diagnostics.remove(module_name);
+                        db.ilms.insert(module_name.clone(), ilm);
+                        db.irs.insert(module_name.clone(), ir);
+                    }
                 }
+            } else {
+                let (hits, misses) = db.elaborate_waves_parallel(&waves, eff_jobs)?;
+                cache_hits = hits;
+                cache_misses = misses;
             }
-        } else {
-            let (hits, misses) = db.elaborate_waves_parallel(&waves, eff_jobs)?;
-            cache_hits = hits;
-            cache_misses = misses;
+
+            Ok(ghdl_handle.and_then(|h| h.join().ok()))
+        })?;
+
+        if let Some((ghdl_diags, backend_used, degraded_reason)) = ghdl_outcome {
+            db.vhdl_result.diagnostics.extend(ghdl_diags);
+            db.vhdl_result.backend_used = backend_used;
+            db.vhdl_result.degraded_reason = degraded_reason;
         }
 
         let report = ColdBuildReport {
@@ -399,9 +418,33 @@ impl VeriCoreDb {
         }
     }
 
-    fn inject_vhdl_entities(&mut self, vhdl_paths: &[PathBuf]) -> Result<(), DbError> {
+    fn effective_vhdl_config(&self, run_external: bool) -> VhdlConfig {
+        let mut cfg = self.config.vhdl_config.clone();
+        if cfg.cache_dir.is_none() {
+            cfg.cache_dir = Some(self.config.cache_dir.clone());
+        }
+        if !run_external {
+            cfg.enable_external_worker = false;
+        }
+        cfg
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn inject_vhdl_entities(
+        &mut self,
+        vhdl_paths: &[PathBuf],
+        defer_ghdl: bool,
+    ) -> Result<
+        Option<(
+            Vec<(PathBuf, String)>,
+            Vec<vericore_vhdl::ExtractedVhdlEntity>,
+            BTreeMap<String, String>,
+            VhdlConfig,
+        )>,
+        DbError,
+    > {
         if vhdl_paths.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         self.vhdl_files = vhdl_paths.to_vec();
         for p in vhdl_paths {
@@ -413,13 +456,38 @@ impl VeriCoreDb {
             self.vhdl_file_hashes.insert(p.clone(), h);
             self.file_contents.insert(p.clone(), content);
         }
-        self.refresh_vhdl_entities();
-        Ok(())
+
+        let full_cfg = self.effective_vhdl_config(true);
+        let (worker_bin, ghdl_bin) = if full_cfg.enable_external_worker {
+            resolve_vhdl_tool_paths(&full_cfg)
+        } else {
+            (None, None)
+        };
+
+        // When `ghdl` is the active external backend (no entity-overriding JSON worker), run pure
+        // Rust extraction now and hand `ghdl -a` back to `build_cold` to overlap with Slang!
+        if defer_ghdl && worker_bin.is_none() && ghdl_bin.is_some() {
+            self.refresh_vhdl_entities_inner(false);
+            let inputs: Vec<(PathBuf, String)> = self
+                .vhdl_files
+                .iter()
+                .filter_map(|p| self.file_contents.get(p).map(|c| (p.clone(), c.clone())))
+                .collect();
+            return Ok(Some((
+                inputs,
+                self.vhdl_result.entities.clone(),
+                self.vhdl_result.package_files.clone(),
+                full_cfg,
+            )));
+        }
+
+        self.refresh_vhdl_entities_inner(true);
+        Ok(None)
     }
 
     /// Re-extracts all registered VHDL files against the latest in-memory file contents and
     /// external SV/Liberty/VCILM stubs, updating `module_stubs`, `ilms`, `irs`, and `vhdl_entities`.
-    fn refresh_vhdl_entities(&mut self) {
+    fn refresh_vhdl_entities_inner(&mut self, run_external: bool) {
         if self.vhdl_files.is_empty() {
             return;
         }
@@ -447,8 +515,8 @@ impl VeriCoreDb {
             }
         }
 
-        let result =
-            analyze_vhdl_files_with_stubs(&inputs, &external_stubs, &self.config.vhdl_config);
+        let cfg = self.effective_vhdl_config(run_external);
+        let result = analyze_vhdl_files_with_stubs(&inputs, &external_stubs, &cfg);
         for ent in &result.entities {
             if self.vcilm_archives.contains_key(&ent.entity_name)
                 || self.is_explicit_blackbox_module(&ent.entity_name)
@@ -1371,7 +1439,9 @@ impl VeriCoreDb {
             .insert(canonical.to_path_buf(), new_hash);
         self.file_contents
             .insert(canonical.to_path_buf(), new_content.to_string());
-        self.refresh_vhdl_entities();
+        // Live incremental editor edits stay strictly on the sub-millisecond pure-Rust VHDL
+        // engine (never re-spawning external `ghdl -a` on keystrokes!).
+        self.refresh_vhdl_entities_inner(false);
         self.inject_vcilm_archives();
         self.inject_liberty_cells();
         self.rebuild_dag();
@@ -1948,7 +2018,7 @@ impl VeriCoreDb {
             }
             if self.is_vhdl_module(&mod_name) {
                 if !refreshed_vhdl {
-                    self.refresh_vhdl_entities();
+                    self.refresh_vhdl_entities_inner(false);
                     refreshed_vhdl = true;
                 }
                 reelaborated.push(mod_name);

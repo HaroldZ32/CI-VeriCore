@@ -485,3 +485,258 @@ fi
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn ghdl_persistent_cache_skips_warm_runs_and_analyzes_only_dirty_cone() {
+    let dir = temp_dir("ghdl_incr_cache");
+    let cache_dir = dir.join("cache");
+    let log_file = dir.join("ghdl_calls.log");
+
+    let pkg_path = dir.join("defs_pkg.vhd");
+    let leaf_path = dir.join("leaf.vhd");
+    let top_path = dir.join("top.vhd");
+
+    let pkg_v1 = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+package defs_pkg is
+    constant W : natural := 8;
+end package defs_pkg;
+"#;
+    let leaf_v1 = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+use work.defs_pkg.all;
+-- WARN_LEAF
+entity leaf is
+    port (a : in std_logic_vector(W-1 downto 0); y : out std_logic_vector(W-1 downto 0));
+end entity leaf;
+architecture rtl of leaf is
+begin
+    y <= a;
+end architecture rtl;
+"#;
+    let top_v1 = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+use work.defs_pkg.all;
+-- WARN_TOP
+entity top is
+    port (d_i : in std_logic_vector(W-1 downto 0); d_o : out std_logic_vector(W-1 downto 0));
+end entity top;
+architecture rtl of top is
+begin
+    u_leaf : entity work.leaf port map (a => d_i, y => d_o);
+end architecture rtl;
+"#;
+
+    let script = format!(
+        r#"#!/bin/sh
+files=""
+count=0
+has_err=0
+for a in "$@"; do
+  case "$a" in
+    *.vhd|*.vhdl)
+      count=$((count + 1))
+      base=$(basename "$a")
+      files="$files $base"
+      if grep -q "WARN_LEAF" "$a"; then
+        echo "$a:5:1:warning: leaf cached warning" >&2
+      fi
+      if grep -q "WARN_TOP" "$a"; then
+        echo "$a:5:1:warning: top cached warning" >&2
+      fi
+      if grep -q "SYNTAX_ERR" "$a"; then
+        echo "$a:6:1:error: simulated ghdl syntax error" >&2
+        has_err=1
+      fi
+      ;;
+  esac
+done
+printf '%s|%s\n' "$count" "$files" >> '{}'
+exit $has_err
+"#,
+        log_file.display()
+    );
+    let mock_ghdl = write_exec_script(&dir, "ghdl", &script);
+
+    let cfg = VhdlConfig {
+        explicit_worker: Some(dir.join("absent_worker")),
+        explicit_ghdl: Some(mock_ghdl),
+        cache_dir: Some(cache_dir),
+        ..VhdlConfig::default()
+    };
+
+    let read_log = || -> Vec<String> {
+        fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    // 1. Cold run: analyzes all 3 files once (zero `--version` probes).
+    let files_v1 = vec![
+        (pkg_path.clone(), pkg_v1.to_string()),
+        (leaf_path.clone(), leaf_v1.to_string()),
+        (top_path.clone(), top_v1.to_string()),
+    ];
+    let r1 = analyze_vhdl_files(&files_v1, &cfg);
+    assert_eq!(r1.backend_used, "ghdl_and_builtin");
+    let log1 = read_log();
+    assert_eq!(log1.len(), 1, "expected 1 cold ghdl call, got {log1:?}");
+    assert!(
+        log1[0].starts_with("3|"),
+        "cold run should analyze 3 files: {log1:?}"
+    );
+    assert!(r1.diagnostics.iter().any(|d| {
+        d.source == "ghdl"
+            && d.message.contains("leaf cached warning")
+            && d.span.file == leaf_path.to_string_lossy()
+            && d.hier_path.as_ref().map(|h| h.0.as_str()) == Some("leaf")
+    }));
+    assert!(r1.diagnostics.iter().any(|d| {
+        d.source == "ghdl"
+            && d.message.contains("top cached warning")
+            && d.span.file == top_path.to_string_lossy()
+            && d.hier_path.as_ref().map(|h| h.0.as_str()) == Some("top")
+    }));
+
+    // 2. Warm cache hit (identical contents): ZERO ghdl subprocesses spawned!
+    let r2 = analyze_vhdl_files(&files_v1, &cfg);
+    assert_eq!(r2.backend_used, "ghdl_and_builtin");
+    let log2 = read_log();
+    assert_eq!(
+        log2.len(),
+        1,
+        "warm hit must spawn ZERO ghdl subprocesses, got {log2:?}"
+    );
+    assert!(
+        r2.diagnostics
+            .iter()
+            .any(|d| d.message.contains("leaf cached warning"))
+    );
+    assert!(
+        r2.diagnostics
+            .iter()
+            .any(|d| d.message.contains("top cached warning"))
+    );
+
+    // 3. Single non-package edit on `top.vhd`: re-analyzes ONLY `top.vhd` (1 file) while
+    //    preserving untouched `leaf.vhd` cached warning!
+    let top_clean = top_v1.replace("-- WARN_TOP", "-- CLEAN_TOP");
+    let files_v2 = vec![
+        (pkg_path.clone(), pkg_v1.to_string()),
+        (leaf_path.clone(), leaf_v1.to_string()),
+        (top_path.clone(), top_clean.clone()),
+    ];
+    let r3 = analyze_vhdl_files(&files_v2, &cfg);
+    assert_eq!(r3.backend_used, "ghdl_and_builtin");
+    let log3 = read_log();
+    assert_eq!(
+        log3.len(),
+        2,
+        "expected 1 incremental ghdl call, got {log3:?}"
+    );
+    assert!(
+        log3[1].starts_with("1|") && log3[1].contains("top_"),
+        "dirty edit to top.vhd must pass ONLY top.vhd to ghdl, got {:?}",
+        log3[1]
+    );
+    assert!(
+        r3.diagnostics
+            .iter()
+            .any(|d| d.message.contains("leaf cached warning"))
+    );
+    assert!(
+        !r3.diagnostics
+            .iter()
+            .any(|d| d.message.contains("top cached warning"))
+    );
+
+    // 3b. Single edit on child entity `leaf.vhd`: dirty cone includes `leaf.vhd` + parent `top.vhd`
+    //     (2 files, leaf before top), while skipping untouched `defs_pkg.vhd`!
+    let leaf_v2 = leaf_v1.replace("y <= a;", "y <= a; -- touched");
+    let files_v2b = vec![
+        (pkg_path.clone(), pkg_v1.to_string()),
+        (leaf_path.clone(), leaf_v2.clone()),
+        (top_path.clone(), top_clean.clone()),
+    ];
+    let r3b = analyze_vhdl_files(&files_v2b, &cfg);
+    assert_eq!(r3b.backend_used, "ghdl_and_builtin");
+    let log3b = read_log();
+    assert_eq!(
+        log3b.len(),
+        3,
+        "expected 1 incremental dirty-cone call, got {log3b:?}"
+    );
+    assert!(
+        log3b[2].starts_with("2|")
+            && log3b[2].contains("leaf_")
+            && log3b[2].contains("top_")
+            && !log3b[2].contains("defs_pkg_"),
+        "dirty edit to leaf.vhd must pass ONLY [leaf, top] (not defs_pkg), got {:?}",
+        log3b[2]
+    );
+    assert!(
+        log3b[2].find("leaf_").unwrap() < log3b[2].find("top_").unwrap(),
+        "dirty cone must preserve topological order (leaf before top): {:?}",
+        log3b[2]
+    );
+
+    // 4. Failed incremental run (`SYNTAX_ERR` in `top.vhd`) reports error + untouched leaf warning
+    //    WITHOUT poisoning `manifest.json`; fixing `top.vhd` restores warm caching.
+    let top_broken = top_clean.replace("-- CLEAN_TOP", "-- SYNTAX_ERR");
+    let files_broken = vec![
+        (pkg_path.clone(), pkg_v1.to_string()),
+        (leaf_path.clone(), leaf_v2.clone()),
+        (top_path.clone(), top_broken),
+    ];
+    let r_err = analyze_vhdl_files(&files_broken, &cfg);
+    assert_eq!(r_err.backend_used, "ghdl_and_builtin");
+    let log_err = read_log();
+    assert_eq!(log_err.len(), 4);
+    assert!(log_err[3].starts_with("1|"));
+    assert!(r_err.diagnostics.iter().any(|d| {
+        d.source == "ghdl"
+            && d.severity == DiagSeverity::Error
+            && d.message.contains("simulated ghdl syntax error")
+            && d.span.file == top_path.to_string_lossy()
+    }));
+    assert!(
+        r_err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("leaf cached warning"))
+    );
+
+    // Revert to `top_clean`: still hits the clean manifest -> ZERO spawns!
+    let r_reverted = analyze_vhdl_files(&files_v2b, &cfg);
+    assert_eq!(r_reverted.backend_used, "ghdl_and_builtin");
+    assert_eq!(
+        read_log().len(),
+        4,
+        "manifest must remain unpoisoned after non-zero ghdl exit"
+    );
+
+    // 5. Package edit triggers safe full rebuild (all 3 files).
+    let pkg_v2 = pkg_v1.replace("W : natural := 8;", "W : natural := 16;");
+    let files_pkg = vec![
+        (pkg_path, pkg_v2),
+        (leaf_path, leaf_v2),
+        (top_path, top_clean),
+    ];
+    let r_pkg = analyze_vhdl_files(&files_pkg, &cfg);
+    assert_eq!(r_pkg.backend_used, "ghdl_and_builtin");
+    let log_pkg = read_log();
+    assert_eq!(log_pkg.len(), 5);
+    assert!(
+        log_pkg[4].starts_with("3|"),
+        "package edit must trigger full 3-file ghdl rebuild, got {:?}",
+        log_pkg[4]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

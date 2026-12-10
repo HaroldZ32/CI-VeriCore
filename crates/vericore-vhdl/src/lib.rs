@@ -19,6 +19,9 @@ pub use config::{
     DEFAULT_VHDL_TIMEOUT_SEC, ExtractedVhdlEntity, ResolvedVhdlTool, VhdlAnalysisResult,
     VhdlConfig, VhdlToolSource, VhdlToolchainStatus,
 };
-pub use discovery::discover_vhdl_toolchain;
+pub use discovery::{discover_vhdl_toolchain, resolve_vhdl_tool_paths};
 pub use parser::{extract_vhdl_sources, extract_vhdl_sources_with_stubs, strip_vhdl_comments};
-pub use worker::{analyze_vhdl_files, analyze_vhdl_files_with_stubs, parse_ghdl_diagnostics};
+pub use worker::{
+    analyze_vhdl_files, analyze_vhdl_files_with_stubs, augment_vhdl_with_ghdl,
+    parse_ghdl_diagnostics,
+};

@@ -61,6 +61,10 @@ pub struct VhdlConfig {
     /// Subprocess wall-clock timeout in seconds before process-tree termination.
     #[serde(default = "default_timeout_sec")]
     pub timeout_sec: u64,
+    /// Optional persistent cache directory used to store incremental GHDL workdir & file-hash
+    /// diagnostic caches (avoiding full re-analysis on warm runs and untouched files).
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
     /// When `false`, skips external subprocesses and uses only the built-in pure-Rust parser.
     #[serde(default = "default_true")]
     pub enable_external_worker: bool,
@@ -87,6 +91,7 @@ impl Default for VhdlConfig {
             bundled_dir: None,
             vhdl_std: default_vhdl_std(),
             timeout_sec: DEFAULT_VHDL_TIMEOUT_SEC,
+            cache_dir: None,
             enable_external_worker: true,
         }
     }
