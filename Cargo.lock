@@ -369,6 +369,7 @@ dependencies = [
  "vericore-rpc",
  "vericore-rules",
  "vericore-sgdc",
+ "vericore-vhdl",
  "vericore-waiver",
 ]
 
@@ -383,6 +384,7 @@ dependencies = [
  "vericore-libdb",
  "vericore-sgdc",
  "vericore-slang-bridge",
+ "vericore-vhdl",
 ]
 
 [[package]]
@@ -470,6 +472,7 @@ dependencies = [
  "vericore-rca",
  "vericore-rules",
  "vericore-sgdc",
+ "vericore-vhdl",
  "vericore-waiver",
 ]
 
@@ -503,6 +506,16 @@ version = "0.1.0"
 dependencies = [
  "cxx",
  "cxx-build",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vericore-ir",
+]
+
+[[package]]
+name = "vericore-vhdl"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "thiserror",

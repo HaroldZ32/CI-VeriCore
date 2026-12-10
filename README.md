@@ -24,9 +24,12 @@
   - 沿位级连通图自动将级联衍生违规折叠到上游根因集群（`RootCauseCluster`），并支持按需导出带源码行号锚点的局部逻辑锥（`vericore/analysis/getConeOfInfluence`）。
 - **对象级外部 Waiver（`.vcw.toml`）**：
   - 基于 `HierPath` 通配符与行号无关的 `ast_fingerprint` 匹配，增删注释和空行不漂移；支持 Block 至 Top 层次前缀一键晋升（`--promote-prefix`）与失效 Waiver 审计（`waiver-audit --fail-on-stale`）。
-- **原生 LSP 3.17 与极简动态库闭包**：
+- **亿门级层次化抽象流（`.vcilm` / `lint_abstract`）与可选隔离 VHDL 支持**：
+  - `vericore-cli ilm-export` 对已签核子系统自动计算跨多级子模块的传递性位级穿透矩阵、逻辑深度权重、时钟/复位角色与常量输出并封装为自校验 `.vcilm`（内置 Block 级 Waiver）；顶层集成通过 `--vcilm` / `--vcilm-dir` 直接加载，**免去子系统 RTL 重复展开**且跨边界组合环/端口/常量/时钟复位检查零丢失，同时按实例化路径自动完成 Block→Top Waiver 批量晋升。
+  - `filelist` 自动按语言路由 `.v`/`.sv` 与 `.vhd`/`.vhdl`；内置纯 Rust 零 GPL 链接的 VHDL-2008 接口与结构提取器（`vericore-vhdl`）自动生成 SV Stub 与 `LintIlm` 支持混合语言跨边界位宽/组合环检查，并可选通过独立沙盒进程隔离调用外部 `ghdl` 或自定义 JSON Worker（严格保持 `cargo-deny` 0 GPL 链接）。
+- **自动化可重定位发布与极简动态库闭包**：
   - 抗残缺语法 <5 ms 容错补全、跨模块跳转/引用/端口联动重命名、EDA 增强悬停与 Inlay Hints、外挂 Formatter（`verible-verilog-format` / `slang-format`）优雅降级。
-  - `target/release/vericore-cli` 仅依赖核心系统 C/C++ 运行库（`scripts/check-ldd-closure.sh` 门禁强审计），可无缝部署进高版本 GLIBC 容器或平台运行时，所有外部工具/约束均为可选接口。
+  - `scripts/package-release.sh` 与 `.github/workflows/release.yml` 一键构建 `$ORIGIN/../lib` 可重定位 Release 包、强审计 `scripts/check-ldd-closure.sh` 最小动态库闭包、生成 SHA-256 校验文件与 `AC-MATRIX.md` 验收证据，无缝部署进外部 Platform 运行时。
 
 ---
 
@@ -35,23 +38,24 @@
 ```mermaid
 flowchart TD
     Caller["CI 流水线 / 标准编辑器 / 外部 EDA 平台"]
-    CLI["vericore-cli (ci-run / formal / libdb-compile / baseline-diff / waiver-audit)"]
+    CLI["vericore-cli (ci-run / ilm-export / formal / libdb-compile / baseline-diff / waiver-audit)"]
     RPC["vericore-rpc (统一 LSP 3.17 + vericore/* over stdio / TCP / Unix Socket)"]
 
     Caller --> CLI
     Caller --> RPC
 
     subgraph Core["CI-VeriCore Workspace (Rust, #![forbid(unsafe_code)])"]
-        DB["vericore-db (工业 Filelist / 多核波次并行 / Module DAG / Lint-ILM 缓存)"]
+        DB["vericore-db (混合语言 Filelist / 多核波次并行 / Module DAG / .vcilm 与 Lint-ILM)"]
         LSP["vericore-lsp (符号索引 / 容错补全 / 跨模块重命名 / 外挂 Formatter)"]
-        GRAPH["vericore-graph (位级连通图 / Tarjan CombLoop / 时钟复位卫生)"]
+        GRAPH["vericore-graph (位级连通图 / Tarjan CombLoop / 时钟复位卫生 / .vcilm 合成)"]
         RULES["vericore-rules (68 条 L1/L2/L3/L4 规则 / .vericore.toml 策略)"]
         FORMAL["vericore-formal (进程隔离 Tier-3 Auto-Formal / FSM / 假环证伪 / VCD)"]
-        WAIVER["vericore-waiver (.vcw.toml 对象级 Waiver / 晋升 / Stale 审计)"]
+        WAIVER["vericore-waiver (.vcw.toml 对象级 Waiver / Block->Top 晋升 / Stale 审计)"]
         RCA["vericore-rca (确定性 Graph-RCA 根因折叠 / Cone-of-Influence)"]
         LIBDB["vericore-libdb (流式 Liberty .lib 解析 / .libdb 缓存)"]
         SGDC["vericore-sgdc (SGDC / SDC 约束与 set_case_analysis)"]
-        IR["vericore-ir (SourceSpan / HierPath / ModuleIr / LintIlm)"]
+        VHDL["vericore-vhdl (零 GPL 内置 VHDL-2008 抽取 / 可选隔离 ghdl 子进程)"]
+        IR["vericore-ir (SourceSpan / HierPath / ModuleIr / LintIlm / VcIlmArchive)"]
         BRIDGE["vericore-slang-bridge (薄 C++20 libslang cxx FFI 沙盒)"]
     end
 
@@ -70,7 +74,9 @@ flowchart TD
     FORMAL --> SGDC
     DB --> LIBDB
     DB --> SGDC
+    DB --> VHDL
     DB --> BRIDGE
+    VHDL --> IR
     GRAPH --> IR
     GRAPH --> LIBDB
     GRAPH --> SGDC
@@ -170,9 +176,31 @@ bash scripts/gates.sh --job all
   --json-out ./out/formal.json
 ```
 
-### 6. 查看全部 68 条内置规则
+### 6. 层次化 `.vcilm` 子系统抽象与顶层集成（`ilm-export`）
 
 ```bash
+# 子系统签核后导出 .vcilm（含传递性穿透矩阵、时钟复位角色、常量输出与 Block 级 Waiver）
+./target/release/vericore-cli ilm-export \
+  --filelist subsys/subsys.f \
+  --module subsys_top \
+  --waivers subsys/subsys.vcw.toml \
+  --out ./ilms/subsys_top.vcilm
+
+# 顶层集成直接加载 .vcilm（无需重展开子系统 RTL）并自动晋升 Block->Top Waiver
+./target/release/vericore-cli ci-run \
+  --filelist top/soc_top.f \
+  --vcilm-dir ./ilms \
+  --promoted-waivers-out ./out/top_promoted.vcw.toml \
+  --json-out ./out/soc_top.json
+```
+
+### 7. 构建可重定位 Release 包并查看全部 68 条内置规则
+
+```bash
+# 构建可重定位 Release 包 + LDD 闭包审计 + SHA-256 + AC-MATRIX.md
+bash scripts/package-release.sh --version v0.1.0 --out-dir dist
+
+# 查看全部 68 条内置规则
 ./target/release/vericore-cli rule-list --format text
 ```
 

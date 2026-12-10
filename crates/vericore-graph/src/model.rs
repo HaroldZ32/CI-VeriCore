@@ -1,6 +1,7 @@
 //! Canonical data types for cross-module bit-level design topology and L3 structural issues.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use vericore_ir::SourceSpan;
 
 /// Configuration thresholds for building a [`crate::DesignGraph`].
@@ -10,6 +11,10 @@ pub struct GraphBuildOptions {
     pub max_logic_depth: u32,
     /// Maximum vector width expanded bit-by-bit in the combinational loop graph.
     pub max_bit_expand: u32,
+    /// Optional per-feedthrough combinational logic depth weights loaded from `.vcilm` abstracts,
+    /// keyed by `(module_name, in_port, out_port)` (clamped to `1..=127`).
+    #[serde(default)]
+    pub feedthrough_depths: BTreeMap<(String, String, String), u8>,
 }
 
 impl Default for GraphBuildOptions {
@@ -17,6 +22,7 @@ impl Default for GraphBuildOptions {
         Self {
             max_logic_depth: 32,
             max_bit_expand: 128,
+            feedthrough_depths: BTreeMap::new(),
         }
     }
 }

@@ -21,4 +21,5 @@ vericore-rca = { version = "0.1.0", path = "../vericore-rca" }
 vericore-rpc = { version = "0.1.0", path = "../vericore-rpc" }
 vericore-rules = { version = "0.1.0", path = "../vericore-rules" }
 vericore-sgdc = { version = "0.1.0", path = "../vericore-sgdc" }
+vericore-vhdl = { version = "0.1.0", path = "../vericore-vhdl" }
 vericore-waiver = { version = "0.1.0", path = "../vericore-waiver" }

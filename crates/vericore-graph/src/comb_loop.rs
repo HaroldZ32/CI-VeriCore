@@ -568,6 +568,16 @@ pub(crate) fn analyze_comb_loops_and_depth(
                     });
                     let in_sig_id = graph.intern_sig(&child_hier, &ft.in_port);
                     let out_sig_id = graph.intern_sig(&child_hier, &ft.out_port);
+                    let ft_weight = opts
+                        .feedthrough_depths
+                        .get(&(
+                            clean_child_mod.clone(),
+                            ft.in_port.clone(),
+                            ft.out_port.clone(),
+                        ))
+                        .copied()
+                        .unwrap_or(1)
+                        .clamp(1, 127);
                     add_bit_edges(
                         &mut graph,
                         in_sig_id,
@@ -577,7 +587,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                         ft.out_msb,
                         ft.out_lsb,
                         opts.max_bit_expand,
-                        1,
+                        ft_weight,
                     );
                 }
             }

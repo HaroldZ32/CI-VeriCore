@@ -172,6 +172,7 @@ library (m2_test_lib) {
         constraints: Some(sgdc.clone()),
         top_modules: vec!["top_soc".to_string()],
         jobs: 1,
+        ..DbConfig::default()
     };
     let cfg_4 = DbConfig {
         cache_dir: ws.join("cache_4"),
@@ -246,6 +247,7 @@ fn multi_module_same_file_achieves_100_percent_warm_cache_hit() {
         constraints: None,
         top_modules: vec!["top_wrap".to_string()],
         jobs: 4,
+        ..DbConfig::default()
     };
 
     let (_, cold) = VeriCoreDb::build_cold(cfg.clone()).expect("cold build");

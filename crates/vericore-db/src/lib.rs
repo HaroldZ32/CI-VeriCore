@@ -9,8 +9,11 @@ pub mod filelist;
 
 pub use cache::CachedIlmRecord;
 pub use dag::ModuleDag;
-pub use filelist::{ParsedFilelist, expand_env_vars, parse_filelist};
+pub use filelist::{
+    ParsedFilelist, SourceLanguage, classify_source_language, expand_env_vars, parse_filelist,
+};
 pub use vericore_slang_bridge::BridgeMetrics;
+pub use vericore_vhdl::{VhdlAnalysisResult, VhdlConfig};
 
 use cache::{ilm_cache_path, try_load_valid_ilm, write_ilm_record_atomic};
 use serde::{Deserialize, Serialize};
@@ -23,12 +26,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 use thiserror::Error;
-use vericore_ir::{Diagnostic, LINT_ILM_SCHEMA_VERSION, LintIlm, ModuleIr, fnv1a_64};
+use vericore_ir::{
+    Diagnostic, LINT_ILM_SCHEMA_VERSION, LintIlm, ModuleIr, ModuleStub, VcIlmArchive, fnv1a_64,
+};
 use vericore_libdb::LibDb;
 use vericore_sgdc::ConstraintSet;
 use vericore_slang_bridge::{
     BridgeError, ChildStubInput, FileParseSummary, SandboxElabRequest, SlangSession,
 };
+use vericore_vhdl::analyze_vhdl_files;
 
 const MISSING_PKG_SENTINEL: &[u8] = b"__vericore_missing_pkg__";
 const PARALLEL_FILE_THRESHOLD: usize = 16;
@@ -58,6 +64,17 @@ pub struct DbConfig {
     /// Worker thread count for cold-build parsing & elaboration (`1` = single-threaded, `0` = auto).
     #[serde(default = "default_jobs_one")]
     pub jobs: usize,
+    /// Optional VHDL source files (`.vhd` / `.vhdl`) routed to the isolated VHDL extractor.
+    /// Any `.vhd`/`.vhdl` files placed in `source_files` are also transparently routed here.
+    #[serde(default)]
+    pub vhdl_files: Vec<PathBuf>,
+    /// Configuration for optional isolated VHDL workers (`ghdl` / JSON worker).
+    #[serde(default)]
+    pub vhdl_config: VhdlConfig,
+    /// Optional pre-exported `.vcilm` formal interface abstraction archives loaded at integration
+    /// time without re-elaborating the abstracted subsystems.
+    #[serde(default)]
+    pub vcilm_archives: Vec<VcIlmArchive>,
 }
 
 impl Default for DbConfig {
@@ -72,6 +89,9 @@ impl Default for DbConfig {
             constraints: None,
             top_modules: Vec::new(),
             jobs: 1,
+            vhdl_files: Vec::new(),
+            vhdl_config: VhdlConfig::default(),
+            vcilm_archives: Vec::new(),
         }
     }
 }
@@ -90,6 +110,10 @@ pub struct ColdBuildReport {
     pub total_modules: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
+    #[serde(default)]
+    pub abstracted_modules: usize,
+    #[serde(default)]
+    pub vhdl_entities: usize,
     pub elapsed_ms: f64,
 }
 
@@ -124,6 +148,7 @@ struct StoredStub {
     module_name: String,
     stub_text: String,
     stub_text_hash: u64,
+    stub: ModuleStub,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +183,9 @@ pub struct VeriCoreDb {
     irs: BTreeMap<String, ModuleIr>,
     specialized_irs: BTreeMap<(String, u64), ModuleIr>,
     cached_diagnostics: HashMap<String, Vec<Diagnostic>>,
+    vcilm_archives: BTreeMap<String, VcIlmArchive>,
+    vhdl_entities: BTreeSet<String>,
+    vhdl_result: VhdlAnalysisResult,
 }
 
 impl VeriCoreDb {
@@ -202,15 +230,22 @@ impl VeriCoreDb {
             irs: BTreeMap::new(),
             specialized_irs: BTreeMap::new(),
             cached_diagnostics: HashMap::new(),
+            vcilm_archives: BTreeMap::new(),
+            vhdl_entities: BTreeSet::new(),
+            vhdl_result: VhdlAnalysisResult::default(),
         };
 
         let defines = db.config.defines.clone();
         let inc_refs: Vec<&str> = include_dir_strs.iter().map(String::as_str).collect();
         let def_refs: Vec<&str> = defines.iter().map(String::as_str).collect();
 
-        // Deduplicate canonical source file paths while recording all lookup aliases.
+        // Partition & deduplicate Verilog/SystemVerilog vs VHDL source file paths while recording
+        // all lookup aliases. `.vhd`/`.vhdl` files are NEVER sent to Slang.
         let mut unique_files: Vec<PathBuf> = Vec::new();
+        let mut unique_vhdl_files: Vec<PathBuf> = Vec::new();
         let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+        let mut seen_vhdl_canon: HashSet<PathBuf> = HashSet::new();
+
         for orig_path in db.config.source_files.clone() {
             let canonical = resolve_against_root(&cwd, &root_dir, &orig_path);
             db.path_aliases.insert(orig_path, canonical.clone());
@@ -218,8 +253,23 @@ impl VeriCoreDb {
             if let Ok(rel) = canonical.strip_prefix(&root_dir) {
                 db.path_aliases.insert(rel.to_path_buf(), canonical.clone());
             }
-            if seen_canon.insert(canonical.clone()) {
+            if classify_source_language(&canonical) == SourceLanguage::Vhdl {
+                if seen_vhdl_canon.insert(canonical.clone()) {
+                    unique_vhdl_files.push(canonical);
+                }
+            } else if seen_canon.insert(canonical.clone()) {
                 unique_files.push(canonical);
+            }
+        }
+        for orig_path in db.config.vhdl_files.clone() {
+            let canonical = resolve_against_root(&cwd, &root_dir, &orig_path);
+            db.path_aliases.insert(orig_path, canonical.clone());
+            db.path_aliases.insert(canonical.clone(), canonical.clone());
+            if let Ok(rel) = canonical.strip_prefix(&root_dir) {
+                db.path_aliases.insert(rel.to_path_buf(), canonical.clone());
+            }
+            if seen_vhdl_canon.insert(canonical.clone()) {
+                unique_vhdl_files.push(canonical);
             }
         }
 
@@ -265,7 +315,15 @@ impl VeriCoreDb {
             }
         }
 
-        // Inject Liberty cell stubs & LintIlms for technology cells not overridden by RTL source.
+        // Inject pre-exported `.vcilm` formal interface abstractions (taking precedence over RTL
+        // elaboration of the abstracted subsystem boundaries).
+        db.inject_vcilm_archives();
+
+        // Extract optional VHDL entities (built-in pure-Rust parser + optional isolated ghdl/worker)
+        // and inject their SV ModuleStubs & LintIlms before SV elaboration.
+        db.inject_vhdl_entities(&unique_vhdl_files)?;
+
+        // Inject Liberty cell stubs & LintIlms for technology cells not overridden by RTL/VCILM/VHDL.
         db.inject_liberty_cells();
         db.rebuild_dag();
 
@@ -276,7 +334,9 @@ impl VeriCoreDb {
         if !use_parallel {
             for wave in &waves {
                 for module_name in wave {
-                    if db.is_explicit_blackbox_module(module_name) {
+                    if db.is_explicit_blackbox_module(module_name)
+                        || db.is_abstracted_vcilm_module(module_name)
+                    {
                         continue;
                     }
                     let Some(file_path) = db.dag.module_to_file.get(module_name).cloned() else {
@@ -306,9 +366,95 @@ impl VeriCoreDb {
             total_modules: db.dag.modules.len(),
             cache_hits,
             cache_misses,
+            abstracted_modules: db.vcilm_archives.len(),
+            vhdl_entities: db.vhdl_entities.len(),
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         };
         Ok((db, report))
+    }
+
+    fn inject_vcilm_archives(&mut self) {
+        let archives = self.config.vcilm_archives.clone();
+        for archive in archives {
+            let name = archive.module_name.clone();
+            let stub_text = archive.stub.to_sv_stub();
+            let stub_text_hash = fnv1a_64(stub_text.as_bytes());
+            self.module_stubs.insert(
+                name.clone(),
+                StoredStub {
+                    module_name: name.clone(),
+                    stub_text,
+                    stub_text_hash,
+                    stub: archive.stub.clone(),
+                },
+            );
+            self.ilms.insert(name.clone(), archive.ilm.clone());
+            self.vcilm_archives.insert(name, archive);
+        }
+    }
+
+    fn inject_vhdl_entities(&mut self, vhdl_paths: &[PathBuf]) -> Result<(), DbError> {
+        if vhdl_paths.is_empty() {
+            return Ok(());
+        }
+        let mut inputs: Vec<(PathBuf, String)> = Vec::with_capacity(vhdl_paths.len());
+        for p in vhdl_paths {
+            let content = fs::read_to_string(p).map_err(|source| DbError::Io {
+                path: p.clone(),
+                source,
+            })?;
+            self.file_contents.insert(p.clone(), content.clone());
+            inputs.push((p.clone(), content));
+        }
+
+        let result = analyze_vhdl_files(&inputs, &self.config.vhdl_config);
+        for ent in &result.entities {
+            if self.vcilm_archives.contains_key(&ent.entity_name) {
+                continue;
+            }
+            if !self.module_stubs.contains_key(&ent.entity_name) {
+                let stub_text = ent.stub.to_sv_stub();
+                let stub_text_hash = fnv1a_64(stub_text.as_bytes());
+                self.module_stubs.insert(
+                    ent.entity_name.clone(),
+                    StoredStub {
+                        module_name: ent.entity_name.clone(),
+                        stub_text,
+                        stub_text_hash,
+                        stub: ent.stub.clone(),
+                    },
+                );
+            }
+            if !self.ilms.contains_key(&ent.entity_name) {
+                self.ilms.insert(ent.entity_name.clone(), ent.ilm.clone());
+            }
+            self.vhdl_entities.insert(ent.entity_name.clone());
+        }
+        self.vhdl_result = result;
+        Ok(())
+    }
+
+    fn reapply_vhdl_stubs(&mut self) {
+        let entities = self.vhdl_result.entities.clone();
+        for ent in entities {
+            if self.vcilm_archives.contains_key(&ent.entity_name) {
+                continue;
+            }
+            if !self.module_stubs.contains_key(&ent.entity_name) {
+                let stub_text = ent.stub.to_sv_stub();
+                let stub_text_hash = fnv1a_64(stub_text.as_bytes());
+                self.module_stubs.insert(
+                    ent.entity_name.clone(),
+                    StoredStub {
+                        module_name: ent.entity_name.clone(),
+                        stub_text,
+                        stub_text_hash,
+                        stub: ent.stub,
+                    },
+                );
+            }
+            self.ilms.entry(ent.entity_name).or_insert(ent.ilm);
+        }
     }
 
     fn inject_liberty_cells(&mut self) {
@@ -326,6 +472,7 @@ impl VeriCoreDb {
                         module_name: cell_name.clone(),
                         stub_text,
                         stub_text_hash,
+                        stub,
                     },
                 );
             }
@@ -333,6 +480,10 @@ impl VeriCoreDb {
                 self.ilms.insert(cell_name.clone(), cell.to_lint_ilm());
             }
         }
+    }
+
+    fn is_abstracted_vcilm_module(&self, module_name: &str) -> bool {
+        self.vcilm_archives.contains_key(module_name)
     }
 
     fn is_explicit_blackbox_module(&self, module_name: &str) -> bool {
@@ -496,7 +647,9 @@ impl VeriCoreDb {
             for wave in waves {
                 let mut miss_tasks: Vec<ParallelElabTask> = Vec::new();
                 for module_name in wave {
-                    if self.is_explicit_blackbox_module(module_name) {
+                    if self.is_explicit_blackbox_module(module_name)
+                        || self.is_abstracted_vcilm_module(module_name)
+                    {
                         continue;
                     }
                     let Some(file_path) = self.dag.module_to_file.get(module_name).cloned() else {
@@ -690,6 +843,8 @@ impl VeriCoreDb {
         }
 
         self.update_stubs_from_summary(&new_summary);
+        self.inject_vcilm_archives();
+        self.reapply_vhdl_stubs();
         self.inject_liberty_cells();
         self.file_records.insert(
             canonical.clone(),
@@ -841,7 +996,10 @@ impl VeriCoreDb {
     /// Returns the full [`ModuleIr`] for `module`, lazily elaborating it on demand if it was
     /// restored from on-disk `Lint-ILM` cache during warm restart.
     pub fn ensure_ir(&mut self, module: &str) -> Result<Option<&ModuleIr>, DbError> {
-        if !self.dag.modules.contains(module) || self.is_explicit_blackbox_module(module) {
+        if !self.dag.modules.contains(module)
+            || self.is_explicit_blackbox_module(module)
+            || self.is_abstracted_vcilm_module(module)
+        {
             return Ok(None);
         }
         if !self.irs.contains_key(module) {
@@ -850,6 +1008,88 @@ impl VeriCoreDb {
             self.irs.insert(module.to_string(), ir);
         }
         Ok(self.irs.get(module))
+    }
+
+    /// Returns all loaded `.vcilm` formal interface abstraction archives keyed by module name.
+    #[must_use]
+    pub fn vcilm_archives(&self) -> &BTreeMap<String, VcIlmArchive> {
+        &self.vcilm_archives
+    }
+
+    /// Returns per-feedthrough combinational logic depth weights collected from all loaded
+    /// `.vcilm` archives, ready to pass to `vericore_graph::GraphBuildOptions::feedthrough_depths`.
+    #[must_use]
+    pub fn vcilm_feedthrough_depths(&self) -> BTreeMap<(String, String, String), u8> {
+        let mut out = BTreeMap::new();
+        for archive in self.vcilm_archives.values() {
+            for d in &archive.feedthrough_depths {
+                let weight = d.max_comb_depth.clamp(1, 127) as u8;
+                out.insert(
+                    (
+                        archive.module_name.clone(),
+                        d.in_port.clone(),
+                        d.out_port.clone(),
+                    ),
+                    weight,
+                );
+            }
+        }
+        out
+    }
+
+    /// Returns the optional VHDL extraction result produced during `build_cold`.
+    #[must_use]
+    pub fn vhdl_result(&self) -> &VhdlAnalysisResult {
+        &self.vhdl_result
+    }
+
+    /// Returns the stored [`ModuleStub`] descriptor for `module`, if available.
+    #[must_use]
+    pub fn module_stub(&self, module: &str) -> Option<ModuleStub> {
+        self.module_stubs.get(module).map(|s| s.stub.clone())
+    }
+
+    /// Finds every hierarchical instance path (e.g., `top.u_sub0`, `top.u_sub1`) where
+    /// `target_module` is instantiated across `irs` starting from `top_modules`.
+    #[must_use]
+    pub fn collect_instance_paths(
+        target_module: &str,
+        irs: &BTreeMap<String, ModuleIr>,
+        top_modules: &[String],
+    ) -> Vec<String> {
+        let roots: Vec<String> = if top_modules.is_empty() {
+            let mut instantiated: BTreeSet<&str> = BTreeSet::new();
+            for ir in irs.values() {
+                for c in &ir.instances {
+                    if c.module_name != ir.module_name {
+                        instantiated.insert(c.module_name.as_str());
+                    }
+                }
+            }
+            let r: Vec<String> = irs
+                .keys()
+                .filter(|m| !instantiated.contains(m.as_str()))
+                .cloned()
+                .collect();
+            if r.is_empty() {
+                irs.keys().cloned().collect()
+            } else {
+                r
+            }
+        } else {
+            top_modules
+                .iter()
+                .filter(|m| irs.contains_key(*m))
+                .cloned()
+                .collect()
+        };
+
+        let mut found = BTreeSet::new();
+        for root in roots {
+            let mut stack = HashSet::new();
+            collect_instance_paths_rec(&root, &root, target_module, irs, &mut stack, &mut found);
+        }
+        found.into_iter().collect()
     }
 
     /// Returns all cached or elaborated [`LintIlm`] summaries indexed by module name (including
@@ -952,6 +1192,10 @@ impl VeriCoreDb {
             }
         }
 
+        for diag in &self.vhdl_result.diagnostics {
+            push_diag(diag);
+        }
+
         out
     }
 
@@ -1015,6 +1259,7 @@ impl VeriCoreDb {
                     module_name: stub.module_name.clone(),
                     stub_text,
                     stub_text_hash,
+                    stub: stub.clone(),
                 },
             );
         }
@@ -1252,6 +1497,7 @@ impl VeriCoreDb {
         }
         if !self.dag.module_to_file.contains_key(module_name)
             || self.is_explicit_blackbox_module(module_name)
+            || self.is_abstracted_vcilm_module(module_name)
         {
             return Ok(None);
         }
@@ -1442,7 +1688,9 @@ impl VeriCoreDb {
 
         let mut reelaborated = Vec::new();
         while let Some(Reverse((_, mod_name))) = heap.pop() {
-            if self.is_explicit_blackbox_module(&mod_name) {
+            if self.is_explicit_blackbox_module(&mod_name)
+                || self.is_abstracted_vcilm_module(&mod_name)
+            {
                 continue;
             }
             let Some(file_path) = self.dag.module_to_file.get(&mod_name).cloned() else {
@@ -1489,6 +1737,43 @@ impl VeriCoreDb {
 }
 
 type ParsedFileTuple = (PathBuf, String, String, FileParseSummary);
+
+fn collect_instance_paths_rec(
+    hier: &str,
+    module_name: &str,
+    target_module: &str,
+    irs: &BTreeMap<String, ModuleIr>,
+    active_stack: &mut HashSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    if !active_stack.insert(module_name.to_string()) {
+        return;
+    }
+    if let Some(ir) = irs.get(module_name) {
+        for child in &ir.instances {
+            let clean_child = child
+                .module_name
+                .split("$p_")
+                .next()
+                .unwrap_or(&child.module_name);
+            let child_hier = format!("{hier}.{}", child.instance_name);
+            if clean_child == target_module {
+                out.insert(child_hier.clone());
+            }
+            if irs.contains_key(&child.module_name) {
+                collect_instance_paths_rec(
+                    &child_hier,
+                    &child.module_name,
+                    target_module,
+                    irs,
+                    active_stack,
+                    out,
+                );
+            }
+        }
+    }
+    active_stack.remove(module_name);
+}
 
 fn hash_param_overrides(overrides: &[(String, String)]) -> u64 {
     let mut sorted: Vec<(&str, &str)> = overrides

@@ -5,6 +5,7 @@
 pub mod ilm;
 pub mod ir;
 pub mod span;
+pub mod vcilm;
 
 pub use ilm::{
     BitFeedthrough, ClkRstRole, ConstPortSlice, Fnv1a64, LINT_ILM_SCHEMA_VERSION, LintIlm,
@@ -15,6 +16,10 @@ pub use ir::{
     PortConnection, RefContext, SymbolDef, SymbolKind, SymbolRef,
 };
 pub use span::{HierPath, InvalidSourceSpan, SourceSpan};
+pub use vcilm::{
+    VCILM_MAGIC, VCILM_SCHEMA_VERSION, VcIlmArchive, VcIlmFeedthroughDepth, VcIlmMetadata,
+    VcIlmWaiver,
+};
 
 #[cfg(test)]
 mod tests {
@@ -261,5 +266,51 @@ mod tests {
         let json = serde_json::to_string(&ir).expect("serialize ModuleIr");
         let decoded: ModuleIr = serde_json::from_str(&json).expect("deserialize ModuleIr");
         assert_eq!(ir, decoded);
+    }
+
+    #[test]
+    fn vcilm_archive_validates_hashes_and_rejects_tampering() {
+        let mut ilm = LintIlm::new("subsys", 0);
+        ilm.ports.push(sample_port("a", PortDirection::Input, 4));
+        ilm.ports.push(sample_port("y", PortDirection::Output, 4));
+        ilm.feedthroughs.push(BitFeedthrough {
+            in_port: "a".to_string(),
+            in_msb: 3,
+            in_lsb: 0,
+            out_port: "y".to_string(),
+            out_msb: 3,
+            out_lsb: 0,
+        });
+        let stub = ModuleStub {
+            module_name: "subsys".to_string(),
+            parameters: Vec::new(),
+            ports: ilm.ports.clone(),
+            raw_header_sv: None,
+        };
+        let mut archive = VcIlmArchive::new(
+            "subsys",
+            ilm,
+            stub,
+            vec![VcIlmFeedthroughDepth {
+                in_port: "a".to_string(),
+                out_port: "y".to_string(),
+                max_comb_depth: 4,
+            }],
+            Vec::new(),
+            VcIlmMetadata {
+                tool_version: "0.1.0".to_string(),
+                abstracted_module_count: 2,
+                abstracted_modules: vec!["leaf".to_string(), "subsys".to_string()],
+                source_digest: 42,
+                max_internal_comb_depth: 4,
+            },
+        );
+        assert!(archive.validate().is_ok());
+
+        archive.ilm.feedthroughs.clear();
+        assert!(
+            archive.validate().is_err(),
+            "mutating ILM feedthroughs without recomputing summary_hash must fail validate()"
+        );
     }
 }

@@ -71,11 +71,12 @@ ssh -N -L 9257:127.0.0.1:9257 user@eda-server
 
 | 方法 | 请求参数关键字段 | 返回说明 |
 | :--- | :--- | :--- |
-| `vericore/workspace/configure` | `root_dir`, `cache_dir`, `filelist`, `source_files`, `include_dirs`, `defines`, `lib_files`, `lib_dirs`, `libdb_files`, `sgdc_files`, `top_modules`, `jobs`, `allow_blackbox`, `policy_path`, `waiver_path`, `formatter_bin`, `yosys_bin`, `formal_solver_bin`, `formal_max_depth`, `formal_timeout_sec`, `formal_max_mem_mb`, `formal_artifact_dir`, `formal_on_save` | `{ "ok": true }` |
-| `vericore/workspace/buildIndex` | `{}` | 触发全工程冷/热索引并推送全部文件诊断，返回 `{ total_modules, cache_hits, cache_misses, elapsed_ms, active_findings, waived_findings, clusters, lib_cells, revision }` |
+| `vericore/workspace/configure` | `root_dir`, `cache_dir`, `filelist`, `source_files`, `vhdl_files`, `include_dirs`, `defines`, `lib_files`, `lib_dirs`, `libdb_files`, `sgdc_files`, `vcilm_files`, `vcilm_dirs`, `top_modules`, `jobs`, `allow_blackbox`, `policy_path`, `waiver_path`, `formatter_bin`, `yosys_bin`, `formal_solver_bin`, `formal_max_depth`, `formal_timeout_sec`, `formal_max_mem_mb`, `formal_artifact_dir`, `formal_on_save`, `vhdl_worker_bin`, `ghdl_bin`, `vhdl_std`, `vhdl_timeout_sec` | `{ "ok": true }` |
+| `vericore/workspace/buildIndex` | `{}` | 触发全工程冷/热索引并推送全部文件诊断，返回 `{ total_modules, cache_hits, cache_misses, abstracted_modules, vhdl_entities, vhdl_backend, elapsed_ms, active_findings, waived_findings, clusters, lib_cells, revision }` |
 | `vericore/workspace/reloadConstraints` | `policy_path`, `waiver_path`, `sgdc_files` | 热重载策略、Waiver 与 SGDC 约束并重算推送诊断 |
 | `vericore/workspace/compileLibdb` | `lib_files`, `lib_dirs`, `output_path` | 编译 `.lib` 为 `.libdb` 并立即加载进当前会话，返回 `{ ok, stats }` |
-| `vericore/workspace/toolchainStatus` | `{}` | 汇报可选外挂工具（Formatter / Formal Worker + `formal_detail` / VHDL）发现来源与可用状态（严格按 `explicit > bundled > local checkout > PATH > env`） |
+| `vericore/workspace/exportIlm` | `module`, `output_path`（可选）, `include_waivers`（默认 `true`） | 对已展开子系统合成跨层级 `.vcilm` 抽象模型（含传递性穿透矩阵、时钟复位角色、常量输出、逻辑深度与内嵌 Waiver）并可选落盘，返回 `{ ok, module_name, output_path, ports, feedthroughs, clock_reset_roles, const_outputs, embedded_waivers, abstracted_module_count, max_internal_comb_depth, interface_hash, summary_hash }` |
+| `vericore/workspace/toolchainStatus` | `{}` | 汇报可选外挂工具（Formatter / Formal Worker + `formal_detail` / VHDL Worker + `vhdl_detail`）发现来源与可用状态（严格按 `explicit > bundled > local checkout > PATH > env`） |
 
 ### 3.2 层次结构与符号拓扑（`vericore/hierarchy/*`）
 

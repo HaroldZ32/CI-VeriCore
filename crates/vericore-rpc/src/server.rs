@@ -10,8 +10,8 @@ use vericore_formal::{
     FormalConfig, FormalJobManager, FormalModuleRequest, StaticFindingCandidate,
     discover_formal_toolchain,
 };
-use vericore_graph::{DesignGraph, GraphBuildOptions};
-use vericore_ir::{DiagSeverity, SourceSpan, SymbolKind};
+use vericore_graph::{DesignGraph, GraphBuildOptions, compose_hierarchical_vcilm};
+use vericore_ir::{DiagSeverity, SourceSpan, SymbolKind, VcIlmArchive, VcIlmWaiver};
 use vericore_libdb::LibDb;
 use vericore_lsp::{
     CompletionKind, FormatOutcome, FormatterConfig, SymbolIndex, ToolchainSource, ToolchainStatus,
@@ -24,6 +24,7 @@ use vericore_rca::{
 };
 use vericore_rules::{PolicyConfig, RuleEngine, RuleFinding, TextEdit, discover_config};
 use vericore_sgdc::ConstraintSet;
+use vericore_vhdl::{VhdlConfig, VhdlToolSource, discover_vhdl_toolchain};
 use vericore_waiver::{
     EvaluatedFinding, WaiverAuditReport, WaiverEntry, WaiverFile, apply_waivers,
 };
@@ -35,12 +36,15 @@ pub struct ServerConfig {
     pub cache_dir: Option<PathBuf>,
     pub filelist: Option<PathBuf>,
     pub source_files: Vec<PathBuf>,
+    pub vhdl_files: Vec<PathBuf>,
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
     pub lib_files: Vec<PathBuf>,
     pub lib_dirs: Vec<PathBuf>,
     pub libdb_files: Vec<PathBuf>,
     pub sgdc_files: Vec<PathBuf>,
+    pub vcilm_files: Vec<PathBuf>,
+    pub vcilm_dirs: Vec<PathBuf>,
     pub top_modules: Vec<String>,
     pub jobs: usize,
     pub allow_blackbox: bool,
@@ -49,6 +53,7 @@ pub struct ServerConfig {
     pub formatter: FormatterConfig,
     pub formal: FormalConfig,
     pub formal_on_save: bool,
+    pub vhdl: VhdlConfig,
 }
 
 /// Stateful single-project LSP 3.17 + `vericore/*` server sharing one hot [`VeriCoreDb`].
@@ -58,6 +63,7 @@ pub struct VeriCoreServer {
     waivers: WaiverFile,
     lib_db: Option<LibDb>,
     constraints: Option<ConstraintSet>,
+    vcilm_archives: Vec<VcIlmArchive>,
     db: Option<VeriCoreDb>,
     index: SymbolIndex,
     design_graph: DesignGraph,
@@ -111,6 +117,7 @@ impl VeriCoreServer {
             waivers,
             lib_db: None,
             constraints: None,
+            vcilm_archives: Vec::new(),
             db: None,
             index: SymbolIndex::default(),
             design_graph: DesignGraph::default(),
@@ -157,7 +164,8 @@ impl VeriCoreServer {
                 {
                     self.config.root_dir = Some(p.clone());
                     self.config.formatter.workspace_root = Some(p.clone());
-                    self.config.formal.workspace_root = Some(p);
+                    self.config.formal.workspace_root = Some(p.clone());
+                    self.config.vhdl.workspace_root = Some(p);
                 }
                 let result = json!({
                     "capabilities": {
@@ -264,6 +272,7 @@ impl VeriCoreServer {
             "vericore/workspace/compileLibdb" => {
                 (reply_opt(id, self.on_compile_libdb(&params)), false)
             }
+            "vericore/workspace/exportIlm" => (reply_opt(id, self.on_export_ilm(&params)), false),
             "vericore/workspace/toolchainStatus" => {
                 (reply_opt(id, Ok(self.toolchain_status_json())), false)
             }
@@ -337,6 +346,7 @@ impl VeriCoreServer {
                 self.config.formatter.workspace_root = Some(r);
             }
             self.config.source_files = parsed.source_files;
+            self.config.vhdl_files = parsed.vhdl_files;
             self.config.include_dirs = parsed.include_dirs;
             self.config.defines = parsed.defines;
             for top in parsed.top_modules {
@@ -369,9 +379,13 @@ impl VeriCoreServer {
             constraints: self.constraints.clone(),
             top_modules: self.config.top_modules.clone(),
             jobs: self.config.jobs,
+            vhdl_files: self.config.vhdl_files.clone(),
+            vhdl_config: self.config.vhdl.clone(),
+            vcilm_archives: self.vcilm_archives.clone(),
         };
 
         let (mut db, report) = VeriCoreDb::build_cold(db_cfg).map_err(|e| e.to_string())?;
+        let vhdl_backend = db.vhdl_result().backend_used.clone();
         let index =
             SymbolIndex::build_from_db(&mut db, &self.open_buffers).map_err(|e| e.to_string())?;
         self.db = Some(db);
@@ -383,6 +397,9 @@ impl VeriCoreServer {
             "total_modules": report.total_modules,
             "cache_hits": report.cache_hits,
             "cache_misses": report.cache_misses,
+            "abstracted_modules": report.abstracted_modules,
+            "vhdl_entities": report.vhdl_entities,
+            "vhdl_backend": vhdl_backend,
             "elapsed_ms": report.elapsed_ms,
             "total_findings": self.last_audit.total_findings,
             "active_findings": self.last_audit.active_findings,
@@ -421,6 +438,17 @@ impl VeriCoreServer {
             self.constraints = Some(merged);
         }
 
+        if !self.config.vcilm_files.is_empty() || !self.config.vcilm_dirs.is_empty() {
+            let mut loaded = Vec::new();
+            for p in &self.config.vcilm_files {
+                loaded.push(VcIlmArchive::load_from_path(p)?);
+            }
+            for d in &self.config.vcilm_dirs {
+                loaded.extend(VcIlmArchive::load_dir(d)?);
+            }
+            self.vcilm_archives = loaded;
+        }
+
         if self.config.allow_blackbox {
             self.policy.allow_unresolved_blackbox = true;
         }
@@ -432,7 +460,8 @@ impl VeriCoreServer {
             let p = PathBuf::from(root);
             self.config.root_dir = Some(p.clone());
             self.config.formatter.workspace_root = Some(p.clone());
-            self.config.formal.workspace_root = Some(p);
+            self.config.formal.workspace_root = Some(p.clone());
+            self.config.vhdl.workspace_root = Some(p);
         }
         if let Some(cache) = params.get("cache_dir").and_then(Value::as_str) {
             self.config.cache_dir = Some(PathBuf::from(cache));
@@ -540,8 +569,116 @@ impl VeriCoreServer {
         if let Some(on_save) = params.get("formal_on_save").and_then(Value::as_bool) {
             self.config.formal_on_save = on_save;
         }
+        if let Some(arr) = params.get("vcilm_files").and_then(Value::as_array) {
+            self.config.vcilm_files = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(arr) = params.get("vcilm_dirs").and_then(Value::as_array) {
+            self.config.vcilm_dirs = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(arr) = params.get("vhdl_files").and_then(Value::as_array) {
+            self.config.vhdl_files = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(worker) = params.get("vhdl_worker_bin").and_then(Value::as_str) {
+            self.config.vhdl.explicit_worker = Some(PathBuf::from(worker));
+        }
+        if let Some(ghdl) = params.get("ghdl_bin").and_then(Value::as_str) {
+            self.config.vhdl.explicit_ghdl = Some(PathBuf::from(ghdl));
+        }
+        if let Some(std_str) = params.get("vhdl_std").and_then(Value::as_str) {
+            self.config.vhdl.vhdl_std = std_str.to_string();
+        }
+        if let Some(timeout) = params.get("vhdl_timeout_sec").and_then(Value::as_u64) {
+            self.config.vhdl.timeout_sec = timeout;
+        }
 
         Ok(json!({ "ok": true }))
+    }
+
+    fn on_export_ilm(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let mod_name = params
+            .get("module")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'module'".to_string()))?;
+        let include_waivers = params
+            .get("include_waivers")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let Some(db) = self.db.as_mut() else {
+            return Err((-32000, "workspace index not built yet".to_string()));
+        };
+        let stub = db
+            .module_stub(mod_name)
+            .ok_or_else(|| (-32001, format!("unknown module '{mod_name}'")))?;
+
+        let mut sources_by_file: BTreeMap<String, String> = BTreeMap::new();
+        for ir in self.index.irs.values() {
+            let key = normalize_file_key(Path::new(&ir.source_file));
+            if let Some(src) = self.index.file_texts.get(&key) {
+                sources_by_file.insert(ir.source_file.clone(), src.clone());
+            }
+        }
+        let graph_opts = GraphBuildOptions {
+            max_logic_depth: self.policy.max_logic_depth,
+            feedthrough_depths: db.vcilm_feedthrough_depths(),
+            ..GraphBuildOptions::default()
+        };
+        let (graph_irs, graph_ilms) = db.specialized_graph_inputs(&self.index.irs, 256);
+        let embedded_waivers: Vec<VcIlmWaiver> = if include_waivers {
+            self.waivers
+                .waivers
+                .iter()
+                .map(WaiverEntry::to_vcilm_waiver)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let archive = compose_hierarchical_vcilm(
+            mod_name,
+            &graph_irs,
+            &graph_ilms,
+            stub,
+            self.lib_db.as_ref(),
+            self.constraints.as_ref(),
+            &sources_by_file,
+            &graph_opts,
+            embedded_waivers,
+        )
+        .map_err(|e| (-32000, e))?;
+
+        let out_path = params.get("output_path").and_then(Value::as_str);
+        if let Some(p) = out_path {
+            archive
+                .save_to_path(Path::new(p))
+                .map_err(|e| (-32000, e))?;
+        }
+
+        Ok(json!({
+            "ok": true,
+            "module_name": archive.module_name,
+            "output_path": out_path,
+            "ports": archive.ilm.ports.len(),
+            "feedthroughs": archive.ilm.feedthroughs.len(),
+            "clock_reset_roles": archive.ilm.clock_reset_roles.len(),
+            "const_outputs": archive.ilm.const_outputs.len(),
+            "embedded_waivers": archive.waivers.len(),
+            "abstracted_module_count": archive.metadata.abstracted_module_count,
+            "max_internal_comb_depth": archive.metadata.max_internal_comb_depth,
+            "interface_hash": archive.ilm.interface_hash,
+            "summary_hash": archive.ilm.summary_hash,
+        }))
     }
 
     fn on_compile_libdb(&mut self, params: &Value) -> Result<Value, (i32, String)> {
@@ -839,7 +976,8 @@ impl VeriCoreServer {
             self.finding_clusters.clear();
         }
 
-        let (evals, audit) = apply_waivers(&self.waivers, &all_findings);
+        let effective_waivers = self.effective_waivers_with_vcilm();
+        let (evals, audit) = apply_waivers(&effective_waivers, &all_findings);
         let mut key_cache: HashMap<String, String> = HashMap::new();
         self.finding_file_keys = evals
             .iter()
@@ -858,6 +996,28 @@ impl VeriCoreServer {
         self.last_audit = audit;
     }
 
+    fn effective_waivers_with_vcilm(&self) -> WaiverFile {
+        let Some(db) = self.db.as_ref() else {
+            return self.waivers.clone();
+        };
+        if db.vcilm_archives().is_empty() {
+            return self.waivers.clone();
+        }
+        let mut combined = self.waivers.clone();
+        for (mod_name, archive) in db.vcilm_archives() {
+            if archive.waivers.is_empty() {
+                continue;
+            }
+            let inst_paths = VeriCoreDb::collect_instance_paths(
+                mod_name,
+                &self.index.irs,
+                &self.design_graph.top_modules,
+            );
+            combined.promote_vcilm_waivers(archive, &inst_paths);
+        }
+        combined
+    }
+
     fn recompute_all_findings(&mut self) {
         let engine = RuleEngine::new(self.policy.clone());
         let mut sources_by_file: BTreeMap<String, String> = BTreeMap::new();
@@ -874,8 +1034,14 @@ impl VeriCoreServer {
             self.module_findings.insert(mod_name.clone(), findings);
         }
 
+        let ft_depths = self
+            .db
+            .as_ref()
+            .map(VeriCoreDb::vcilm_feedthrough_depths)
+            .unwrap_or_default();
         let graph_opts = GraphBuildOptions {
             max_logic_depth: self.policy.max_logic_depth,
+            feedthrough_depths: ft_depths,
             ..GraphBuildOptions::default()
         };
         let graph = if let Some(db) = self.db.as_mut() {
@@ -1239,16 +1405,47 @@ impl VeriCoreServer {
     fn toolchain_status_json(&self) -> Value {
         let fmt_status = discover_formatter(&self.config.formatter);
         let formal_report = discover_formal_toolchain(&self.config.formal);
-        let vhdl_status = ToolchainStatus {
-            tool: "vhdl_worker".to_string(),
-            available: false,
-            source: ToolchainSource::Missing,
-            resolved_path: None,
-            note: "Optional VHDL subprocess worker not configured (planned in M4).".to_string(),
+        let vhdl_report = discover_vhdl_toolchain(&self.config.vhdl);
+        let map_vhdl_src = |s: VhdlToolSource| match s {
+            VhdlToolSource::Explicit => ToolchainSource::Explicit,
+            VhdlToolSource::Bundled => ToolchainSource::Bundled,
+            VhdlToolSource::LocalCheckout => ToolchainSource::LocalCheckout,
+            VhdlToolSource::Path => ToolchainSource::Path,
+            VhdlToolSource::Env => ToolchainSource::Env,
+            VhdlToolSource::Missing => ToolchainSource::Missing,
+        };
+        let vhdl_status = if let Some(p) = &vhdl_report.vhdl_worker.path {
+            ToolchainStatus {
+                tool: "vhdl_worker".to_string(),
+                available: true,
+                source: map_vhdl_src(vhdl_report.vhdl_worker.source),
+                resolved_path: Some(p.clone()),
+                note: "External isolated JSON VHDL worker active (plus built-in VHDL-2008 parser)."
+                    .to_string(),
+            }
+        } else if let Some(p) = &vhdl_report.ghdl.path {
+            ToolchainStatus {
+                tool: "vhdl_worker".to_string(),
+                available: true,
+                source: map_vhdl_src(vhdl_report.ghdl.source),
+                resolved_path: Some(p.clone()),
+                note: "Built-in VHDL-2008 interface parser + isolated ghdl subprocess active."
+                    .to_string(),
+            }
+        } else {
+            ToolchainStatus {
+                tool: "vhdl_worker".to_string(),
+                available: false,
+                source: ToolchainSource::Missing,
+                resolved_path: None,
+                note: "Built-in pure-Rust VHDL-2008 interface parser active; optional external ghdl/vhdl-worker not installed."
+                    .to_string(),
+            }
         };
         json!({
             "tools": [fmt_status, formal_report.worker_summary, vhdl_status],
             "formal_detail": formal_report,
+            "vhdl_detail": vhdl_report,
         })
     }
 
