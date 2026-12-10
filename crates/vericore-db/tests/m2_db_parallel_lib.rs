@@ -210,3 +210,56 @@ library (m2_test_lib) {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn multi_module_same_file_achieves_100_percent_warm_cache_hit() {
+    let ws = temp_dir("multi_mod_warm");
+    let ext_path = ws.join("ext_leaf.v");
+    let multi_path = ws.join("multi_bundle.v");
+    let top_path = ws.join("top_wrap.v");
+
+    fs::write(
+        &ext_path,
+        "module ext_leaf (input a, output y); assign y = ~a; endmodule\n",
+    )
+    .unwrap();
+    fs::write(
+        &multi_path,
+        "module bundle_a (input a, output y); ext_leaf u_ext (.a(a), .y(y)); endmodule\n\
+         module bundle_b (input a, output y); bundle_a u_a (.a(a), .y(y)); endmodule\n\
+         module bundle_c (input a, output y); bundle_b u_b (.a(a), .y(y)); endmodule\n",
+    )
+    .unwrap();
+    fs::write(
+        &top_path,
+        "module top_wrap (input a, output y); bundle_c u_c (.a(a), .y(y)); endmodule\n",
+    )
+    .unwrap();
+
+    let cfg = DbConfig {
+        root_dir: ws.clone(),
+        cache_dir: ws.join("cache"),
+        source_files: vec![ext_path, multi_path, top_path],
+        include_dirs: vec![],
+        defines: vec![],
+        lib_db: None,
+        constraints: None,
+        top_modules: vec!["top_wrap".to_string()],
+        jobs: 4,
+    };
+
+    let (_, cold) = VeriCoreDb::build_cold(cfg.clone()).expect("cold build");
+    assert_eq!(cold.total_modules, 5);
+    assert_eq!(cold.cache_misses, 5);
+
+    let (_, warm) = VeriCoreDb::build_cold(cfg).expect("warm build");
+    assert_eq!(warm.total_modules, 5);
+    assert_eq!(
+        warm.cache_hits, 5,
+        "multi-module files must not create same-file cache cycles: hits={}, misses={}",
+        warm.cache_hits, warm.cache_misses
+    );
+    assert_eq!(warm.cache_misses, 0);
+
+    let _ = fs::remove_dir_all(&ws);
+}

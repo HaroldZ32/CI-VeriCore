@@ -33,6 +33,7 @@
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
 #include "slang/ast/statements/ConditionalStatements.h"
+#include "slang/ast/statements/LoopStatements.h"
 #include "slang/ast/symbols/BlockSymbols.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
@@ -830,21 +831,55 @@ std::pair<uint32_t, uint32_t> extractResolvedSlice(const slang::ast::Expression*
     return extractBitSlice(expr, fallbackWidth);
 }
 
-void collectLhsTargets(const slang::ast::Expression& lhs,
-                       std::vector<const slang::ast::Expression*>& targets) {
-    if (lhs.bad()) {
+struct ConcatSlice {
+    const slang::ast::Expression* expr = nullptr;
+    uint32_t width = 1;
+    uint32_t lsb = 0;
+    uint32_t msb = 0;
+};
+
+void collectConcatLeaves(const slang::ast::Expression& expr,
+                         std::vector<const slang::ast::Expression*>& leaves) {
+    if (expr.bad()) {
         return;
     }
-    if (lhs.kind == slang::ast::ExpressionKind::Concatenation) {
-        const auto& concat = lhs.as<slang::ast::ConcatenationExpression>();
+    const slang::ast::Expression* cur = &expr;
+    while (cur->kind == slang::ast::ExpressionKind::Conversion &&
+           cur->as<slang::ast::ConversionExpression>().operand().kind ==
+               slang::ast::ExpressionKind::Concatenation) {
+        cur = &cur->as<slang::ast::ConversionExpression>().operand();
+    }
+    if (cur->kind == slang::ast::ExpressionKind::Concatenation) {
+        const auto& concat = cur->as<slang::ast::ConcatenationExpression>();
         for (const auto* op : concat.operands()) {
             if (op != nullptr && !op->bad()) {
-                collectLhsTargets(*op, targets);
+                collectConcatLeaves(*op, leaves);
             }
         }
         return;
     }
-    targets.push_back(&lhs);
+    leaves.push_back(cur);
+}
+
+std::vector<ConcatSlice> buildConcatSlices(const slang::ast::Expression& expr) {
+    std::vector<const slang::ast::Expression*> leaves;
+    collectConcatLeaves(expr, leaves);
+
+    std::vector<ConcatSlice> slices(leaves.size());
+    uint64_t bitOffset = 0;
+    for (size_t rev = leaves.size(); rev > 0; --rev) {
+        const size_t idx = rev - 1;
+        const auto* leaf = leaves[idx];
+        const uint32_t w = std::max<uint32_t>(1U, extractTypeInfo(*leaf->type).width);
+        slices[idx] = ConcatSlice{
+            .expr = leaf,
+            .width = w,
+            .lsb = static_cast<uint32_t>(std::min<uint64_t>(bitOffset, UINT32_MAX / 2U)),
+            .msb = static_cast<uint32_t>(std::min<uint64_t>(bitOffset + w - 1U, UINT32_MAX / 2U)),
+        };
+        bitOffset += w;
+    }
+    return slices;
 }
 
 struct RhsReadContext {
@@ -888,6 +923,152 @@ void recordValueRead(const slang::ast::ValueSymbol& sym, uint32_t msb, uint32_t 
     ctx.refs->push_back(std::move(ref));
 
     readSignals.emplace_back(name, msb, lsb);
+}
+
+struct BitSliceRange {
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+};
+
+bool tryRecordDirectSubSliceRead(
+    const slang::ast::Expression* expr, BitSliceRange slice, const RhsReadContext& ctx,
+    std::vector<std::tuple<std::string, uint32_t, uint32_t>>& readSignals) {
+    const slang::ast::Expression* cur = expr;
+    while (cur != nullptr && cur->kind == slang::ast::ExpressionKind::Conversion) {
+        cur = &cur->as<slang::ast::ConversionExpression>().operand();
+    }
+    if (cur == nullptr || cur->bad()) {
+        return false;
+    }
+    if (cur->kind == slang::ast::ExpressionKind::NamedValue) {
+        const auto& nve = cur->as<slang::ast::NamedValueExpression>();
+        const auto& ty = nve.symbol.getType();
+        if (!ty.isError() && ty.isIntegral()) {
+            const auto ti = extractTypeInfo(ty);
+            const uint32_t w = std::max<uint32_t>(1U, ti.width);
+            const uint32_t baseLo = (ti.msb >= 0 && ti.lsb >= 0)
+                                        ? static_cast<uint32_t>(std::min<int64_t>(ti.msb, ti.lsb))
+                                        : 0U;
+            const uint32_t maxBit = baseLo + (w > 0 ? w - 1U : 0U);
+            const uint32_t subLo = baseLo + slice.lo;
+            const uint32_t subHi = baseLo + slice.hi;
+            if (subLo <= maxBit) {
+                recordValueRead(nve.symbol, std::min(maxBit, subHi), subLo, cur->sourceRange, ctx,
+                                readSignals);
+            } else if (ty.isSigned()) {
+                recordValueRead(nve.symbol, maxBit, maxBit, cur->sourceRange, ctx, readSignals);
+            }
+            return true;
+        }
+    } else if (cur->kind == slang::ast::ExpressionKind::RangeSelect) {
+        const auto& rs = cur->as<slang::ast::RangeSelectExpression>();
+        if (rs.value().kind == slang::ast::ExpressionKind::NamedValue) {
+            const auto& nve = rs.value().as<slang::ast::NamedValueExpression>();
+            const auto& ty = nve.symbol.getType();
+            if (!ty.isError() && ty.isIntegral()) {
+                const uint32_t w = std::max<uint32_t>(1U, extractTypeInfo(ty).width);
+                const auto [baseMsb, baseLsb] = extractBitSlice(cur, w);
+                const uint32_t subLo = baseLsb + slice.lo;
+                const uint32_t subHi = std::min(baseMsb, baseLsb + slice.hi);
+                if (subLo <= baseMsb) {
+                    recordValueRead(nve.symbol, subHi, subLo, cur->sourceRange, ctx, readSignals);
+                } else if (ty.isSigned()) {
+                    recordValueRead(nve.symbol, baseMsb, baseMsb, cur->sourceRange, ctx,
+                                    readSignals);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool isPureInferredLatch(const slang::ast::Statement& stmt) {
+    const slang::ast::Statement* cur = &stmt;
+    while (cur != nullptr && !cur->bad()) {
+        if (cur->kind == slang::ast::StatementKind::Block) {
+            cur = &cur->as<slang::ast::BlockStatement>().body;
+        } else if (cur->kind == slang::ast::StatementKind::List) {
+            const auto& list = cur->as<slang::ast::StatementList>().list;
+            if (list.size() == 1 && list[0] != nullptr) {
+                cur = list[0];
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if (cur == nullptr || cur->bad() || cur->kind != slang::ast::StatementKind::Conditional) {
+        return false;
+    }
+    const auto& cond = cur->as<slang::ast::ConditionalStatement>();
+    if (cond.ifFalse != nullptr) {
+        return false;
+    }
+    size_t assignCount = 0;
+    bool hasSelfRef = false;
+    auto checker = slang::ast::makeVisitor([&](auto& /*v*/,
+                                               const slang::ast::AssignmentExpression& assign) {
+        if (assign.bad()) {
+            return;
+        }
+        ++assignCount;
+        std::unordered_set<std::string> lhsNames;
+        std::vector<const slang::ast::Expression*> lhsLeaves;
+        collectConcatLeaves(assign.left(), lhsLeaves);
+        for (const auto* leaf : lhsLeaves) {
+            if (const auto* sym = unwrapValueSymbol(leaf); sym != nullptr && !sym->name.empty()) {
+                lhsNames.emplace(sym->name);
+            }
+        }
+        auto rhsChecker =
+            slang::ast::makeVisitor([&](auto& rv, const slang::ast::NamedValueExpression& nve) {
+                if (!nve.bad() && lhsNames.contains(std::string(nve.symbol.name))) {
+                    hasSelfRef = true;
+                }
+                rv.visitDefault(nve);
+            });
+        assign.right().visit(rhsChecker);
+    });
+    cond.ifTrue.visit(checker);
+    return assignCount > 0 && !hasSelfRef;
+}
+
+bool isSequentialProcedure(const slang::ast::ProceduralBlockSymbol& proc) {
+    if (proc.procedureKind == slang::ast::ProceduralBlockKind::AlwaysFF ||
+        proc.procedureKind == slang::ast::ProceduralBlockKind::AlwaysLatch) {
+        return true;
+    }
+    if (proc.procedureKind != slang::ast::ProceduralBlockKind::Always) {
+        return false;
+    }
+    const auto& body = proc.getBody();
+    if (body.bad() || body.kind != slang::ast::StatementKind::Timed) {
+        return true;
+    }
+    const auto& timed = body.as<slang::ast::TimedStatement>();
+    const auto& timing = timed.timing;
+    if (timing.kind == slang::ast::TimingControlKind::ImplicitEvent) {
+        return isPureInferredLatch(timed.stmt);
+    }
+    if (timing.kind == slang::ast::TimingControlKind::SignalEvent) {
+        if (timing.as<slang::ast::SignalEventControl>().edge != slang::ast::EdgeKind::None) {
+            return true;
+        }
+        return isPureInferredLatch(timed.stmt);
+    }
+    if (timing.kind == slang::ast::TimingControlKind::EventList) {
+        const auto& list = timing.as<slang::ast::EventListControl>();
+        for (const auto* ev : list.events) {
+            if (ev != nullptr && ev->kind == slang::ast::TimingControlKind::SignalEvent &&
+                ev->as<slang::ast::SignalEventControl>().edge != slang::ast::EdgeKind::None) {
+                return true;
+            }
+        }
+        return isPureInferredLatch(timed.stmt);
+    }
+    return true;
 }
 
 std::vector<std::tuple<std::string, uint32_t, uint32_t>>
@@ -1247,14 +1428,12 @@ class TopModuleExtractor final
             return;
         }
         const auto& assign = expr.as<slang::ast::AssignmentExpression>();
-        const std::string hier =
-            std::string(moduleName_) + ".assign@" + std::to_string(++assignSeq_);
-        processAssignment(assign, hier, false);
+        const std::string baseHier = std::string(moduleName_) + ".assign";
+        processAssignment(assign, baseHier, false);
     }
 
     void handle(const slang::ast::ProceduralBlockSymbol& proc) {
-        const bool isSeq = proc.procedureKind == slang::ast::ProceduralBlockKind::AlwaysFF ||
-                           proc.procedureKind == slang::ast::ProceduralBlockKind::Always;
+        const bool isSeq = isSequentialProcedure(proc);
         const std::string procHier =
             std::string(moduleName_) + "." +
             std::string(slang::ast::SemanticFacts::getProcedureKindStr(proc.procedureKind)) + "#" +
@@ -1281,8 +1460,7 @@ class TopModuleExtractor final
         }
         const std::string base =
             currentProcHier_.empty() ? std::string(moduleName_) : currentProcHier_;
-        const std::string hier = base + "@" + std::to_string(++assignSeq_);
-        processAssignment(assign, hier, currentSequential_);
+        processAssignment(assign, base, currentSequential_);
     }
 
     void handle(const slang::ast::ConditionalStatement& stmt) {
@@ -1295,6 +1473,58 @@ class TopModuleExtractor final
         ++conditionalDepth_;
         visitDefault(stmt);
         --conditionalDepth_;
+    }
+
+    void handle(const slang::ast::PatternCaseStatement& stmt) {
+        ++conditionalDepth_;
+        visitDefault(stmt);
+        --conditionalDepth_;
+    }
+
+    void handle(const slang::ast::ForLoopStatement& stmt) {
+        for (const auto* init : stmt.initializers) {
+            if (init != nullptr) {
+                init->visit(*this);
+            }
+        }
+        ++loopDepth_;
+        if (stmt.stopExpr != nullptr) {
+            stmt.stopExpr->visit(*this);
+        }
+        // Loop induction steps (`i = i + 1`, `i++`) are synthesis-unrolled counter updates,
+        // never hardware combinational feedback edges.
+        stmt.body.visit(*this);
+        --loopDepth_;
+    }
+
+    void handle(const slang::ast::RepeatLoopStatement& stmt) {
+        ++loopDepth_;
+        visitDefault(stmt);
+        --loopDepth_;
+    }
+
+    void handle(const slang::ast::ForeachLoopStatement& stmt) {
+        ++loopDepth_;
+        visitDefault(stmt);
+        --loopDepth_;
+    }
+
+    void handle(const slang::ast::WhileLoopStatement& stmt) {
+        ++loopDepth_;
+        visitDefault(stmt);
+        --loopDepth_;
+    }
+
+    void handle(const slang::ast::DoWhileLoopStatement& stmt) {
+        ++loopDepth_;
+        visitDefault(stmt);
+        --loopDepth_;
+    }
+
+    void handle(const slang::ast::ForeverLoopStatement& stmt) {
+        ++loopDepth_;
+        visitDefault(stmt);
+        --loopDepth_;
     }
 
     void handle(const slang::ast::SignalEventControl& evt) {
@@ -1535,25 +1765,77 @@ class TopModuleExtractor final
         }
     }
 
-    void processAssignment(const slang::ast::AssignmentExpression& assign, std::string_view hier,
-                           bool isSequential) {
+    void processAssignment(const slang::ast::AssignmentExpression& assign,
+                           std::string_view baseHier, bool isSequential) {
         const auto span = makeRangeSpan(*sm_, assign.sourceRange, targetFile_);
-        const RhsReadContext readCtx{
-            .sm = sm_,
-            .consumer = hier,
-            .fallbackFile = targetFile_,
-            .symbolIds = &symbolIds_,
-            .loads = &out_->loads,
-            .refs = &out_->references,
-        };
-        const auto reads = collectRhsReads(assign.right(), readCtx);
+        const auto lhsSlices = buildConcatSlices(assign.left());
+        const bool singleTarget = lhsSlices.size() == 1;
+        const bool isUncondProcPos =
+            !isSequential && !currentProcHier_.empty() && conditionalDepth_ == 0 && loopDepth_ == 0;
 
-        std::vector<const slang::ast::Expression*> lhsTargets;
-        collectLhsTargets(assign.left(), lhsTargets);
-        const bool singleTarget = lhsTargets.size() == 1;
+        if (lhsSlices.empty()) {
+            const std::string fallbackHier =
+                std::string(baseHier) + "@" + std::to_string(++assignSeq_);
+            const RhsReadContext readCtx{
+                .sm = sm_,
+                .consumer = fallbackHier,
+                .fallbackFile = targetFile_,
+                .symbolIds = &symbolIds_,
+                .loads = &out_->loads,
+                .refs = &out_->references,
+            };
+            (void)collectRhsReads(assign.right(), readCtx);
+            return;
+        }
 
-        for (const auto* targetExpr : lhsTargets) {
-            const auto* lhsSym = unwrapValueSymbol(targetExpr);
+        const slang::ast::Expression* rhsUnwrapped = &assign.right();
+        while (rhsUnwrapped->kind == slang::ast::ExpressionKind::Conversion &&
+               rhsUnwrapped->as<slang::ast::ConversionExpression>().operand().kind ==
+                   slang::ast::ExpressionKind::Concatenation) {
+            rhsUnwrapped = &rhsUnwrapped->as<slang::ast::ConversionExpression>().operand();
+        }
+        const bool rhsIsConcat =
+            !singleTarget && rhsUnwrapped->kind == slang::ast::ExpressionKind::Concatenation;
+        const std::vector<ConcatSlice> rhsSlices =
+            rhsIsConcat ? buildConcatSlices(*rhsUnwrapped) : std::vector<ConcatSlice>{};
+
+        for (const auto& lhsSlice : lhsSlices) {
+            const std::string targetHier =
+                std::string(baseHier) + "@" + std::to_string(++assignSeq_);
+            const RhsReadContext readCtx{
+                .sm = sm_,
+                .consumer = targetHier,
+                .fallbackFile = targetFile_,
+                .symbolIds = &symbolIds_,
+                .loads = &out_->loads,
+                .refs = &out_->references,
+            };
+
+            std::vector<std::tuple<std::string, uint32_t, uint32_t>> reads;
+            if (rhsIsConcat) {
+                for (const auto& rhsSlice : rhsSlices) {
+                    if (rhsSlice.msb < lhsSlice.lsb || lhsSlice.msb < rhsSlice.lsb) {
+                        continue;
+                    }
+                    const uint32_t ovLo = std::max(lhsSlice.lsb, rhsSlice.lsb);
+                    const uint32_t ovHi = std::min(lhsSlice.msb, rhsSlice.msb);
+                    const BitSliceRange localSlice{
+                        .lo = ovLo - rhsSlice.lsb,
+                        .hi = ovHi - rhsSlice.lsb,
+                    };
+                    if (!tryRecordDirectSubSliceRead(rhsSlice.expr, localSlice, readCtx, reads)) {
+                        const auto subReads = collectRhsReads(*rhsSlice.expr, readCtx);
+                        reads.insert(reads.end(), subReads.begin(), subReads.end());
+                    }
+                }
+            } else if (singleTarget ||
+                       !tryRecordDirectSubSliceRead(
+                           &assign.right(), BitSliceRange{.lo = lhsSlice.lsb, .hi = lhsSlice.msb},
+                           readCtx, reads)) {
+                reads = collectRhsReads(assign.right(), readCtx);
+            }
+
+            const auto* lhsSym = unwrapValueSymbol(lhsSlice.expr);
             if (lhsSym == nullptr || lhsSym->name.empty()) {
                 continue;
             }
@@ -1561,10 +1843,22 @@ class TopModuleExtractor final
             const auto& ty = lhsSym->getType();
             const uint32_t targetW =
                 ty.isError() ? 1U : std::max<uint32_t>(1U, extractTypeInfo(ty).width);
-            const auto [outMsb, outLsb] = extractResolvedSlice(targetExpr, ty, targetW);
+            const auto [outMsb, outLsb] = extractResolvedSlice(lhsSlice.expr, ty, targetW);
+
+            bool readsSelf = false;
+            if (isUncondProcPos) {
+                for (const auto& [inName, inMsb, inLsb] : reads) {
+                    if (inName == targetName && !(inMsb < outLsb || outMsb < inLsb)) {
+                        readsSelf = true;
+                        break;
+                    }
+                }
+            }
+            const std::string drvHier =
+                (isUncondProcPos && !readsSelf) ? (targetHier + "!init") : targetHier;
 
             FfiBitDriverEdge drv;
-            drv.driver_hier = rust::String(std::string(hier));
+            drv.driver_hier = rust::String(drvHier);
             drv.target_net = rust::String(targetName);
             drv.msb = outMsb;
             drv.lsb = outLsb;
@@ -1674,6 +1968,7 @@ class TopModuleExtractor final
     std::vector<FfiConstPortSlice> candidateConstOutputs_;
     std::unordered_map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> nonConstDrivers_;
     int conditionalDepth_ = 0;
+    int loopDepth_ = 0;
     bool currentSequential_ = false;
     std::string currentProcHier_;
     uint64_t blockSeq_ = 0;

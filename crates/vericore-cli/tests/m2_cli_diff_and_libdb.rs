@@ -140,7 +140,7 @@ endmodule
         "# Synthetic external baseline report\n\
          ============================================================\n\
          [1] W164a          Warning  rtl/design.sv  13  10  LHS width (4) smaller than RHS (8)\n\
-         [2] ErrorAnalyzeBBox Warning rtl/design.sv 12  10  Unresolved module MISSING_ANALOG_IP\n\
+         2   ErrorAnalyzeBBox Warning rtl/design.sv 12  10  Unresolved module MISSING_ANALOG_IP\n\
          [3] CustomLegacy99 Warning  rtl/design.sv  5   1   Some unmapped vendor rule\n",
     )
     .unwrap();

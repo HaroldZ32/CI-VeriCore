@@ -1,7 +1,7 @@
 //! Global cross-module symbol, port-binding, and package index for native LSP 3.17.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use vericore_db::VeriCoreDb;
@@ -99,7 +99,7 @@ impl SymbolIndex {
         }
 
         index.ilms = db.all_ilms().clone();
-        index.irs = db.all_irs().clone();
+        let irs_snapshot = db.all_irs().clone();
 
         for (mod_name, file_path) in &db.dag().module_to_file {
             index
@@ -114,102 +114,10 @@ impl SymbolIndex {
         }
 
         // Index per-module symbols, references, driver/load counts, and child instantiations.
-        for (mod_name, ir) in &index.irs {
-            index.module_spans.insert(mod_name.clone(), ir.span.clone());
-            let file_key = normalize_file_key(Path::new(&ir.source_file));
-            let file_text = index.file_texts.get(&file_key).cloned().unwrap_or_default();
-
-            let port_map: BTreeMap<&str, _> =
-                ir.ilm.ports.iter().map(|p| (p.name.as_str(), p)).collect();
-            let net_map: BTreeMap<&str, _> = ir.nets.iter().map(|n| (n.name.as_str(), n)).collect();
-            let clk_map: BTreeMap<&str, ClkRstRole> = ir
-                .ilm
-                .clock_reset_roles
-                .iter()
-                .map(|r| (r.port_name.as_str(), r.role))
-                .collect();
-
-            for sym in &ir.symbols {
-                let driver_count = ir
-                    .drivers
-                    .iter()
-                    .filter(|d| d.target_net == sym.name)
-                    .count();
-                let load_count = ir.loads.iter().filter(|l| l.source_net == sym.name).count();
-                let port_info = port_map.get(sym.name.as_str());
-                let net_info = net_map.get(sym.name.as_str());
-
-                let indexed = IndexedSymbol {
-                    module_name: mod_name.clone(),
-                    def: sym.clone(),
-                    port_direction: port_info.map(|p| p.direction),
-                    is_signed: port_info
-                        .map(|p| p.is_signed)
-                        .or_else(|| net_info.map(|n| n.is_signed)),
-                    logic_kind: port_info
-                        .map(|p| p.logic_kind)
-                        .or_else(|| net_info.map(|n| n.logic_kind)),
-                    clk_rst_role: clk_map.get(sym.name.as_str()).copied(),
-                    driver_count,
-                    load_count,
-                };
-
-                index
-                    .symbols
-                    .entry((mod_name.clone(), sym.name.clone()))
-                    .or_insert_with(|| indexed.clone());
-                let sym_file_key = normalize_file_key(Path::new(&sym.span.file));
-                index
-                    .file_symbols
-                    .entry(sym_file_key)
-                    .or_default()
-                    .push(indexed);
-            }
-
-            for r in &ir.references {
-                let ref_file_key = normalize_file_key(Path::new(&r.span.file));
-                index
-                    .file_refs
-                    .entry(ref_file_key)
-                    .or_default()
-                    .push((mod_name.clone(), r.clone()));
-            }
-
-            for inst in &ir.instances {
-                index
-                    .module_instantiations
-                    .entry(inst.module_name.clone())
-                    .or_default()
-                    .push(inst.span.clone());
-
-                let binding_spans = locate_named_port_spans(
-                    &file_text,
-                    &ir.source_file,
-                    &inst.instance_name,
-                    inst.span.start_line,
-                );
-
-                for conn in &inst.connections {
-                    let port_name_span = binding_spans
-                        .get(&conn.port_name)
-                        .cloned()
-                        .unwrap_or_else(|| conn.span.clone());
-                    let site = PortBindingSite {
-                        parent_module: mod_name.clone(),
-                        instance_name: inst.instance_name.clone(),
-                        child_module: inst.module_name.clone(),
-                        port_name: conn.port_name.clone(),
-                        port_name_span,
-                        expr_span: conn.span.clone(),
-                    };
-                    index
-                        .port_bindings
-                        .entry((inst.module_name.clone(), conn.port_name.clone()))
-                        .or_default()
-                        .push(site);
-                }
-            }
+        for (mod_name, ir) in &irs_snapshot {
+            index.index_single_module(mod_name, ir);
         }
+        index.irs = irs_snapshot;
 
         // Index package exports from registered package source files.
         for (pkg_name, pkg_path) in db.package_files() {
@@ -221,6 +129,194 @@ impl SymbolIndex {
         }
 
         Ok(index)
+    }
+
+    /// Incrementally updates only the dirty modules affected by an edit to `edited_file`,
+    /// avoiding a full workspace re-index on Tier-1 keystrokes (`O(|dirty modules|)`).
+    pub fn update_modules_from_db(
+        &mut self,
+        db: &mut VeriCoreDb,
+        edited_file: &Path,
+        text: &str,
+        dirty_modules: &[String],
+    ) -> Result<(), vericore_db::DbError> {
+        let edited_key = normalize_file_key(edited_file);
+        self.file_texts.insert(edited_key.clone(), text.to_string());
+
+        for (pkg_name, pkg_path) in db.package_files() {
+            let key = normalize_file_key(pkg_path);
+            if key == edited_key {
+                let exports = scan_package_exports(pkg_name, &key, text);
+                self.package_exports.insert(pkg_name.clone(), exports);
+            }
+        }
+
+        for mod_name in dirty_modules {
+            self.remove_module_entries(mod_name);
+            let _ = db.ensure_ir(mod_name)?;
+
+            if let Some(ilm) = db.all_ilms().get(mod_name).cloned() {
+                self.ilms.insert(mod_name.clone(), ilm);
+            }
+            if let Some(file_path) = db.dag().module_to_file.get(mod_name).cloned() {
+                self.module_files
+                    .insert(mod_name.clone(), file_path.clone());
+                let fk = normalize_file_key(&file_path);
+                let mods = self.file_modules.entry(fk).or_default();
+                if !mods.contains(mod_name) {
+                    mods.push(mod_name.clone());
+                }
+            }
+            if let Some(ir) = db.all_irs().get(mod_name).cloned() {
+                self.index_single_module(mod_name, &ir);
+                self.irs.insert(mod_name.clone(), ir);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn remove_module_entries(&mut self, mod_name: &str) {
+        self.module_spans.remove(mod_name);
+        self.ilms.remove(mod_name);
+
+        let Some(old_ir) = self.irs.remove(mod_name) else {
+            return;
+        };
+
+        let mut affected_sym_files: HashSet<String> = HashSet::new();
+        for sym in &old_ir.symbols {
+            self.symbols
+                .remove(&(mod_name.to_string(), sym.name.clone()));
+            affected_sym_files.insert(normalize_file_key(Path::new(&sym.span.file)));
+        }
+        for fk in affected_sym_files {
+            if let Some(list) = self.file_symbols.get_mut(&fk) {
+                list.retain(|s| s.module_name != mod_name);
+            }
+        }
+
+        let mut affected_ref_files: HashSet<String> = HashSet::new();
+        for r in &old_ir.references {
+            affected_ref_files.insert(normalize_file_key(Path::new(&r.span.file)));
+        }
+        for fk in affected_ref_files {
+            if let Some(list) = self.file_refs.get_mut(&fk) {
+                list.retain(|(m, _)| m != mod_name);
+            }
+        }
+
+        for inst in &old_ir.instances {
+            if let Some(spans) = self.module_instantiations.get_mut(&inst.module_name) {
+                spans.retain(|sp| sp != &inst.span);
+            }
+            for conn in &inst.connections {
+                if let Some(sites) = self
+                    .port_bindings
+                    .get_mut(&(inst.module_name.clone(), conn.port_name.clone()))
+                {
+                    sites.retain(|s| s.parent_module != mod_name);
+                }
+            }
+        }
+    }
+
+    fn index_single_module(&mut self, mod_name: &str, ir: &ModuleIr) {
+        self.module_spans
+            .insert(mod_name.to_string(), ir.span.clone());
+        let file_key = normalize_file_key(Path::new(&ir.source_file));
+        let file_text = self.file_texts.get(&file_key).cloned().unwrap_or_default();
+
+        let port_map: BTreeMap<&str, _> =
+            ir.ilm.ports.iter().map(|p| (p.name.as_str(), p)).collect();
+        let net_map: BTreeMap<&str, _> = ir.nets.iter().map(|n| (n.name.as_str(), n)).collect();
+        let clk_map: BTreeMap<&str, ClkRstRole> = ir
+            .ilm
+            .clock_reset_roles
+            .iter()
+            .map(|r| (r.port_name.as_str(), r.role))
+            .collect();
+
+        let mut driver_counts: HashMap<&str, usize> = HashMap::new();
+        for d in &ir.drivers {
+            *driver_counts.entry(d.target_net.as_str()).or_insert(0) += 1;
+        }
+        let mut load_counts: HashMap<&str, usize> = HashMap::new();
+        for l in &ir.loads {
+            *load_counts.entry(l.source_net.as_str()).or_insert(0) += 1;
+        }
+
+        for sym in &ir.symbols {
+            let driver_count = driver_counts.get(sym.name.as_str()).copied().unwrap_or(0);
+            let load_count = load_counts.get(sym.name.as_str()).copied().unwrap_or(0);
+            let port_info = port_map.get(sym.name.as_str());
+            let net_info = net_map.get(sym.name.as_str());
+
+            let indexed = IndexedSymbol {
+                module_name: mod_name.to_string(),
+                def: sym.clone(),
+                port_direction: port_info.map(|p| p.direction),
+                is_signed: port_info
+                    .map(|p| p.is_signed)
+                    .or_else(|| net_info.map(|n| n.is_signed)),
+                logic_kind: port_info
+                    .map(|p| p.logic_kind)
+                    .or_else(|| net_info.map(|n| n.logic_kind)),
+                clk_rst_role: clk_map.get(sym.name.as_str()).copied(),
+                driver_count,
+                load_count,
+            };
+
+            self.symbols
+                .entry((mod_name.to_string(), sym.name.clone()))
+                .or_insert_with(|| indexed.clone());
+            let sym_file_key = normalize_file_key(Path::new(&sym.span.file));
+            self.file_symbols
+                .entry(sym_file_key)
+                .or_default()
+                .push(indexed);
+        }
+
+        for r in &ir.references {
+            let ref_file_key = normalize_file_key(Path::new(&r.span.file));
+            self.file_refs
+                .entry(ref_file_key)
+                .or_default()
+                .push((mod_name.to_string(), r.clone()));
+        }
+
+        for inst in &ir.instances {
+            self.module_instantiations
+                .entry(inst.module_name.clone())
+                .or_default()
+                .push(inst.span.clone());
+
+            let binding_spans = locate_named_port_spans(
+                &file_text,
+                &ir.source_file,
+                &inst.instance_name,
+                inst.span.start_line,
+            );
+
+            for conn in &inst.connections {
+                let port_name_span = binding_spans
+                    .get(&conn.port_name)
+                    .cloned()
+                    .unwrap_or_else(|| conn.span.clone());
+                let site = PortBindingSite {
+                    parent_module: mod_name.to_string(),
+                    instance_name: inst.instance_name.clone(),
+                    child_module: inst.module_name.clone(),
+                    port_name: conn.port_name.clone(),
+                    port_name_span,
+                    expr_span: conn.span.clone(),
+                };
+                self.port_bindings
+                    .entry((inst.module_name.clone(), conn.port_name.clone()))
+                    .or_default()
+                    .push(site);
+            }
+        }
     }
 
     /// Finds the enclosing module name at 1-based `line` in `file_key`.

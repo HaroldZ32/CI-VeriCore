@@ -13,6 +13,22 @@ fn build_graph_from_modules(
     constraints: Option<&ConstraintSet>,
     tops: &[String],
 ) -> DesignGraph {
+    build_graph_with_opts(
+        modules,
+        lib_db,
+        constraints,
+        tops,
+        &GraphBuildOptions::default(),
+    )
+}
+
+fn build_graph_with_opts(
+    modules: &[(&str, &str)],
+    lib_db: Option<&LibDb>,
+    constraints: Option<&ConstraintSet>,
+    tops: &[String],
+    opts: &GraphBuildOptions,
+) -> DesignGraph {
     let mut session = SlangSession::new().expect("session");
     let mut stubs: BTreeMap<String, (String, u64)> = BTreeMap::new();
     let mut ilms: BTreeMap<String, LintIlm> = BTreeMap::new();
@@ -63,15 +79,7 @@ fn build_graph_from_modules(
         irs.insert((*mod_name).to_string(), ir);
     }
 
-    DesignGraph::build(
-        &irs,
-        &ilms,
-        lib_db,
-        constraints,
-        &sources,
-        tops,
-        &GraphBuildOptions::default(),
-    )
+    DesignGraph::build(&irs, &ilms, lib_db, constraints, &sources, tops, opts)
 }
 
 #[test]
@@ -551,4 +559,323 @@ endmodule
         "wide generate-for tree took {elapsed_ms:.1} ms (expected <500ms)"
     );
     assert!(g.issues.comb_loops.is_empty());
+}
+
+#[test]
+fn codex_conditional_and_partial_proc_init_still_flags_comb_loop() {
+    let sv = r#"
+module proc_loop_cases (
+    input  logic       en,
+    input  logic [1:0] din,
+    output logic       cond_v2k,
+    output logic       cond_sv,
+    output logic [1:0] partial_v,
+    output logic [1:0] full_ok,
+    output logic       after_loop
+);
+    // 1. Conditional init in Verilog-2001 `always @(*)` must NOT suppress `else` self-loop!
+    always @(*) begin
+        if (en) cond_v2k = 1'b0;
+        else    cond_v2k = ~cond_v2k;
+    end
+
+    // 2. Conditional init in SystemVerilog `always_comb` must NOT suppress `else` self-loop!
+    always_comb begin
+        if (en) cond_sv = 1'b0;
+        else    cond_sv = ~cond_sv;
+    end
+
+    // 3. Partial bit init (`[0]` only) must NOT suppress self-loop on uninitialized bit `[1]`!
+    always @(*) begin
+        partial_v[0] = 1'b0;
+        partial_v[1] = ~partial_v[1];
+    end
+
+    // 4. Full covering bit inits (`[0]` + `[1]`) BEFORE self-read MUST suppress false loop!
+    always @(*) begin
+        full_ok[0] = 1'b0;
+        full_ok[1] = 1'b0;
+        full_ok = full_ok | din;
+    end
+
+    // 5. Self-read BEFORE loop-guarded init must STILL fire CombLoop!
+    integer k;
+    always @(*) begin
+        after_loop = ~after_loop;
+        for (k = 0; k < 2; k = k + 1) begin
+            after_loop = 1'b0;
+        end
+    end
+endmodule
+"#;
+
+    let g = build_graph_from_modules(
+        &[("proc_loop_cases", sv)],
+        None,
+        None,
+        &["proc_loop_cases".to_string()],
+    );
+    let looped: Vec<&str> = g
+        .issues
+        .comb_loops
+        .iter()
+        .map(|i| i.signal.as_str())
+        .collect();
+    assert!(
+        looped.contains(&"cond_v2k"),
+        "conditional v2k init must not hide loop: {looped:?}"
+    );
+    assert!(
+        looped.contains(&"cond_sv"),
+        "conditional sv init must not hide loop: {looped:?}"
+    );
+    assert!(
+        looped.contains(&"partial_v"),
+        "partial bit init must not hide loop on bit 1: {looped:?}"
+    );
+    assert!(
+        looped.contains(&"after_loop"),
+        "post-read/loop init must not hide loop: {looped:?}"
+    );
+    assert!(
+        !looped.contains(&"full_ok"),
+        "merged full unconditional bit inits must suppress benign accumulator: {looped:?}"
+    );
+}
+
+#[test]
+fn codex_lhs_concat_maps_exact_rhs_bit_slices_without_false_loop() {
+    let sv = r#"
+module concat_slice_cases (
+    input  logic [3:0] din,
+    output logic [3:0] a,
+    output logic [3:0] b,
+    output logic [3:0] c,
+    output logic [3:0] d,
+    output logic [3:0] x
+);
+    // Clean non-looping shift via LHS/RHS concat: `b <= din`, `a <= b` (must NOT flag `b`!).
+    assign {a, b} = {b, din};
+
+    // Genuine self-loop on `c` inside LHS/RHS concat (`c` aligned with `c`).
+    assign {c, d} = {c, din};
+
+    // Disjoint bit-slice shift via LHS/RHS concat: `x[1:0] <= x[3:2]`, `x[3:2] <= din[1:0]`.
+    assign {x[3:2], x[1:0]} = {din[1:0], x[3:2]};
+endmodule
+"#;
+
+    let g = build_graph_from_modules(
+        &[("concat_slice_cases", sv)],
+        None,
+        None,
+        &["concat_slice_cases".to_string()],
+    );
+    let looped: Vec<&str> = g
+        .issues
+        .comb_loops
+        .iter()
+        .map(|i| i.signal.as_str())
+        .collect();
+    assert!(
+        !looped.contains(&"a") && !looped.contains(&"b") && !looped.contains(&"x"),
+        "exact concat bit-slice mapping must not create false loops: {looped:?}"
+    );
+    assert!(
+        looped.contains(&"c"),
+        "aligned self-dependency in concat must still fire CombLoop on `c`: {looped:?}"
+    );
+}
+
+#[test]
+fn const_flop_ignores_toggling_constants_and_catches_single_constant() {
+    let sv = r#"
+module const_flop_cases (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic       set_en,
+    input  logic       clr_en,
+    output logic       busy_flag,
+    output logic [3:0] stuck_zero,
+    output logic       stuck_one
+);
+    // Set/clear toggling flag: writes distinct constants `1'b0` and `1'b1` -> NOT constant!
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)      busy_flag <= 1'b0;
+        else if (set_en) busy_flag <= 1'b1;
+        else if (clr_en) busy_flag <= 1'b0;
+    end
+
+    // Truly stuck at zero across all branches (`4'b0000` and `4'h0` normalize to `0`).
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)      stuck_zero <= 4'b0000;
+        else if (set_en) stuck_zero <= 4'h0;
+    end
+
+    // Truly stuck at one across all branches (`1'b1` and `1'd1` normalize to `1`).
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) stuck_one <= 1'b1;
+        else        stuck_one <= 1'd1;
+    end
+endmodule
+"#;
+
+    let g = build_graph_from_modules(
+        &[("const_flop_cases", sv)],
+        None,
+        None,
+        &["const_flop_cases".to_string()],
+    );
+    let consts: Vec<&str> = g
+        .issues
+        .const_flops
+        .iter()
+        .map(|i| i.target_net.as_str())
+        .collect();
+    assert!(
+        !consts.contains(&"busy_flag"),
+        "set/clear toggling flag must NOT be flagged as const flop: {consts:?}"
+    );
+    assert!(
+        consts.contains(&"stuck_zero") && consts.contains(&"stuck_one"),
+        "single-value constant flops must still be caught: {consts:?}"
+    );
+}
+
+#[test]
+fn logic_depth_treats_hierarchy_port_crossings_as_zero_weight() {
+    let leaf_shallow = r#"
+module d_leaf (
+    input  logic i,
+    output logic o
+);
+    assign o = ~i;
+endmodule
+"#;
+    let leaf_deep = r#"
+module d_leaf (
+    input  logic i,
+    output logic o
+);
+    logic w1, w2;
+    assign w1 = ~i;
+    assign w2 = ~w1;
+    assign o  = ~w2;
+endmodule
+"#;
+    let mid2 = r#"
+module d_l2 (
+    input  logic i,
+    output logic o
+);
+    d_leaf u_leaf (.i(i), .o(o));
+endmodule
+"#;
+    let mid1 = r#"
+module d_l1 (
+    input  logic i,
+    output logic o
+);
+    d_l2 u_l2 (.i(i), .o(o));
+endmodule
+"#;
+    let top = r#"
+module d_top (
+    input  logic i,
+    output logic o
+);
+    d_l1 u_l1 (.i(i), .o(o));
+endmodule
+"#;
+
+    let opts = GraphBuildOptions {
+        max_logic_depth: 2,
+        ..GraphBuildOptions::default()
+    };
+
+    // 4-level pure hierarchy wrapper around 1 logic stage -> depth must be 1 (<= budget 2).
+    let g_shallow = build_graph_with_opts(
+        &[
+            ("d_leaf", leaf_shallow),
+            ("d_l2", mid2),
+            ("d_l1", mid1),
+            ("d_top", top),
+        ],
+        None,
+        None,
+        &["d_top".to_string()],
+        &opts,
+    );
+    assert!(
+        g_shallow.issues.logic_depth.is_empty(),
+        "pure hierarchy port hops must add 0 depth: {:?}",
+        g_shallow.issues.logic_depth
+    );
+
+    // Same 4-level wrapper around 3 chained comb stages -> depth must be 3 (> budget 2).
+    let g_deep = build_graph_with_opts(
+        &[
+            ("d_leaf", leaf_deep),
+            ("d_l2", mid2),
+            ("d_l1", mid1),
+            ("d_top", top),
+        ],
+        None,
+        None,
+        &["d_top".to_string()],
+        &opts,
+    );
+    assert!(
+        g_deep.issues.logic_depth.iter().any(|d| d.depth == 3),
+        "3 chained logic ops must report exact depth 3 (not inflated by port hops): {:?}",
+        g_deep.issues.logic_depth
+    );
+
+    // Pure wire alias / concat chain + inferred D-latch (`always @(*) if (!clk) enb = en;`)
+    // must NOT inflate logic depth, while a gated self-oscillation (`if (en) osc = ~osc;`)
+    // must STILL fire CombLoop.
+    let wire_and_latch = r#"
+module wire_latch_case (
+    input  logic       clk,
+    input  logic       en,
+    input  logic [3:0] din,
+    output logic [3:0] dout,
+    output logic       gclk,
+    output logic       osc
+);
+    logic [3:0] w1, w2, w3, w4;
+    assign w1 = din;
+    assign w2 = {w1[3:2], w1[1:0]};
+    assign w3 = w2;
+    assign w4 = ~w3;
+    assign dout = w4;
+
+    logic enb;
+    always @(*)
+        if (!clk)
+            enb = en;
+    assign gclk = enb & clk;
+
+    always @(*)
+        if (en)
+            osc = ~osc;
+endmodule
+"#;
+    let g_wl = build_graph_with_opts(
+        &[("wire_latch_case", wire_and_latch)],
+        None,
+        None,
+        &["wire_latch_case".to_string()],
+        &opts,
+    );
+    assert!(
+        g_wl.issues.logic_depth.is_empty(),
+        "pure wire aliases and inferred latch must stay within depth budget 2: {:?}",
+        g_wl.issues.logic_depth
+    );
+    assert!(
+        g_wl.issues.comb_loops.iter().any(|l| l.signal == "osc"),
+        "self-referencing gated always@(*) must still fire CombLoop: {:?}",
+        g_wl.issues.comb_loops
+    );
 }

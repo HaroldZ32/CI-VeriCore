@@ -19,13 +19,134 @@ pub(crate) fn clean_module_name(m: &str) -> String {
     m.split("$p_").next().unwrap_or(m).to_string()
 }
 
-/// Compact integer-indexed bit-level directed graph (`u32` vertex IDs, zero per-edge `String` clones).
+/// Compact integer-indexed weighted bit-level directed graph (`u32` vertex IDs, zero per-edge `String` clones).
+/// Edge weights distinguish combinational logic (`1`) from pure hierarchy port crossings (`0`).
 struct BitGraph {
     sig_ids: HashMap<(String, String), u32>,
     sigs: Vec<(String, String)>,
     bit_ids: HashMap<(u32, u32), u32>,
     bits: Vec<(u32, u32)>,
-    adj: Vec<Vec<u32>>,
+    adj: Vec<Vec<(u32, u8)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProcInit {
+    seq: Option<u64>,
+    line: u32,
+    lo: u32,
+    hi: u32,
+}
+
+fn comb_assign_logic_weight(
+    is_procedural: bool,
+    src_lines: &[&str],
+    start_line: u32,
+    end_line: u32,
+) -> u8 {
+    if is_procedural || src_lines.is_empty() {
+        return 1;
+    }
+    let lo = start_line.saturating_sub(1) as usize;
+    if lo >= src_lines.len() {
+        return 1;
+    }
+    let hi = end_line
+        .max(start_line)
+        .min(start_line.saturating_add(24))
+        .saturating_sub(1) as usize;
+    let hi = hi.min(src_lines.len() - 1);
+
+    // Join the assignment lines stripping `//` line comments and preprocessor directives (`ifdef/...).
+    let mut joined = String::new();
+    for &raw in &src_lines[lo..=hi] {
+        let code = raw.split("//").next().unwrap_or(raw).trim();
+        if code.is_empty() || code.starts_with('`') {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(code);
+        if code.contains(';') {
+            break;
+        }
+    }
+
+    let Some((_, rhs_with_tail)) = joined.split_once('=') else {
+        return 1;
+    };
+    let Some((rhs, _)) = rhs_with_tail.split_once(';') else {
+        return 1;
+    };
+    let rhs = rhs.trim();
+    if rhs.is_empty() {
+        return 1;
+    }
+    let is_pure_wire = rhs.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'.'
+                    | b'['
+                    | b']'
+                    | b':'
+                    | b'{'
+                    | b'}'
+                    | b','
+                    | b'('
+                    | b')'
+                    | b'\''
+                    | b' '
+                    | b'\t'
+            )
+    });
+    if is_pure_wire { 0 } else { 1 }
+}
+
+fn strip_init_marker(driver_hier: &str) -> (&str, bool) {
+    match driver_hier.strip_suffix("!init") {
+        Some(stripped) => (stripped, true),
+        None => (driver_hier, false),
+    }
+}
+
+fn driver_seq_id(hier_without_init: &str) -> Option<u64> {
+    hier_without_init
+        .rsplit_once('@')
+        .and_then(|(_, seq)| seq.parse::<u64>().ok())
+}
+
+fn is_bit_range_covered_by_prior_inits(
+    inits: &[ProcInit],
+    cur_seq: Option<u64>,
+    cur_line: u32,
+    req_lo: u32,
+    req_hi: u32,
+) -> bool {
+    let mut intervals: Vec<(u32, u32)> = inits
+        .iter()
+        .filter(|init| match (init.seq, cur_seq) {
+            (Some(init_seq), Some(cs)) => init_seq < cs,
+            _ => init.line < cur_line,
+        })
+        .filter(|init| init.lo <= req_hi && init.hi >= req_lo)
+        .map(|init| (init.lo, init.hi))
+        .collect();
+    if intervals.is_empty() {
+        return false;
+    }
+    intervals.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+    let mut covered_need = req_lo;
+    for (lo, hi) in intervals {
+        if lo > covered_need {
+            return false;
+        }
+        if hi >= req_hi {
+            return true;
+        }
+        covered_need = covered_need.max(hi.saturating_add(1));
+    }
+    false
 }
 
 impl BitGraph {
@@ -62,14 +183,15 @@ impl BitGraph {
         vid
     }
 
-    fn add_edge(&mut self, u: u32, v: u32) {
-        self.adj[u as usize].push(v);
+    fn add_edge(&mut self, u: u32, v: u32, weight: u8) {
+        self.adj[u as usize].push((v, weight));
     }
 
     fn finalize(&mut self) {
         for nbrs in &mut self.adj {
-            nbrs.sort_unstable();
-            nbrs.dedup();
+            // Sort by target ascending, weight descending so dedup keeps the highest weight.
+            nbrs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            nbrs.dedup_by_key(|edge| edge.0);
         }
     }
 
@@ -128,28 +250,37 @@ pub(crate) fn analyze_comb_loops_and_depth(
             list.sort_by_key(|l| l.span.start_line);
         }
 
-        // Track earliest non-self-referencing procedural initialization line per `(block_hier, target)`
-        // so blocking `for`-loop accumulators (`acc = 0; for (...) acc = acc | x[j];`) in
-        // `always @(*)` do not trigger false 1-node combinational feedback loops.
-        let mut proc_inits: HashMap<(&str, &str), u32> = HashMap::new();
+        // Track unconditional top-level procedural initializations (`!init` from Slang bridge,
+        // emitted only when `conditionalDepth == 0 && loopDepth == 0 && !readsSelf`) together with
+        // their exact written bit intervals so blocking `for`-loop accumulators (`acc = 0; for (...)
+        // acc = acc | x[j];`) do not trigger false self-loops while conditional or partial
+        // initializations (`if (en) acc = 0; else acc = ~acc;`) STILL fire true combinational loops.
+        let mut proc_inits: HashMap<(&str, &str), Vec<ProcInit>> = HashMap::new();
         for drv in &ir.drivers {
-            let base_hier = drv
-                .driver_hier
-                .split('@')
-                .next()
-                .unwrap_or(&drv.driver_hier);
-            if drv.is_sequential || base_hier.ends_with(".assign") {
+            let (clean_hier, is_uncond_init) = strip_init_marker(&drv.driver_hier);
+            let base_hier = clean_hier.split('@').next().unwrap_or(clean_hier);
+            if drv.is_sequential || !is_uncond_init || base_hier.ends_with(".assign") {
                 continue;
             }
             let stmt_loads = loads_for_driver(&loads_by_consumer, drv);
-            let reads_self = stmt_loads.iter().any(|l| l.source_net == drv.target_net);
-            if !reads_self {
-                let entry = proc_inits
-                    .entry((base_hier, drv.target_net.as_str()))
-                    .or_insert(drv.span.start_line);
-                if drv.span.start_line < *entry {
-                    *entry = drv.span.start_line;
+            let (drv_lo, drv_hi) = (drv.lsb.min(drv.msb), drv.lsb.max(drv.msb));
+            let reads_self_overlap = stmt_loads.iter().any(|l| {
+                if l.source_net != drv.target_net {
+                    return false;
                 }
+                let (l_lo, l_hi) = (l.lsb.min(l.msb), l.lsb.max(l.msb));
+                l_lo <= drv_hi && drv_lo <= l_hi
+            });
+            if !reads_self_overlap {
+                proc_inits
+                    .entry((base_hier, drv.target_net.as_str()))
+                    .or_default()
+                    .push(ProcInit {
+                        seq: driver_seq_id(clean_hier),
+                        line: drv.span.start_line,
+                        lo: drv_lo,
+                        hi: drv_hi,
+                    });
             }
         }
 
@@ -201,16 +332,17 @@ pub(crate) fn analyze_comb_loops_and_depth(
 
             let stmt_loads = loads_for_driver(&loads_by_consumer, drv);
 
-            let base_hier = drv
-                .driver_hier
-                .split('@')
-                .next()
-                .unwrap_or(&drv.driver_hier);
+            let (clean_hier, _) = strip_init_marker(&drv.driver_hier);
+            let base_hier = clean_hier.split('@').next().unwrap_or(clean_hier);
+            let cur_seq = driver_seq_id(clean_hier);
             let is_procedural = !base_hier.ends_with(".assign");
-            let has_prior_proc_init = is_procedural
-                && proc_inits
+            let prior_inits = if is_procedural {
+                proc_inits
                     .get(&(base_hier, drv.target_net.as_str()))
-                    .is_some_and(|&init_line| init_line < drv.span.start_line);
+                    .map(Vec::as_slice)
+            } else {
+                None
+            };
 
             let dst_sig = if !drv.is_sequential {
                 Some(graph.intern_sig(&inst.hier, &drv.target_net))
@@ -242,14 +374,31 @@ pub(crate) fn analyze_comb_loops_and_depth(
                     to_lsb: drv.lsb,
                     kind: edge_kind,
                     span: drv.span.clone(),
-                    label: drv.driver_hier.clone(),
+                    label: clean_hier.to_string(),
                 });
 
                 if let Some(dst_sig_id) = dst_sig {
-                    if has_prior_proc_init && load.source_net == drv.target_net {
-                        continue;
+                    if load.source_net == drv.target_net
+                        && let Some(inits) = prior_inits
+                    {
+                        let (l_lo, l_hi) = (load.lsb.min(load.msb), load.lsb.max(load.msb));
+                        if is_bit_range_covered_by_prior_inits(
+                            inits,
+                            cur_seq,
+                            drv.span.start_line,
+                            l_lo,
+                            l_hi,
+                        ) {
+                            continue;
+                        }
                     }
                     let src_sig_id = graph.intern_sig(&inst.hier, &load.source_net);
+                    let weight = comb_assign_logic_weight(
+                        is_procedural,
+                        &src_lines,
+                        drv.span.start_line,
+                        drv.span.end_line,
+                    );
                     add_bit_edges(
                         &mut graph,
                         src_sig_id,
@@ -259,6 +408,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                         drv.msb,
                         drv.lsb,
                         opts.max_bit_expand,
+                        weight,
                     );
                 }
             }
@@ -330,6 +480,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 p_msb,
                                 0,
                                 opts.max_bit_expand,
+                                0,
                             );
                         }
                         PortDirection::Output => {
@@ -355,6 +506,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 eff_msb,
                                 eff_lsb,
                                 opts.max_bit_expand,
+                                0,
                             );
                         }
                         PortDirection::Inout => {
@@ -367,6 +519,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 p_msb,
                                 0,
                                 opts.max_bit_expand,
+                                0,
                             );
                             add_bit_edges(
                                 &mut graph,
@@ -377,6 +530,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 eff_msb,
                                 eff_lsb,
                                 opts.max_bit_expand,
+                                0,
                             );
                         }
                         _ => {}
@@ -414,6 +568,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                         ft.out_msb,
                         ft.out_lsb,
                         opts.max_bit_expand,
+                        1,
                     );
                 }
             }
@@ -433,7 +588,9 @@ pub(crate) fn analyze_comb_loops_and_depth(
             true
         } else if scc.len() == 1 {
             let v = scc[0];
-            graph.adj[v as usize].binary_search(&v).is_ok()
+            graph.adj[v as usize]
+                .binary_search_by_key(&v, |&(dst, _)| dst)
+                .is_ok()
         } else {
             false
         };
@@ -505,12 +662,13 @@ fn loads_for_driver<'a>(
     loads_by_consumer: &'a HashMap<&'a str, Vec<&'a BitLoadEdge>>,
     drv: &vericore_ir::BitDriverEdge,
 ) -> &'a [&'a BitLoadEdge] {
+    let (lookup_hier, _) = strip_init_marker(drv.driver_hier.as_str());
     let all = loads_by_consumer
-        .get(drv.driver_hier.as_str())
+        .get(lookup_hier)
         .map_or(&[][..], Vec::as_slice);
     // Unique `@<seq>` statement IDs emitted by Slang bridge map 1:1 to exact statement RHS loads
     // (avoiding quadratic cross-products across unrolled `generate for` loops sharing one line).
-    if drv.driver_hier.contains('@') {
+    if lookup_hier.contains('@') {
         return all;
     }
     slice_loads_for_range(all, drv.span.start_line, drv.span.end_line)
@@ -537,6 +695,7 @@ fn add_bit_edges(
     to_msb: u32,
     to_lsb: u32,
     max_expand: u32,
+    weight: u8,
 ) {
     let (f_hi, f_lo) = if from_msb >= from_lsb {
         (from_msb, from_lsb)
@@ -554,7 +713,7 @@ fn add_bit_edges(
     if f_w > max_expand || t_w > max_expand {
         let u = graph.intern_bit(src_sig, 0);
         let v = graph.intern_bit(dst_sig, 0);
-        graph.add_edge(u, v);
+        graph.add_edge(u, v, weight);
         return;
     }
 
@@ -563,19 +722,19 @@ fn add_bit_edges(
         for offset in 0..f_w {
             let u = graph.intern_bit(src_sig, f_lo + offset);
             let v = graph.intern_bit(dst_sig, t_lo + offset);
-            graph.add_edge(u, v);
+            graph.add_edge(u, v, weight);
         }
     } else if f_w == 1 {
         let u = graph.intern_bit(src_sig, f_lo);
         for tb in t_lo..=t_hi {
             let v = graph.intern_bit(dst_sig, tb);
-            graph.add_edge(u, v);
+            graph.add_edge(u, v, weight);
         }
     } else if t_w == 1 {
         let v = graph.intern_bit(dst_sig, t_lo);
         for fb in f_lo..=f_hi {
             let u = graph.intern_bit(src_sig, fb);
-            graph.add_edge(u, v);
+            graph.add_edge(u, v, weight);
         }
     } else {
         // Different non-unit widths: align overlapping lower bits.
@@ -583,7 +742,7 @@ fn add_bit_edges(
         for offset in 0..common {
             let u = graph.intern_bit(src_sig, f_lo + offset);
             let v = graph.intern_bit(dst_sig, t_lo + offset);
-            graph.add_edge(u, v);
+            graph.add_edge(u, v, weight);
         }
     }
 }
@@ -760,7 +919,7 @@ fn tarjan_scc(graph: &BitGraph) -> Vec<Vec<u32>> {
         while let Some((v, next_i)) = call_stack.last_mut() {
             let v_val = *v;
             if *next_i < graph.adj[v_val].len() {
-                let w = graph.adj[v_val][*next_i] as usize;
+                let w = graph.adj[v_val][*next_i].0 as usize;
                 *next_i += 1;
                 if index[w] == usize::MAX {
                     index[w] = index_counter;
@@ -812,7 +971,7 @@ fn compute_logic_depth(
         if is_loop_vid[u] {
             continue;
         }
-        for &v_u32 in nbrs {
+        for &(v_u32, _w) in nbrs {
             let v = v_u32 as usize;
             if is_loop_vid[v] || u == v {
                 continue;
@@ -834,12 +993,12 @@ fn compute_logic_depth(
         let u = queue[head];
         head += 1;
         let du = depth[u];
-        for &v_u32 in &graph.adj[u] {
+        for &(v_u32, w) in &graph.adj[u] {
             let v = v_u32 as usize;
             if is_loop_vid[v] || u == v {
                 continue;
             }
-            let cand = du.saturating_add(1);
+            let cand = du.saturating_add(u32::from(w));
             if cand > depth[v] {
                 depth[v] = cand;
             }

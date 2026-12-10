@@ -252,9 +252,13 @@ pub(crate) fn analyze_clock_reset_hygiene(
                 .get(drv.span.start_line.saturating_sub(1) as usize)
                 .copied()
                 .unwrap_or("");
-            let line_loads = if drv.driver_hier.contains('@') {
+            let lookup_hier = drv
+                .driver_hier
+                .strip_suffix("!init")
+                .unwrap_or(&drv.driver_hier);
+            let line_loads = if lookup_hier.contains('@') {
                 loads_by_consumer
-                    .get(drv.driver_hier.as_str())
+                    .get(lookup_hier)
                     .map(Vec::as_slice)
                     .unwrap_or(&[])
             } else {

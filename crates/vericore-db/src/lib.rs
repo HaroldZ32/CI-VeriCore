@@ -1109,9 +1109,16 @@ impl VeriCoreDb {
     fn compute_child_interface_hashes(&self, module_name: &str) -> (BTreeMap<String, u64>, bool) {
         let mut hashes = BTreeMap::new();
         let mut all_ready = true;
+        let parent_file = self.dag.module_to_file.get(module_name);
         if let Some(children) = self.dag.children.get(module_name) {
             for child in children {
                 if child == module_name {
+                    continue;
+                }
+                // Modules declared in the same source file are already covered by `source_content_hash`
+                // and elaborated directly without stubbing; excluding them avoids artificial same-file
+                // cycles that prevent 100% warm-cache hits on multi-module files.
+                if parent_file.is_some() && self.dag.module_to_file.get(child) == parent_file {
                     continue;
                 }
                 if !self.dag.modules.contains(child) {
