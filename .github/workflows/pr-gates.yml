@@ -1,0 +1,209 @@
+name: PR Gates
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev
+  push:
+    branches:
+      - dev
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  static-lint:
+    name: Static Lint & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: Run static-lint gate
+        run: bash scripts/gates.sh --job static-lint
+
+  license-audit:
+    name: License & Advisory Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Run license-audit gate
+        run: bash scripts/gates.sh --job license-audit
+
+  clippy:
+    name: Workspace Clippy
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+
+      - name: Install cmake, mold, ninja, and sccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake mold ninja-build sccache
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore libslang cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/slang
+          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+
+      - name: Configure parallel build jobs and sccache
+        run: |
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Run clippy gate
+        run: bash scripts/gates.sh --job clippy
+
+  cpp-bridge:
+    name: C++20 Slang Bridge
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+
+      - name: Install C++20 toolchain, clang-tidy, ninja, mold, sccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-format clang-tidy cmake ninja-build mold sccache
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore libslang cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/slang
+          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+
+      - name: Restore sccache cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sccache
+          key: ${{ runner.os }}-sccache-cpp-${{ hashFiles('scripts/versions.env') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sccache-cpp-${{ hashFiles('scripts/versions.env') }}-
+            ${{ runner.os }}-sccache-cpp-
+
+      - name: Configure parallel build jobs and sccache
+        run: |
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Run cpp-bridge gate
+        run: bash scripts/gates.sh --job cpp-bridge
+
+  test-nextest:
+    name: Workspace Build, Nextest & LDD Closure
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+
+      - name: Install ninja, mold, sccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build mold sccache
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore libslang cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/slang
+          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+
+      - name: Restore sccache cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sccache
+          key: ${{ runner.os }}-sccache-test-${{ hashFiles('scripts/versions.env') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sccache-test-${{ hashFiles('scripts/versions.env') }}-
+            ${{ runner.os }}-sccache-test-
+
+      - name: Configure parallel build jobs and sccache
+        run: |
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Run test-nextest gate
+        run: bash scripts/gates.sh --job test-nextest
+
+      - name: Run verify-incremental gate
+        run: bash scripts/gates.sh --job verify-incremental
+
+      - name: Run ldd-closure gate
+        run: bash scripts/gates.sh --job ldd-closure

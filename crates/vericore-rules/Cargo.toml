@@ -1,0 +1,22 @@
+[package]
+name = "vericore-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+vericore-graph = { version = "0.1.0", path = "../vericore-graph" }
+vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+vericore-libdb = { version = "0.1.0", path = "../vericore-libdb" }
+vericore-sgdc = { version = "0.1.0", path = "../vericore-sgdc" }
+
+[dev-dependencies]
+vericore-slang-bridge = { version = "0.1.0", path = "../vericore-slang-bridge" }
+
+[lints]
+workspace = true

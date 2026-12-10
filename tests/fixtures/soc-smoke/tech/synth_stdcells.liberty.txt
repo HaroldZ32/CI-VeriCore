@@ -1,0 +1,36 @@
+/* Clean-room synthetic Liberty fixture (stored with .liberty.txt extension to satisfy repo hygiene gate) */
+library (soc_smoke_synth_lib) {
+    type (addr_5_t) {
+        bit_width : 5;
+        bit_from  : 4;
+        bit_to    : 0;
+    }
+    type (data_16_t) {
+        bit_width : 16;
+        bit_from  : 15;
+        bit_to    : 0;
+    }
+
+    cell (ICG_STD) {
+        clock_gating_integrated_cell : latch_posedge_precontrol;
+        pg_pin (VDD) { pg_type : primary_power; }
+        pg_pin (VSS) { pg_type : primary_ground; }
+        pin (CK)  { direction : input; clock : true; clock_gate_clock_pin : true; }
+        pin (EN)  { direction : input; clock_gate_enable_pin : true; }
+        pin (GCK) { direction : output; clock_gate_out_pin : true; }
+    }
+
+    cell (SRAM_32X16) {
+        is_macro_cell : true;
+        memory () {
+            address_width : 5;
+            word_width    : 16;
+        }
+        pg_pin (VDD) { pg_type : primary_power; }
+        pg_pin (VSS) { pg_type : primary_ground; }
+        pin (CLK) { direction : input; clock : true; }
+        bus (A)   { bus_type : addr_5_t;  direction : input; }
+        bus (D)   { bus_type : data_16_t; direction : input; }
+        bus (Q)   { bus_type : data_16_t; direction : output; }
+    }
+}

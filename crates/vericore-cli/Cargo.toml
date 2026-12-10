@@ -1,0 +1,25 @@
+[package]
+name = "vericore-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+vericore-db = { version = "0.1.0", path = "../vericore-db" }
+vericore-formal = { version = "0.1.0", path = "../vericore-formal" }
+vericore-graph = { version = "0.1.0", path = "../vericore-graph" }
+vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+vericore-libdb = { version = "0.1.0", path = "../vericore-libdb" }
+vericore-lsp = { version = "0.1.0", path = "../vericore-lsp" }
+vericore-rca = { version = "0.1.0", path = "../vericore-rca" }
+vericore-rpc = { version = "0.1.0", path = "../vericore-rpc" }
+vericore-rules = { version = "0.1.0", path = "../vericore-rules" }
+vericore-sgdc = { version = "0.1.0", path = "../vericore-sgdc" }
+vericore-vhdl = { version = "0.1.0", path = "../vericore-vhdl" }
+vericore-waiver = { version = "0.1.0", path = "../vericore-waiver" }
