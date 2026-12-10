@@ -8,10 +8,11 @@
 
 ## 核心特性
 
-- **三级实时增量架构（Tier 0 / Tier 1 / Tier 2）**：
+- **四级实时增量与异步形式化架构（Tier 0 / Tier 1 / Tier 2 / Tier 3）**：
   - 通过 **Module Stub 沙盒局部展开** 与落盘 **`Lint-ILM` 接口穿透缓存**，常规模块 Body 修改仅重展开单个模块（100 模块基准下实测 Tier 1 P95 低于 **1 ms**，远优于 150 ms 交互预算），修改端口/参数/`package` 时沿 `Module DAG` 仅重算最小脏锥。
   - 冷启动支持基于 `std::thread::scope` 的多核并发解析与拓扑波次并行展开（`--jobs` 自动吃满本机 CPU 核数）。
-- **60 条内置 L1 / L2 / L3 高价值 RTL 规则**：
+  - **Tier 3 进程隔离异步 Auto-Formal（`vericore-formal`）**：独立沙盒目录 + 严格超时/内存（`max_mem_mb`）熔断 + 进程树强杀，支持 `yosys` (`yosys-slang`) → `BTOR2`/`SMT2` → `rIC3`/`btormc`/`bitwuzla`/`yosys-smtbmc`/`z3`；自动合成动态 OOB、除零/溢出、`unique`/`priority`/`full_case`/`parallel_case`、三态竞争、死分支与 FSM 不可达/死锁验证，输出 Surfer/GTKWave 可加载 `.vcd` 反例并支持静态 L3 假组合环有界证伪去噪；外部工具缺失时优雅降级。
+- **68 条内置 L1 / L2 / L3 / L4 高价值 RTL 规则**：
   - 覆盖表达式与位宽安全、过程块/锁存器/`case` 规范、驱动与连通性、可综合风格、**跨层次位级组合环（同向量异位切片 0 误报）**、**时钟/复位结构卫生**（ICG 识别 vs RTL 门控时钟、行波时钟、时钟/复位作数据、异步复位毛刺、极性冲突）、X 态传播与前后仿一致性。
   - 每条规则附带行业标准参考标签（`ref_tags`），内置 `baseline-diff` 命令一键完成与外部基线报告（SARIF 2.1.0 / CSV / 表格文本）的 Precision / Recall 差分对拍。
 - **完整 Liberty `.lib` 工艺库感知与 `.libdb` 预编译缓存**：
@@ -34,7 +35,7 @@
 ```mermaid
 flowchart TD
     Caller["CI 流水线 / 标准编辑器 / 外部 EDA 平台"]
-    CLI["vericore-cli (ci-run / libdb-compile / baseline-diff / waiver-audit)"]
+    CLI["vericore-cli (ci-run / formal / libdb-compile / baseline-diff / waiver-audit)"]
     RPC["vericore-rpc (统一 LSP 3.17 + vericore/* over stdio / TCP / Unix Socket)"]
 
     Caller --> CLI
@@ -44,7 +45,8 @@ flowchart TD
         DB["vericore-db (工业 Filelist / 多核波次并行 / Module DAG / Lint-ILM 缓存)"]
         LSP["vericore-lsp (符号索引 / 容错补全 / 跨模块重命名 / 外挂 Formatter)"]
         GRAPH["vericore-graph (位级连通图 / Tarjan CombLoop / 时钟复位卫生)"]
-        RULES["vericore-rules (60 条 L1/L2/L3 规则 / .vericore.toml 策略)"]
+        RULES["vericore-rules (68 条 L1/L2/L3/L4 规则 / .vericore.toml 策略)"]
+        FORMAL["vericore-formal (进程隔离 Tier-3 Auto-Formal / FSM / 假环证伪 / VCD)"]
         WAIVER["vericore-waiver (.vcw.toml 对象级 Waiver / 晋升 / Stale 审计)"]
         RCA["vericore-rca (确定性 Graph-RCA 根因折叠 / Cone-of-Influence)"]
         LIBDB["vericore-libdb (流式 Liberty .lib 解析 / .libdb 缓存)"]
@@ -55,13 +57,17 @@ flowchart TD
 
     CLI --> DB
     CLI --> RULES
+    CLI --> FORMAL
     CLI --> WAIVER
     CLI --> RCA
     RPC --> DB
     RPC --> LSP
     RPC --> RULES
+    RPC --> FORMAL
     RPC --> WAIVER
     RPC --> RCA
+    FORMAL --> RULES
+    FORMAL --> SGDC
     DB --> LIBDB
     DB --> SGDC
     DB --> BRIDGE
@@ -151,7 +157,20 @@ bash scripts/gates.sh --job all
   --allow-blackbox
 ```
 
-### 5. 查看全部 60 条内置规则
+### 5. 运行模块级 Tier-3 Auto-Formal 并导出 VCD 反例
+
+```bash
+./target/release/vericore-cli formal \
+  --filelist chip.f \
+  --module u_ctrl_fsm \
+  --max-depth 16 \
+  --timeout 30 \
+  --vcd-dir ./out/formal_vcd \
+  --refute-comb-loops \
+  --json-out ./out/formal.json
+```
+
+### 6. 查看全部 68 条内置规则
 
 ```bash
 ./target/release/vericore-cli rule-list --format text
@@ -163,10 +182,10 @@ bash scripts/gates.sh --job all
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [docs/USER-GUIDE-LARGE-SOC.md](docs/USER-GUIDE-LARGE-SOC.md) | **千级文件 SoC + 全套 `.lib` 实战指南**：服务器部署、`.libdb` 预编译、工业 `.f` / `.sgdc` 适配、多核调优、黑盒治理与基线差分对拍全流程 |
+| [docs/USER-GUIDE-LARGE-SOC.md](docs/USER-GUIDE-LARGE-SOC.md) | **千级文件 SoC + 全套 `.lib` 实战指南**：服务器部署、`.libdb` 预编译、工业 `.f` / `.sgdc` 适配、多核调优、黑盒治理、Tier-3 Auto-Formal 与基线差分对拍全流程 |
 | [docs/CONFIGURATION-AND-WAIVERS.md](docs/CONFIGURATION-AND-WAIVERS.md) | `.vericore.toml` 规则策略配置、`.vcw.toml` 对象级 Waiver 语法与 Block 至 Top 晋升、SGDC / SDC 支持子集详解 |
-| [docs/RULE-CATALOG.md](docs/RULE-CATALOG.md) | 全部 **60 条内置 L1 / L2 / L3 规则** 完整手册（规则 ID、分层、默认严重度、Quick Fix 与行业参考标签对照） |
-| [docs/LSP-AND-RPC-PROTOCOL.md](docs/LSP-AND-RPC-PROTOCOL.md) | 标准编辑器 LSP 3.17 接入、外挂 Formatter 配置、远程 SSH 守护模式及全部 `vericore/*` JSON-RPC 2.0 接口契约 |
+| [docs/RULE-CATALOG.md](docs/RULE-CATALOG.md) | 全部 **68 条内置 L1 / L2 / L3 / L4 规则** 完整手册（规则 ID、分层、默认严重度、Quick Fix 与行业参考标签对照） |
+| [docs/LSP-AND-RPC-PROTOCOL.md](docs/LSP-AND-RPC-PROTOCOL.md) | 标准编辑器 LSP 3.17 接入、外挂 Formatter 配置、远程 SSH 守护模式及全部 `vericore/*` JSON-RPC 2.0 接口契约（含异步 `vericore/analysis/runFormal`） |
 
 ---
 

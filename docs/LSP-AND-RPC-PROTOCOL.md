@@ -71,11 +71,11 @@ ssh -N -L 9257:127.0.0.1:9257 user@eda-server
 
 | 方法 | 请求参数关键字段 | 返回说明 |
 | :--- | :--- | :--- |
-| `vericore/workspace/configure` | `root_dir`, `cache_dir`, `filelist`, `source_files`, `include_dirs`, `defines`, `lib_files`, `lib_dirs`, `libdb_files`, `sgdc_files`, `top_modules`, `jobs`, `allow_blackbox`, `policy_path`, `waiver_path`, `formatter_bin` | `{ "ok": true }` |
+| `vericore/workspace/configure` | `root_dir`, `cache_dir`, `filelist`, `source_files`, `include_dirs`, `defines`, `lib_files`, `lib_dirs`, `libdb_files`, `sgdc_files`, `top_modules`, `jobs`, `allow_blackbox`, `policy_path`, `waiver_path`, `formatter_bin`, `yosys_bin`, `formal_solver_bin`, `formal_max_depth`, `formal_timeout_sec`, `formal_max_mem_mb`, `formal_artifact_dir`, `formal_on_save` | `{ "ok": true }` |
 | `vericore/workspace/buildIndex` | `{}` | 触发全工程冷/热索引并推送全部文件诊断，返回 `{ total_modules, cache_hits, cache_misses, elapsed_ms, active_findings, waived_findings, clusters, lib_cells, revision }` |
 | `vericore/workspace/reloadConstraints` | `policy_path`, `waiver_path`, `sgdc_files` | 热重载策略、Waiver 与 SGDC 约束并重算推送诊断 |
 | `vericore/workspace/compileLibdb` | `lib_files`, `lib_dirs`, `output_path` | 编译 `.lib` 为 `.libdb` 并立即加载进当前会话，返回 `{ ok, stats }` |
-| `vericore/workspace/toolchainStatus` | `{}` | 汇报可选外挂工具（Formatter / Formal / VHDL）发现来源与可用状态 |
+| `vericore/workspace/toolchainStatus` | `{}` | 汇报可选外挂工具（Formatter / Formal Worker + `formal_detail` / VHDL）发现来源与可用状态（严格按 `explicit > bundled > local checkout > PATH > env`） |
 
 ### 3.2 层次结构与符号拓扑（`vericore/hierarchy/*`）
 
@@ -92,6 +92,7 @@ ssh -N -L 9257:127.0.0.1:9257 user@eda-server
 | `vericore/analysis/getDiagnostics` | `include_waived`, `rule_id`, `hier_prefix`, `offset`, `limit` | 分页拉取诊断列表（适配大规模工程虚拟滚动表格） |
 | `vericore/analysis/getRootCauseClusters` | `{}` | 返回 Graph-RCA 折叠后的全部 `RootCauseCluster`（含根因诊断索引、衍生索引与波及模块） |
 | `vericore/analysis/getConeOfInfluence` | `hier_path`, `direction` (`"fanin"`/`"fanout"`/`"both"`/`"loop"`), `max_depth`, `max_nodes` | 返回带源码 `SourceSpan` 的轻量化局部逻辑锥 `{ anchor, direction, nodes, edges }`，供外部原理图或 LLM 插件消费 |
+| `vericore/analysis/runFormal` | `module`（派发任务）或 `job_id`（轮询结果）或 `list_jobs: true`；可选 `wait`, `refute_comb_loops`, `max_depth`, `timeout_sec`, `max_mem_mb`, `artifact_dir` | 默认后台异步非阻塞派发 Tier-3 Auto-Formal（零卡顿主线程），返回 `{ job_id, module_name, state, report }`；`report` 含自动合成属性、FSM 报告、静态 L3 假环证伪（`refutations`）、`VC-L4-*` 告警与 Surfer/GTKWave 可加载的 `vcd_artifacts`（含 `vcd_path`、`trigger_cycle`、`key_signals`）；外部工具缺失时优雅返回 `degraded_tool_missing` |
 | `vericore/analysis/exportSarif` | `output_path`（可选，省略则直接返回 JSON） | 导出含 `cluster_id`、`ast_fingerprint` 与 `suppressions` 的 SARIF 2.1.0 报告 |
 
 ### 3.4 对象级 Waiver 治理（`vericore/waiver/*`）

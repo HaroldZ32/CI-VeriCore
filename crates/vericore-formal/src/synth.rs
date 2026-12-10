@@ -1,0 +1,1430 @@
+//! Automatic formal property synthesis and Yosys formal harness / script generation.
+//!
+//! Synthesizes five core functional checks plus FSM reachability/deadlock properties:
+//! 1. Dynamic array/vector out-of-bounds access (`VC-L4-DYNAMIC-OOB`)
+//! 2. Dynamic division/modulo by zero & arithmetic overflow (`VC-L4-DIV-BY-ZERO`, `VC-L4-ARITH-OVERFLOW`)
+//! 3. `unique`/`priority`/`full_case`/`parallel_case` formal verification (`VC-L4-CASE-FULL-PARALLEL`)
+//! 4. Tri-state bus contention (`VC-L4-TRISTATE-CONTENTION`)
+//! 5. Unreachable branch dead code (`VC-L4-DEAD-BRANCH`)
+//! 6. FSM unreachable & deadlock states (`VC-L4-FSM-UNREACHABLE`, `VC-L4-FSM-DEADLOCK`)
+
+use crate::config::{
+    FormalCheckSelection, FormalConfig, FormalFrontendKind, FormalPropertyKind, FormalSolverKind,
+    PropertyCheckMode, SynthesizedProperty,
+};
+use crate::fsm::{
+    FsmDescriptor, extract_balanced_parens, extract_case_header_expr, extract_identifiers,
+    extract_if_condition, extract_single_ident, find_whole_word, is_ident_char, line_span,
+    strip_comments_preserving_lines, strip_keyword_prefix,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use vericore_ir::{ClkRstRole, ModuleIr};
+use vericore_sgdc::ConstraintSet;
+
+/// Detected clock & reset metadata used to auto-inject reset assumptions in the formal harness.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetectedClkRst {
+    pub clock_port: Option<String>,
+    pub reset_port: Option<String>,
+    pub reset_active_low: bool,
+}
+
+/// Complete synthesized formal bundle ready to write into a [`crate::runner::SandboxDir`].
+#[derive(Clone, Debug)]
+pub struct FormalHarnessBundle {
+    pub instrumented_sv: String,
+    pub yosys_script: String,
+    pub sby_script: String,
+    pub properties: Vec<SynthesizedProperty>,
+    pub clk_rst: DetectedClkRst,
+}
+
+/// Automatically synthesizes formal properties for `module_name` from its source text,
+/// optional elaborated [`ModuleIr`], and extracted [`FsmDescriptor`]s.
+#[must_use]
+pub fn synthesize_properties(
+    module_name: &str,
+    source_file: &str,
+    source_text: &str,
+    module_ir: Option<&ModuleIr>,
+    fsms: &[FsmDescriptor],
+    selection: &FormalCheckSelection,
+) -> Vec<SynthesizedProperty> {
+    let stripped = strip_comments_preserving_lines(source_text);
+    let mut props = Vec::new();
+    let mut seq = 0usize;
+
+    if selection.dynamic_oob {
+        synth_dynamic_oob(&stripped, source_file, module_ir, &mut props, &mut seq);
+    }
+    if selection.div_by_zero || selection.arith_overflow {
+        synth_div_and_overflow(
+            &stripped,
+            source_file,
+            module_ir,
+            selection.div_by_zero,
+            selection.arith_overflow,
+            &mut props,
+            &mut seq,
+        );
+    }
+    if selection.case_full_parallel {
+        // Use raw source_text for pragma detection (`/* synopsys full_case parallel_case */`).
+        synth_case_full_parallel(source_text, &stripped, source_file, &mut props, &mut seq);
+    }
+    if selection.tristate_contention {
+        synth_tristate_contention(&stripped, source_file, &mut props, &mut seq);
+    }
+    if selection.dead_branch {
+        synth_dead_branches(&stripped, source_file, &mut props, &mut seq);
+    }
+    if selection.fsm_checks {
+        synth_fsm_properties(module_name, fsms, &mut props, &mut seq);
+    }
+
+    props
+}
+
+/// Detects primary clock and reset ports from `ModuleIr`, SGDC constraints, or source heuristics.
+#[must_use]
+pub fn detect_clk_rst(
+    module_ir: Option<&ModuleIr>,
+    constraints: Option<&ConstraintSet>,
+    source_text: &str,
+) -> DetectedClkRst {
+    let mut info = DetectedClkRst::default();
+
+    if let Some(ir) = module_ir {
+        for role in &ir.ilm.clock_reset_roles {
+            match role.role {
+                ClkRstRole::Clock if info.clock_port.is_none() => {
+                    info.clock_port = Some(role.port_name.clone());
+                }
+                ClkRstRole::AsyncResetActiveLow if info.reset_port.is_none() => {
+                    info.reset_port = Some(role.port_name.clone());
+                    info.reset_active_low = true;
+                }
+                ClkRstRole::AsyncResetActiveHigh | ClkRstRole::SyncReset
+                    if info.reset_port.is_none() =>
+                {
+                    info.reset_port = Some(role.port_name.clone());
+                    info.reset_active_low = role.port_name.to_ascii_lowercase().ends_with("_n")
+                        || role.port_name.to_ascii_lowercase().contains("rst_n")
+                        || role.port_name.to_ascii_lowercase().contains("rstn");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(cs) = constraints {
+        if info.clock_port.is_none()
+            && let Some(clk) = cs.clocks.first()
+        {
+            info.clock_port = Some(clk.name.clone());
+        }
+        if info.reset_port.is_none()
+            && let Some(rst) = cs.resets.first()
+        {
+            info.reset_port = Some(rst.name.clone());
+            info.reset_active_low = rst.active_value == Some(0);
+        }
+    }
+
+    // Fallback heuristic on port names when IR/SGDC did not supply clock/reset roles.
+    if info.clock_port.is_none() || info.reset_port.is_none() {
+        let stripped = strip_comments_preserving_lines(source_text);
+        for ident in extract_identifiers(&stripped) {
+            let lower = ident.to_ascii_lowercase();
+            if info.clock_port.is_none()
+                && (lower == "clk" || lower == "clock" || lower == "clk_i" || lower == "i_clk")
+            {
+                info.clock_port = Some(ident.to_string());
+            }
+            if info.reset_port.is_none()
+                && (lower == "rst_n"
+                    || lower == "rstn"
+                    || lower == "reset_n"
+                    || lower == "rst_ni"
+                    || lower == "arst_n")
+            {
+                info.reset_port = Some(ident.to_string());
+                info.reset_active_low = true;
+            } else if info.reset_port.is_none()
+                && (lower == "rst" || lower == "reset" || lower == "rst_i" || lower == "srst")
+            {
+                info.reset_port = Some(ident.to_string());
+                info.reset_active_low = false;
+            }
+        }
+    }
+
+    info
+}
+
+/// Builds an instrumented SystemVerilog module copy (with `` `ifdef FORMAL `` block),
+/// a Yosys synthesis script (`run.ys`), and an optional SymbiYosys `.sby` script.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_formal_harness(
+    module_name: &str,
+    source_text: &str,
+    module_ir: Option<&ModuleIr>,
+    constraints: Option<&ConstraintSet>,
+    properties: &[SynthesizedProperty],
+    child_stub_files: &[String],
+    package_files: &[String],
+    frontend_kind: FormalFrontendKind,
+    solver_kind: Option<FormalSolverKind>,
+    cfg: &FormalConfig,
+) -> FormalHarnessBundle {
+    let clk_rst = detect_clk_rst(module_ir, constraints, source_text);
+    let formal_block = render_formal_sv_block(&clk_rst, properties, cfg.auto_reset_cycles);
+    let instrumented_sv = inject_before_endmodule(source_text, module_name, &formal_block);
+
+    let yosys_script = render_yosys_script(
+        module_name,
+        package_files,
+        child_stub_files,
+        frontend_kind,
+        solver_kind,
+        cfg,
+    );
+
+    let sby_script = render_sby_script(
+        module_name,
+        package_files,
+        child_stub_files,
+        cfg.max_depth,
+        cfg.timeout_sec,
+    );
+
+    FormalHarnessBundle {
+        instrumented_sv,
+        yosys_script,
+        sby_script,
+        properties: properties.to_vec(),
+        clk_rst,
+    }
+}
+
+fn render_formal_sv_block(
+    clk_rst: &DetectedClkRst,
+    properties: &[SynthesizedProperty],
+    auto_reset_cycles: u32,
+) -> String {
+    let mut out = String::new();
+    out.push_str("\n`ifdef FORMAL\n");
+    out.push_str("  // Auto-synthesized by CI-VeriCore Tier-3 Formal Worker\n");
+
+    let has_clk = clk_rst.clock_port.is_some();
+    if let Some(clk) = &clk_rst.clock_port {
+        out.push_str("  reg [7:0] _vc_formal_cyc = 8'd0;\n");
+        let _ = writeln!(out, "  always @(posedge {clk}) begin");
+        out.push_str("    if (_vc_formal_cyc < 8'd255) _vc_formal_cyc <= _vc_formal_cyc + 8'd1;\n");
+        out.push_str("  end\n");
+
+        if let Some(rst) = &clk_rst.reset_port
+            && auto_reset_cycles > 0
+        {
+            let active_cond = if clk_rst.reset_active_low {
+                format!("!({rst})")
+            } else {
+                rst.clone()
+            };
+            let inactive_cond = if clk_rst.reset_active_low {
+                rst.clone()
+            } else {
+                format!("!({rst})")
+            };
+            out.push_str("  always @(*) begin\n");
+            let _ = writeln!(
+                out,
+                "    if (_vc_formal_cyc < 8'd{auto_reset_cycles}) assume ({active_cond});"
+            );
+            let _ = writeln!(out, "    else assume ({inactive_cond});");
+            out.push_str("  end\n");
+        }
+    }
+
+    let guard_prefix = if has_clk && clk_rst.reset_port.is_some() && auto_reset_cycles > 0 {
+        format!("if (_vc_formal_cyc >= 8'd{auto_reset_cycles}) ")
+    } else {
+        String::new()
+    };
+
+    if let Some(clk) = &clk_rst.clock_port {
+        let _ = writeln!(out, "  always @(posedge {clk}) begin");
+    } else {
+        out.push_str("  always @(*) begin\n");
+    }
+
+    for prop in properties {
+        let kw = match prop.check_mode {
+            PropertyCheckMode::SafetyAssert => "assert",
+            PropertyCheckMode::ReachabilityCover => "cover",
+        };
+        let _ = writeln!(
+            out,
+            "    {guard_prefix}{}: {kw} ({}); // {}",
+            prop.id, prop.expression, prop.description
+        );
+    }
+
+    out.push_str("  end\n");
+    out.push_str("`endif\n");
+    out
+}
+
+fn inject_before_endmodule(source_text: &str, module_name: &str, formal_block: &str) -> String {
+    // Prefer the `endmodule` corresponding to `module <module_name>`, else the last `endmodule`.
+    let mod_marker = format!("module {module_name}");
+    let search_start = source_text.find(&mod_marker).unwrap_or(0);
+    if let Some(rel) = source_text[search_start..].find("endmodule") {
+        let pos = search_start + rel;
+        let mut out = String::with_capacity(source_text.len() + formal_block.len() + 2);
+        out.push_str(&source_text[..pos]);
+        out.push_str(formal_block);
+        out.push_str(&source_text[pos..]);
+        return out;
+    }
+    if let Some(pos) = source_text.rfind("endmodule") {
+        let mut out = String::with_capacity(source_text.len() + formal_block.len() + 2);
+        out.push_str(&source_text[..pos]);
+        out.push_str(formal_block);
+        out.push_str(&source_text[pos..]);
+        return out;
+    }
+    format!("{source_text}\n{formal_block}")
+}
+
+fn render_yosys_script(
+    module_name: &str,
+    package_files: &[String],
+    child_stub_files: &[String],
+    frontend_kind: FormalFrontendKind,
+    solver_kind: Option<FormalSolverKind>,
+    cfg: &FormalConfig,
+) -> String {
+    let mut ys = String::new();
+    match frontend_kind {
+        FormalFrontendKind::YosysSlang => {
+            ys.push_str("plugin -i slang\n");
+            let mut files: Vec<&str> = package_files
+                .iter()
+                .map(String::as_str)
+                .chain(child_stub_files.iter().map(String::as_str))
+                .collect();
+            files.push("dut_formal.sv");
+            let _ = writeln!(
+                ys,
+                "read_slang -DFORMAL --top {module_name} {}",
+                files.join(" ")
+            );
+        }
+        FormalFrontendKind::YosysBuiltin | FormalFrontendKind::Sby => {
+            for pkg in package_files {
+                let _ = writeln!(ys, "read_verilog -sv -formal -DFORMAL {pkg}");
+            }
+            for stub in child_stub_files {
+                let _ = writeln!(ys, "read_verilog -sv -formal -DFORMAL {stub}");
+            }
+            ys.push_str("read_verilog -sv -formal -DFORMAL dut_formal.sv\n");
+        }
+    }
+
+    let _ = writeln!(ys, "hierarchy -check -top {module_name}");
+    ys.push_str("proc\n");
+    ys.push_str("opt\n");
+    if cfg.blackbox_memories {
+        ys.push_str("memory -nomap\n");
+    } else {
+        ys.push_str("memory\n");
+    }
+    ys.push_str("async2sync\n");
+    ys.push_str("dffunmap\n");
+    ys.push_str("flatten\n");
+    ys.push_str("opt_clean\n");
+    ys.push_str("setundef -undriven -anyseq\n");
+
+    match solver_kind {
+        Some(FormalSolverKind::YosysSmtbmc | FormalSolverKind::Z3) => {
+            ys.push_str("write_smt2 -wires model.smt2\n");
+        }
+        _ => {
+            ys.push_str("write_btor -s model.btor2\n");
+        }
+    }
+
+    ys
+}
+
+fn render_sby_script(
+    module_name: &str,
+    package_files: &[String],
+    child_stub_files: &[String],
+    max_depth: u32,
+    timeout_sec: u64,
+) -> String {
+    let mut sby = String::new();
+    sby.push_str("[options]\nmode bmc\n");
+    let _ = writeln!(sby, "depth {max_depth}");
+    let _ = writeln!(sby, "timeout {timeout_sec}");
+    sby.push_str("\n[engines]\nsmtbmc z3\n\n[script]\n");
+    for pkg in package_files {
+        let _ = writeln!(sby, "read -sv -formal {pkg}");
+    }
+    for stub in child_stub_files {
+        let _ = writeln!(sby, "read -sv -formal {stub}");
+    }
+    sby.push_str("read -sv -formal dut_formal.sv\n");
+    let _ = writeln!(sby, "prep -top {module_name}\n");
+    sby.push_str("\n[files]\n");
+    for pkg in package_files {
+        let _ = writeln!(sby, "{pkg}");
+    }
+    for stub in child_stub_files {
+        let _ = writeln!(sby, "{stub}");
+    }
+    sby.push_str("dut_formal.sv\n");
+    sby
+}
+
+// ---------------------------------------------------------------------------
+// 1. Dynamic Array / Bus Out-of-Bounds Synthesis (`VC-L4-DYNAMIC-OOB`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct ArrayBound {
+    lo: i64,
+    hi: i64,
+}
+
+impl ArrayBound {
+    fn min_idx(&self) -> i64 {
+        self.lo.min(self.hi)
+    }
+    fn max_idx(&self) -> i64 {
+        self.lo.max(self.hi)
+    }
+    fn depth(&self) -> u64 {
+        (self.max_idx() - self.min_idx() + 1).max(1) as u64
+    }
+}
+
+fn synth_dynamic_oob(
+    stripped: &str,
+    source_file: &str,
+    module_ir: Option<&ModuleIr>,
+    props: &mut Vec<SynthesizedProperty>,
+    seq: &mut usize,
+) {
+    let mut signal_widths: BTreeMap<String, u32> = BTreeMap::new();
+    if let Some(ir) = module_ir {
+        for p in &ir.ilm.ports {
+            signal_widths.insert(p.name.clone(), p.width);
+        }
+        for n in &ir.nets {
+            signal_widths.insert(n.name.clone(), n.width);
+        }
+    }
+
+    // Parse localparam integer values for resolving `[0:DEPTH-1]` declarations.
+    let mut int_params: BTreeMap<String, i64> = BTreeMap::new();
+    let mut array_bounds: BTreeMap<String, ArrayBound> = BTreeMap::new();
+
+    for line in stripped.lines() {
+        let t = line.trim();
+        if let Some(rest) =
+            strip_keyword_prefix(t, "localparam").or_else(|| strip_keyword_prefix(t, "parameter"))
+            && let Some((l, r)) = rest.split_once('=')
+        {
+            let name = l.split_whitespace().last().unwrap_or("").trim();
+            let rhs = r.split(';').next().unwrap_or("").trim();
+            if let Some(ident) = extract_single_ident(name)
+                && let Some(v) = eval_simple_int_expr(rhs, &int_params)
+            {
+                int_params.insert(ident.to_string(), v);
+            }
+        }
+
+        // Track unpacked array declarations: `logic [7:0] mem [0:5];` or `reg [31:0] arr [6];`
+        if let Some((arr_name, bound, packed_width)) = parse_array_or_vec_decl(t, &int_params) {
+            if let Some(b) = bound {
+                array_bounds.insert(arr_name.clone(), b);
+            }
+            if let Some(w) = packed_width {
+                signal_widths.entry(arr_name).or_insert(w);
+            }
+        }
+    }
+
+    // Also include packed vectors from `signal_widths` with non-power-of-two width or width > 1
+    // when indexed by a variable whose max representable value can exceed the bound.
+    let mut seen_checks: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for (line_idx, raw_line) in stripped.lines().enumerate() {
+        let line_no = (line_idx + 1) as u32;
+        let t = raw_line.trim();
+        // Skip declarations themselves.
+        if is_decl_line(t) {
+            continue;
+        }
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &t[start..i];
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'[' {
+                    if let Some((inside, next_pos)) = extract_bracket_slice(t, j) {
+                        i = next_pos;
+                        let idx_expr = inside.trim();
+                        // Ignore constant slices (`[3:0]`, `[2]`, `[i+:4]`).
+                        if idx_expr.is_empty()
+                            || idx_expr.contains(':')
+                            || eval_simple_int_expr(idx_expr, &int_params).is_some()
+                        {
+                            continue;
+                        }
+                        if let Some(bound) = array_bounds.get(ident) {
+                            let idx_can_overflow = match extract_single_ident(idx_expr)
+                                .and_then(|id| signal_widths.get(id).copied())
+                            {
+                                Some(w) if w < 31 => (1u64 << w) > bound.depth(),
+                                _ => true,
+                            };
+                            if idx_can_overflow
+                                && seen_checks.insert((ident.to_string(), idx_expr.to_string()))
+                            {
+                                let id = format!("vc_prop_oob_{}", *seq);
+                                *seq += 1;
+                                let expr = if bound.min_idx() == 0 {
+                                    format!("({idx_expr}) <= {}", bound.max_idx())
+                                } else {
+                                    format!(
+                                        "(({idx_expr}) >= {}) && (({idx_expr}) <= {})",
+                                        bound.min_idx(),
+                                        bound.max_idx()
+                                    )
+                                };
+                                props.push(SynthesizedProperty {
+                                    id,
+                                    kind: FormalPropertyKind::DynamicOob,
+                                    check_mode: PropertyCheckMode::SafetyAssert,
+                                    rule_id: FormalPropertyKind::DynamicOob
+                                        .rule_id()
+                                        .map(str::to_string),
+                                    expression: expr,
+                                    description: format!(
+                                        "Dynamic index '{idx_expr}' on array '{ident}[{}:{}]' must stay in bounds",
+                                        bound.lo, bound.hi
+                                    ),
+                                    signal: Some(ident.to_string()),
+                                    span: line_span(source_file, line_no),
+                                });
+                            }
+                        } else if let Some(&vec_w) = signal_widths.get(ident)
+                            && vec_w > 1
+                            && let Some(idx_w) = extract_single_ident(idx_expr)
+                                .and_then(|id| signal_widths.get(id).copied())
+                            && idx_w < 31
+                            && (1u64 << idx_w) > u64::from(vec_w)
+                            && seen_checks.insert((ident.to_string(), idx_expr.to_string()))
+                        {
+                            let id = format!("vc_prop_oob_{}", *seq);
+                            *seq += 1;
+                            props.push(SynthesizedProperty {
+                                id,
+                                kind: FormalPropertyKind::DynamicOob,
+                                check_mode: PropertyCheckMode::SafetyAssert,
+                                rule_id: FormalPropertyKind::DynamicOob
+                                    .rule_id()
+                                    .map(str::to_string),
+                                expression: format!("({idx_expr}) < {vec_w}"),
+                                description: format!(
+                                    "Dynamic bit index '{idx_expr}' (width {idx_w}) on vector '{ident}[{}:0]' may exceed bounds",
+                                    vec_w - 1
+                                ),
+                                signal: Some(ident.to_string()),
+                                span: line_span(source_file, line_no),
+                            });
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Division/Modulo by Zero & Arithmetic Overflow (`VC-L4-DIV-BY-ZERO`, `VC-L4-ARITH-OVERFLOW`)
+// ---------------------------------------------------------------------------
+
+fn synth_div_and_overflow(
+    stripped: &str,
+    source_file: &str,
+    module_ir: Option<&ModuleIr>,
+    enable_div: bool,
+    enable_overflow: bool,
+    props: &mut Vec<SynthesizedProperty>,
+    seq: &mut usize,
+) {
+    let mut widths: BTreeMap<String, u32> = BTreeMap::new();
+    if let Some(ir) = module_ir {
+        for p in &ir.ilm.ports {
+            widths.insert(p.name.clone(), p.width);
+        }
+        for n in &ir.nets {
+            widths.insert(n.name.clone(), n.width);
+        }
+    }
+
+    let mut seen_div: BTreeSet<String> = BTreeSet::new();
+    let mut seen_ovf: BTreeSet<(String, u32)> = BTreeSet::new();
+
+    for (line_idx, raw_line) in stripped.lines().enumerate() {
+        let line_no = (line_idx + 1) as u32;
+        let t = raw_line.trim();
+        if t.is_empty() || is_decl_line(t) {
+            continue;
+        }
+
+        if enable_div {
+            let bytes = t.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'/' || bytes[i] == b'%' {
+                    // Extract denominator operand expression right after `/` or `%`.
+                    let rhs_raw = t[i + 1..].trim_start();
+                    let denom = extract_primary_operand(rhs_raw);
+                    if !denom.is_empty()
+                        && eval_simple_int_expr(&denom, &BTreeMap::new()).is_none()
+                        && seen_div.insert(denom.clone())
+                    {
+                        let id = format!("vc_prop_div0_{}", *seq);
+                        *seq += 1;
+                        let op_name = if bytes[i] == b'/' {
+                            "Division"
+                        } else {
+                            "Modulo"
+                        };
+                        props.push(SynthesizedProperty {
+                            id,
+                            kind: FormalPropertyKind::DivByZero,
+                            check_mode: PropertyCheckMode::SafetyAssert,
+                            rule_id: FormalPropertyKind::DivByZero.rule_id().map(str::to_string),
+                            expression: format!("({denom}) != 0"),
+                            description: format!(
+                                "{op_name} denominator '{denom}' must never be zero"
+                            ),
+                            signal: extract_single_ident(&denom).map(str::to_string),
+                            span: line_span(source_file, line_no),
+                        });
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        if enable_overflow {
+            // Detect assignments `lhs = a + b;` or `lhs = a * b;` where both operands are dynamic
+            // signals (excluding simple free-running `x <= x + 1` counters) and LHS has no carry bit.
+            let assign_split = t.strip_prefix("assign").map(str::trim_start).unwrap_or(t);
+            let pair = if let Some((l, r)) = assign_split.split_once("<=") {
+                Some((l.trim(), r.split(';').next().unwrap_or("").trim()))
+            } else {
+                split_single_eq(assign_split)
+                    .map(|(l, r)| (l.trim(), r.split(';').next().unwrap_or("").trim()))
+            };
+
+            if let Some((lhs_raw, rhs_raw)) = pair
+                && let Some(lhs) = extract_single_ident(lhs_raw)
+                && let Some((op, left_op, right_op)) = parse_simple_binop(rhs_raw)
+                && matches!(op, '+' | '*')
+            {
+                let left_id = extract_single_ident(left_op);
+                let right_id = extract_single_ident(right_op);
+                // Skip trivial self-increment counters (`cnt <= cnt + 1`) to avoid false noise.
+                let is_self_inc = left_id == Some(lhs) && right_id.is_none();
+                if !is_self_inc && let (Some(a), Some(b)) = (left_id, right_id) {
+                    let wa = widths.get(a).copied();
+                    let wb = widths.get(b).copied();
+                    let wl = widths.get(lhs).copied();
+                    let can_overflow = match (wl, wa, wb) {
+                        (Some(wl), Some(wa), Some(wb)) => {
+                            if op == '+' {
+                                wl <= wa.max(wb) && wl > 1
+                            } else {
+                                wl < wa.saturating_add(wb) && wl > 1
+                            }
+                        }
+                        _ => false,
+                    };
+                    if can_overflow && seen_ovf.insert((lhs.to_string(), line_no)) {
+                        let wl_val = wl.unwrap_or(8);
+                        let id = format!("vc_prop_ovf_{}", *seq);
+                        *seq += 1;
+                        let expr = if op == '+' {
+                            format!("({{1'b0, {a}}} + {{1'b0, {b}}}) < (1 << {wl_val})")
+                        } else {
+                            format!(
+                                "({{{wl_val}'d0, {a}}} * {{{wl_val}'d0, {b}}}) < (1 << {wl_val})"
+                            )
+                        };
+                        props.push(SynthesizedProperty {
+                            id,
+                            kind: FormalPropertyKind::ArithOverflow,
+                            check_mode: PropertyCheckMode::SafetyAssert,
+                            rule_id: FormalPropertyKind::ArithOverflow
+                                .rule_id()
+                                .map(str::to_string),
+                            expression: expr,
+                            description: format!(
+                                "Arithmetic expression '{a} {op} {b}' assigned to {wl_val}-bit target '{lhs}' may overflow"
+                            ),
+                            signal: Some(lhs.to_string()),
+                            span: line_span(source_file, line_no),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `unique` / `priority` / `full_case` / `parallel_case` (`VC-L4-CASE-FULL-PARALLEL`)
+// ---------------------------------------------------------------------------
+
+fn synth_case_full_parallel(
+    raw_source: &str,
+    stripped: &str,
+    source_file: &str,
+    props: &mut Vec<SynthesizedProperty>,
+    seq: &mut usize,
+) {
+    let raw_lines: Vec<&str> = raw_source.lines().collect();
+    let stripped_lines: Vec<&str> = stripped.lines().collect();
+    let mut i = 0;
+
+    while i < stripped_lines.len() {
+        let t = stripped_lines[i].trim();
+        let raw_line = raw_lines.get(i).copied().unwrap_or("");
+        let raw_lower = raw_line.to_ascii_lowercase();
+
+        let is_unique = strip_keyword_prefix(t, "unique").is_some();
+        let is_unique0 = strip_keyword_prefix(t, "unique0").is_some();
+        let is_priority = strip_keyword_prefix(t, "priority").is_some();
+        let has_full_pragma = raw_lower.contains("full_case");
+        let has_parallel_pragma = raw_lower.contains("parallel_case");
+
+        if (is_unique || is_unique0 || is_priority || has_full_pragma || has_parallel_pragma)
+            && let Some(sel_expr) = extract_case_header_expr(t)
+        {
+            let case_line = (i + 1) as u32;
+            let mut item_exprs: Vec<String> = Vec::new();
+            let mut has_default = false;
+            let mut begin_depth = 0i32;
+            let mut nested_cases = 0i32;
+            let mut j = i + 1;
+
+            while j < stripped_lines.len() {
+                let l = stripped_lines[j].trim();
+                if find_whole_word(l, "endcase").is_some() {
+                    if nested_cases == 0 {
+                        break;
+                    }
+                    nested_cases -= 1;
+                } else if extract_case_header_expr(l).is_some() {
+                    nested_cases += 1;
+                }
+
+                if nested_cases == 0
+                    && begin_depth == 0
+                    && let Some(colon) = find_top_level_colon(l)
+                {
+                    let lhs = l[..colon].trim();
+                    if !lhs.is_empty() && !lhs.contains('=') && !lhs.contains(';') {
+                        for item in lhs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if item == "default" {
+                                has_default = true;
+                            } else {
+                                item_exprs.push(item.to_string());
+                            }
+                        }
+                    }
+                    let rest = &l[colon + 1..];
+                    begin_depth += count_kw(rest, "begin") - count_kw(rest, "end");
+                } else {
+                    begin_depth += count_kw(l, "begin") - count_kw(l, "end");
+                }
+                if begin_depth < 0 {
+                    begin_depth = 0;
+                }
+                j += 1;
+            }
+
+            let need_full = (is_unique || is_priority || has_full_pragma) && !has_default;
+            let need_parallel = is_unique || is_unique0 || has_parallel_pragma;
+
+            if need_full && !item_exprs.is_empty() {
+                let terms: Vec<String> = item_exprs
+                    .iter()
+                    .map(|it| format!("(({sel_expr}) == ({it}))"))
+                    .collect();
+                let id = format!("vc_prop_case_full_{}", *seq);
+                *seq += 1;
+                props.push(SynthesizedProperty {
+                    id,
+                    kind: FormalPropertyKind::CaseFullParallel,
+                    check_mode: PropertyCheckMode::SafetyAssert,
+                    rule_id: FormalPropertyKind::CaseFullParallel
+                        .rule_id()
+                        .map(str::to_string),
+                    expression: terms.join(" || "),
+                    description: format!(
+                        "Case on '{sel_expr}' (unique/priority/full_case) must match at least one branch"
+                    ),
+                    signal: extract_single_ident(&sel_expr).map(str::to_string),
+                    span: line_span(source_file, case_line),
+                });
+            }
+
+            if need_parallel && item_exprs.len() >= 2 {
+                let mut overlap_terms = Vec::new();
+                for a in 0..item_exprs.len() {
+                    for b in (a + 1)..item_exprs.len() {
+                        overlap_terms.push(format!(
+                            "((({sel_expr}) == ({})) && (({sel_expr}) == ({})))",
+                            item_exprs[a], item_exprs[b]
+                        ));
+                    }
+                }
+                if !overlap_terms.is_empty() {
+                    let id = format!("vc_prop_case_par_{}", *seq);
+                    *seq += 1;
+                    props.push(SynthesizedProperty {
+                        id,
+                        kind: FormalPropertyKind::CaseFullParallel,
+                        check_mode: PropertyCheckMode::SafetyAssert,
+                        rule_id: FormalPropertyKind::CaseFullParallel
+                            .rule_id()
+                            .map(str::to_string),
+                        expression: format!("!({})", overlap_terms.join(" || ")),
+                        description: format!(
+                            "Case on '{sel_expr}' (unique/parallel_case) must not match multiple branches simultaneously"
+                        ),
+                        signal: extract_single_ident(&sel_expr).map(str::to_string),
+                        span: line_span(source_file, case_line),
+                    });
+                }
+            }
+
+            i = j;
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Tri-State Bus Contention (`VC-L4-TRISTATE-CONTENTION`)
+// ---------------------------------------------------------------------------
+
+fn synth_tristate_contention(
+    stripped: &str,
+    source_file: &str,
+    props: &mut Vec<SynthesizedProperty>,
+    seq: &mut usize,
+) {
+    // Map bus net name -> Vec<(enable_expr, line_no)>
+    let mut drivers: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+
+    for (line_idx, raw_line) in stripped.lines().enumerate() {
+        let line_no = (line_idx + 1) as u32;
+        let t = raw_line.trim();
+        let Some(rest) = strip_keyword_prefix(t, "assign") else {
+            continue;
+        };
+        let stmt = rest.split(';').next().unwrap_or("").trim();
+        let Some((lhs_raw, rhs_raw)) = split_single_eq(stmt) else {
+            continue;
+        };
+        let Some(lhs) = extract_single_ident(lhs_raw.trim()) else {
+            continue;
+        };
+        let Some((cond, t_branch, f_branch)) = split_ternary(rhs_raw.trim()) else {
+            continue;
+        };
+        let t_is_z = is_high_z_literal(t_branch);
+        let f_is_z = is_high_z_literal(f_branch);
+        if f_is_z && !t_is_z {
+            drivers
+                .entry(lhs.to_string())
+                .or_default()
+                .push((cond.trim().to_string(), line_no));
+        } else if t_is_z && !f_is_z {
+            drivers
+                .entry(lhs.to_string())
+                .or_default()
+                .push((format!("!({})", cond.trim()), line_no));
+        }
+    }
+
+    for (bus_name, enables) in drivers {
+        if enables.len() < 2 {
+            continue;
+        }
+        let first_line = enables[0].1;
+        let mut conflicts = Vec::new();
+        for i in 0..enables.len() {
+            for j in (i + 1)..enables.len() {
+                conflicts.push(format!("(({}) && ({}))", enables[i].0, enables[j].0));
+            }
+        }
+        let id = format!("vc_prop_tri_{}", *seq);
+        *seq += 1;
+        props.push(SynthesizedProperty {
+            id,
+            kind: FormalPropertyKind::TristateContention,
+            check_mode: PropertyCheckMode::SafetyAssert,
+            rule_id: FormalPropertyKind::TristateContention
+                .rule_id()
+                .map(str::to_string),
+            expression: format!("!({})", conflicts.join(" || ")),
+            description: format!(
+                "Tri-state bus '{bus_name}' has {} drivers; enables must be mutually exclusive",
+                enables.len()
+            ),
+            signal: Some(bus_name),
+            span: line_span(source_file, first_line),
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Unreachable Branch Dead Code (`VC-L4-DEAD-BRANCH`)
+// ---------------------------------------------------------------------------
+
+fn synth_dead_branches(
+    stripped: &str,
+    source_file: &str,
+    props: &mut Vec<SynthesizedProperty>,
+    seq: &mut usize,
+) {
+    let mut seen_conds: BTreeSet<String> = BTreeSet::new();
+    let mut active_if_chain: Vec<String> = Vec::new();
+
+    for (line_idx, raw_line) in stripped.lines().enumerate() {
+        let line_no = (line_idx + 1) as u32;
+        let t = raw_line.trim();
+        if t.is_empty() {
+            continue;
+        }
+
+        // Skip reset guards (`if (!rst_n)` / `if (rst)`) as trivial standard boilerplate.
+        if let Some(cond) = extract_if_condition(t) {
+            let cond_lower = cond.to_ascii_lowercase();
+            let is_reset_guard = cond_lower.contains("rst") || cond_lower.contains("reset");
+
+            let is_else_if = t.starts_with("else");
+            if !is_else_if {
+                active_if_chain.clear();
+            }
+
+            if !is_reset_guard {
+                let effective_expr = if is_else_if && !active_if_chain.is_empty() {
+                    let prev_neg: Vec<String> =
+                        active_if_chain.iter().map(|c| format!("!({c})")).collect();
+                    format!("({}) && ({cond})", prev_neg.join(" && "))
+                } else {
+                    cond.clone()
+                };
+
+                if seen_conds.insert(effective_expr.clone()) {
+                    let id = format!("vc_prop_dead_{}", *seq);
+                    *seq += 1;
+                    props.push(SynthesizedProperty {
+                        id,
+                        kind: FormalPropertyKind::DeadBranch,
+                        check_mode: PropertyCheckMode::ReachabilityCover,
+                        rule_id: FormalPropertyKind::DeadBranch.rule_id().map(str::to_string),
+                        expression: effective_expr,
+                        description: format!("Branch condition 'if ({cond})' should be reachable"),
+                        signal: extract_identifiers(&cond).first().map(|s| (*s).to_string()),
+                        span: line_span(source_file, line_no),
+                    });
+                }
+            }
+
+            active_if_chain.push(cond);
+        } else if t.starts_with("endmodule") || t.starts_with("always") {
+            active_if_chain.clear();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. FSM Reachability & Deadlock Properties (`VC-L4-FSM-UNREACHABLE`, `VC-L4-FSM-DEADLOCK`)
+// ---------------------------------------------------------------------------
+
+fn synth_fsm_properties(
+    _module_name: &str,
+    fsms: &[FsmDescriptor],
+    props: &mut Vec<SynthesizedProperty>,
+    seq: &mut usize,
+) {
+    for fsm in fsms {
+        let reg = &fsm.state_reg;
+        for st in &fsm.states {
+            if fsm.reset_state.as_deref() != Some(st.name.as_str()) {
+                let id = format!("vc_prop_fsm_reach_{}", *seq);
+                *seq += 1;
+                props.push(SynthesizedProperty {
+                    id,
+                    kind: FormalPropertyKind::FsmUnreachableState,
+                    check_mode: PropertyCheckMode::ReachabilityCover,
+                    rule_id: FormalPropertyKind::FsmUnreachableState
+                        .rule_id()
+                        .map(str::to_string),
+                    expression: format!("({reg}) == ({})", st.name),
+                    description: format!(
+                        "FSM '{reg}' state '{}' must be reachable from reset",
+                        st.name
+                    ),
+                    signal: Some(reg.clone()),
+                    span: st.span.clone(),
+                });
+            }
+
+            // Deadlock check: if `next_state_var` exists, verify that from state `st`,
+            // `next_state != st` is reachable; otherwise verify `state != st` after entering `st`.
+            if let Some(nxt) = &fsm.next_state_var {
+                let id = format!("vc_prop_fsm_exit_{}", *seq);
+                *seq += 1;
+                props.push(SynthesizedProperty {
+                    id,
+                    kind: FormalPropertyKind::FsmDeadlockState,
+                    check_mode: PropertyCheckMode::ReachabilityCover,
+                    rule_id: FormalPropertyKind::FsmDeadlockState
+                        .rule_id()
+                        .map(str::to_string),
+                    expression: format!("(({reg}) == ({})) && (({nxt}) != ({}))", st.name, st.name),
+                    description: format!(
+                        "FSM '{reg}' state '{}' must have a reachable exit transition (non-deadlock)",
+                        st.name
+                    ),
+                    signal: Some(reg.clone()),
+                    span: st.span.clone(),
+                });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight parsing helpers
+// ---------------------------------------------------------------------------
+
+fn is_decl_line(t: &str) -> bool {
+    [
+        "input",
+        "output",
+        "inout",
+        "wire",
+        "reg",
+        "logic",
+        "bit",
+        "int",
+        "integer",
+        "localparam",
+        "parameter",
+        "typedef",
+        "module",
+    ]
+    .iter()
+    .any(|kw| strip_keyword_prefix(t, kw).is_some())
+}
+
+fn parse_array_or_vec_decl(
+    line: &str,
+    params: &BTreeMap<String, i64>,
+) -> Option<(String, Option<ArrayBound>, Option<u32>)> {
+    let mut rest = line.trim();
+    // Consume leading direction/type keywords.
+    let mut saw_type = false;
+    loop {
+        let mut matched = false;
+        for kw in [
+            "input", "output", "inout", "wire", "reg", "logic", "bit", "signed", "unsigned",
+        ] {
+            if let Some(r) = strip_keyword_prefix(rest, kw) {
+                rest = r.trim_start();
+                saw_type = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    if !saw_type {
+        return None;
+    }
+
+    // Optional packed range `[hi:lo]` before signal name.
+    let mut packed_width: Option<u32> = None;
+    if rest.starts_with('[')
+        && let Some((inside, next_pos)) = extract_bracket_slice(rest, 0)
+    {
+        if let Some((a, b)) = parse_range_bounds(inside, params) {
+            packed_width = Some(((a - b).abs() + 1) as u32);
+        }
+        rest = rest[next_pos..].trim_start();
+    }
+
+    // Signal identifier.
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut i = 0;
+    while i < bytes.len() && is_ident_char(bytes[i]) {
+        i += 1;
+    }
+    let name = rest[..i].to_string();
+    let after_name = rest[i..].trim_start();
+
+    // Optional unpacked array range `[0:DEPTH-1]` or `[DEPTH]` after signal name.
+    let mut unpacked: Option<ArrayBound> = None;
+    if after_name.starts_with('[')
+        && let Some((inside, _)) = extract_bracket_slice(after_name, 0)
+    {
+        if let Some((lo, hi)) = parse_range_bounds(inside, params) {
+            unpacked = Some(ArrayBound { lo, hi });
+        } else if let Some(size) = eval_simple_int_expr(inside, params)
+            && size > 0
+        {
+            unpacked = Some(ArrayBound {
+                lo: 0,
+                hi: size - 1,
+            });
+        }
+    }
+
+    Some((name, unpacked, packed_width))
+}
+
+fn parse_range_bounds(inside: &str, params: &BTreeMap<String, i64>) -> Option<(i64, i64)> {
+    let (l, r) = inside.split_once(':')?;
+    let a = eval_simple_int_expr(l.trim(), params)?;
+    let b = eval_simple_int_expr(r.trim(), params)?;
+    Some((a, b))
+}
+
+fn eval_simple_int_expr(expr: &str, params: &BTreeMap<String, i64>) -> Option<i64> {
+    let t = expr
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = t.parse::<i64>() {
+        return Some(v);
+    }
+    if let Some(v) = parse_sv_int_literal(t) {
+        return Some(v);
+    }
+    if let Some(&v) = params.get(t) {
+        return Some(v);
+    }
+    if let Some(pos) = t.rfind('-')
+        && pos > 0
+    {
+        let l = eval_simple_int_expr(&t[..pos], params)?;
+        let r = eval_simple_int_expr(&t[pos + 1..], params)?;
+        return Some(l - r);
+    }
+    if let Some(pos) = t.rfind('+')
+        && pos > 0
+    {
+        let l = eval_simple_int_expr(&t[..pos], params)?;
+        let r = eval_simple_int_expr(&t[pos + 1..], params)?;
+        return Some(l + r);
+    }
+    None
+}
+
+fn parse_sv_int_literal(s: &str) -> Option<i64> {
+    let (_, rest) = s.split_once('\'')?;
+    let clean: String = rest.chars().filter(|&c| c != '_').collect();
+    let lower = clean.to_ascii_lowercase();
+    let (radix, digits) = if let Some(d) = lower.strip_prefix('d') {
+        (10, d)
+    } else if let Some(d) = lower.strip_prefix('h') {
+        (16, d)
+    } else if let Some(d) = lower.strip_prefix('b') {
+        (2, d)
+    } else {
+        let d = lower.strip_prefix('o')?;
+        (8, d)
+    };
+    i64::from_str_radix(digits, radix).ok()
+}
+
+fn extract_bracket_slice(s: &str, open_idx: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx).copied() != Some(b'[') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[open_idx + 1..idx], idx + 1));
+            }
+        }
+    }
+    None
+}
+
+fn extract_primary_operand(s: &str) -> String {
+    let t = s.trim_start();
+    if t.starts_with('(')
+        && let Some((inside, _)) = extract_balanced_parens(t)
+    {
+        return inside.trim().to_string();
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len()
+        && (is_ident_char(bytes[i]) || matches!(bytes[i], b'.' | b'[' | b']' | b'\''))
+    {
+        i += 1;
+    }
+    t[..i].trim().to_string()
+}
+
+fn split_single_eq(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'=' {
+            let prev = if i > 0 { bytes[i - 1] } else { 0 };
+            let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+            if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                return Some((&s[..i], &s[i + 1..]));
+            }
+        }
+    }
+    None
+}
+
+fn parse_simple_binop(rhs: &str) -> Option<(char, &str, &str)> {
+    let bytes = rhs.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'+' | b'*' if paren == 0 && bracket == 0 && i > 0 => {
+                let left = rhs[..i].trim();
+                let right = rhs[i + 1..].trim();
+                if !left.is_empty() && !right.is_empty() {
+                    return Some((b as char, left, right));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_ternary(s: &str) -> Option<(&str, &str, &str)> {
+    let bytes = s.as_bytes();
+    let mut paren = 0i32;
+    let mut q_pos = None;
+    let mut c_pos = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'?' if paren == 0 && q_pos.is_none() => q_pos = Some(i),
+            b':' if paren == 0 && q_pos.is_some() => {
+                c_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let q = q_pos?;
+    let c = c_pos?;
+    Some((&s[..q], &s[q + 1..c], &s[c + 1..]))
+}
+
+fn is_high_z_literal(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase().replace('_', "");
+    lower == "'z"
+        || lower == "'bz"
+        || (lower.contains("'b")
+            && lower.ends_with('z')
+            && !lower.contains('0')
+            && !lower.contains('1'))
+        || (lower.contains("'h") && lower.ends_with('z'))
+        || (lower.contains("'z")
+            && lower
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '\'' || c == 'z'))
+}
+
+fn find_top_level_colon(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut saw_q = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'?' if paren == 0 && bracket == 0 => saw_q = true,
+            b':' if paren == 0 && bracket == 0 && !saw_q => {
+                let prev_c = i > 0 && bytes[i - 1] == b':';
+                let next_c = i + 1 < bytes.len() && bytes[i + 1] == b':';
+                if !prev_c && !next_c {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn count_kw(haystack: &str, kw: &str) -> i32 {
+    let mut count = 0;
+    let mut start = 0;
+    let bytes = haystack.as_bytes();
+    while let Some(rel) = haystack[start..].find(kw) {
+        let pos = start + rel;
+        let end = pos + kw.len();
+        let l_ok = pos == 0 || !is_ident_char(bytes[pos - 1]);
+        let r_ok = end >= bytes.len() || !is_ident_char(bytes[end]);
+        if l_ok && r_ok {
+            count += 1;
+        }
+        start = pos + 1;
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthesizes_all_five_functional_property_classes() {
+        let sv = r#"
+module formal_all (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic [3:0] idx,
+    input  logic [7:0] num,
+    input  logic [7:0] den,
+    input  logic [1:0] sel,
+    input  logic       en1,
+    input  logic       en2,
+    input  logic [7:0] d1,
+    input  logic [7:0] d2,
+    output logic [7:0] mem_out,
+    output logic [7:0] quot,
+    output logic [7:0] mux_out,
+    output wire  [7:0] tri_bus
+);
+    logic [7:0] mem [0:5];
+    assign mem_out = mem[idx];
+    assign quot = num / den;
+
+    always_comb begin
+        mux_out = 8'd0;
+        unique case (sel)
+            2'b00: mux_out = 8'd1;
+            2'b01: mux_out = 8'd2;
+            2'b10: mux_out = 8'd3;
+        endcase
+        if (sel == 2'b11 && sel == 2'b00) begin
+            mux_out = 8'hFF;
+        end
+    end
+
+    assign tri_bus = en1 ? d1 : 8'bz;
+    assign tri_bus = en2 ? d2 : 8'bz;
+endmodule
+"#;
+        let props = synthesize_properties(
+            "formal_all",
+            "formal_all.sv",
+            sv,
+            None,
+            &[],
+            &FormalCheckSelection::default(),
+        );
+        let kinds: BTreeSet<FormalPropertyKind> = props.iter().map(|p| p.kind).collect();
+        assert!(
+            kinds.contains(&FormalPropertyKind::DynamicOob),
+            "missing OOB"
+        );
+        assert!(
+            kinds.contains(&FormalPropertyKind::DivByZero),
+            "missing DivByZero"
+        );
+        assert!(
+            kinds.contains(&FormalPropertyKind::CaseFullParallel),
+            "missing CaseFullParallel"
+        );
+        assert!(
+            kinds.contains(&FormalPropertyKind::TristateContention),
+            "missing TristateContention"
+        );
+        assert!(
+            kinds.contains(&FormalPropertyKind::DeadBranch),
+            "missing DeadBranch"
+        );
+
+        let bundle = build_formal_harness(
+            "formal_all",
+            sv,
+            None,
+            None,
+            &props,
+            &[],
+            &[],
+            FormalFrontendKind::YosysBuiltin,
+            Some(FormalSolverKind::RIc3),
+            &FormalConfig::default(),
+        );
+        assert!(bundle.instrumented_sv.contains("`ifdef FORMAL"));
+        assert!(bundle.instrumented_sv.contains("assume (!(rst_n))"));
+        assert!(bundle.instrumented_sv.contains("vc_prop_oob_"));
+        assert!(bundle.yosys_script.contains("write_btor -s model.btor2"));
+    }
+}

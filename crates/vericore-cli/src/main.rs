@@ -15,6 +15,10 @@ use std::time::Instant;
 use vericore_db::{
     BridgeMetrics, ColdBuildReport, DbConfig, EditTier, ParsedFilelist, VeriCoreDb, parse_filelist,
 };
+use vericore_formal::{
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_MEM_MB, DEFAULT_TIMEOUT_SEC, FormalConfig, FormalEngine,
+    FormalModuleRequest, StaticFindingCandidate,
+};
 use vericore_graph::{DesignGraph, GraphBuildOptions};
 use vericore_ir::{DiagSeverity, HierPath};
 use vericore_libdb::{LibDb, LibDbStats};
@@ -77,6 +81,34 @@ struct DaemonOptions {
     jobs: usize,
     allow_blackbox: bool,
     formatter_bin: Option<PathBuf>,
+    yosys_bin: Option<PathBuf>,
+    formal_solver_bin: Option<PathBuf>,
+    formal_max_depth: u32,
+    formal_timeout_sec: u64,
+    formal_max_mem_mb: u64,
+    formal_vcd_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FormalOptions {
+    filelist: PathBuf,
+    module: String,
+    cache_dir: Option<PathBuf>,
+    lib_files: Vec<PathBuf>,
+    lib_dirs: Vec<PathBuf>,
+    libdb_files: Vec<PathBuf>,
+    sgdc_files: Vec<PathBuf>,
+    jobs: usize,
+    yosys_bin: Option<PathBuf>,
+    solver_bin: Option<PathBuf>,
+    max_depth: u32,
+    timeout_sec: u64,
+    max_mem_mb: u64,
+    vcd_dir: Option<PathBuf>,
+    refute_comb_loops: bool,
+    json_out: Option<PathBuf>,
+    sarif_out: Option<PathBuf>,
+    fail_on_finding: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -130,6 +162,7 @@ enum Command {
     LibdbCompile(LibdbCompileOptions),
     RuleList(RuleListFormat),
     BaselineDiff(BaselineDiffOptions),
+    Formal(FormalOptions),
     BenchM0 {
         fixture: PathBuf,
         iterations: usize,
@@ -211,19 +244,23 @@ struct BenchM0JsonReport {
 
 fn print_usage() {
     println!(
-        "vericore-cli - CI-VeriCore headless RTL Lint (L1/L2/L3), LSP 3.17 & incremental DB CLI\n\n\
+        "vericore-cli - CI-VeriCore headless RTL Lint (L1/L2/L3/L4), LSP 3.17 & incremental DB CLI\n\n\
          USAGE:\n\
          \x20 vericore-cli ci-run --filelist <chip.f> [--lib <a.lib>...] [--lib-dir <dir>...] [--libdb <tech.libdb>...]\n\
          \x20                     [--sgdc <chip.sgdc>...] [--top <mod>...] [--jobs <N>] [--allow-blackbox]\n\
          \x20                     [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>]\n\
          \x20                     [--sarif-out <out.sarif.json>] [--json-out <out.json>] [--summary-md <out.md>] [--fail-on-warning]\n\
          \x20 vericore-cli check  --filelist <filelist.f> [same options as ci-run]\n\
+         \x20 vericore-cli formal --filelist <chip.f> --module <mod> [--sgdc <chip.sgdc>...] [--lib ...] [--libdb ...]\n\
+         \x20                     [--yosys <bin>] [--solver <bin>] [--max-depth <N>] [--timeout <S>] [--max-mem-mb <MB>]\n\
+         \x20                     [--vcd-dir <dir>] [--refute-comb-loops] [--json-out <out.json>] [--sarif-out <out.sarif.json>] [--fail-on-finding]\n\
          \x20 vericore-cli libdb-compile [--lib <a.lib>...] [--lib-dir <dir>...] --out <tech.libdb>\n\
          \x20 vericore-cli baseline-diff --vericore-json <vc.json> --baseline <report.rpt|sarif|csv> [--line-window <N>]\n\
          \x20                            [--markdown-out <diff.md>] [--json-out <diff.json>]\n\
          \x20 vericore-cli rule-list [--format text|json|markdown]\n\
          \x20 vericore-cli daemon [--stdio | --tcp <addr> | --socket <path>] [--filelist <chip.f>] [--lib ...] [--libdb ...] [--sgdc ...]\n\
-         \x20                     [--top <mod>...] [--jobs <N>] [--allow-blackbox] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>] [--formatter <bin>]\n\
+         \x20                     [--top <mod>...] [--jobs <N>] [--allow-blackbox] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>]\n\
+         \x20                     [--formatter <bin>] [--yosys <bin>] [--formal-solver <bin>]\n\
          \x20 vericore-cli lsp    [same workspace options as daemon, over stdio]\n\
          \x20 vericore-cli waiver-audit --filelist <chip.f> --waivers <.vcw.toml> [--lib ...] [--libdb ...] [--sgdc ...] [--promote-prefix <p>] [--out <path>] [--json-out <path>] [--fail-on-stale]\n\
          \x20 vericore-cli bench-m0 --fixture <dir> [--iterations <n>] --json-out <path>"
@@ -338,6 +375,12 @@ where
     let mut jobs: usize = 0;
     let mut allow_blackbox = false;
     let mut formatter_bin: Option<PathBuf> = None;
+    let mut yosys_bin: Option<PathBuf> = None;
+    let mut formal_solver_bin: Option<PathBuf> = None;
+    let mut formal_max_depth = DEFAULT_MAX_DEPTH;
+    let mut formal_timeout_sec = DEFAULT_TIMEOUT_SEC;
+    let mut formal_max_mem_mb = DEFAULT_MAX_MEM_MB;
+    let mut formal_vcd_dir: Option<PathBuf> = None;
 
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -391,6 +434,34 @@ where
             "--formatter" => {
                 formatter_bin = Some(PathBuf::from(next_flag_value(&mut it, "--formatter")?));
             }
+            "--yosys" => {
+                yosys_bin = Some(PathBuf::from(next_flag_value(&mut it, "--yosys")?));
+            }
+            "--formal-solver" => {
+                formal_solver_bin =
+                    Some(PathBuf::from(next_flag_value(&mut it, "--formal-solver")?));
+            }
+            "--formal-depth" => {
+                let raw = next_flag_value(&mut it, "--formal-depth")?;
+                formal_max_depth = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --formal-depth '{raw}': {e}"))?;
+            }
+            "--formal-timeout" => {
+                let raw = next_flag_value(&mut it, "--formal-timeout")?;
+                formal_timeout_sec = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --formal-timeout '{raw}': {e}"))?;
+            }
+            "--formal-mem-mb" => {
+                let raw = next_flag_value(&mut it, "--formal-mem-mb")?;
+                formal_max_mem_mb = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --formal-mem-mb '{raw}': {e}"))?;
+            }
+            "--formal-vcd-dir" => {
+                formal_vcd_dir = Some(PathBuf::from(next_flag_value(&mut it, "--formal-vcd-dir")?));
+            }
             "-h" | "--help" => return Ok(Command::Help),
             other => {
                 let name = if force_stdio { "lsp" } else { "daemon" };
@@ -413,6 +484,113 @@ where
         jobs,
         allow_blackbox,
         formatter_bin,
+        yosys_bin,
+        formal_solver_bin,
+        formal_max_depth,
+        formal_timeout_sec,
+        formal_max_mem_mb,
+        formal_vcd_dir,
+    }))
+}
+
+fn parse_formal_args<I>(mut it: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut filelist: Option<PathBuf> = None;
+    let mut module: Option<String> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut lib_files: Vec<PathBuf> = Vec::new();
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    let mut libdb_files: Vec<PathBuf> = Vec::new();
+    let mut sgdc_files: Vec<PathBuf> = Vec::new();
+    let mut jobs: usize = 0;
+    let mut yosys_bin: Option<PathBuf> = None;
+    let mut solver_bin: Option<PathBuf> = None;
+    let mut max_depth = DEFAULT_MAX_DEPTH;
+    let mut timeout_sec = DEFAULT_TIMEOUT_SEC;
+    let mut max_mem_mb = DEFAULT_MAX_MEM_MB;
+    let mut vcd_dir: Option<PathBuf> = None;
+    let mut refute_comb_loops = false;
+    let mut json_out: Option<PathBuf> = None;
+    let mut sarif_out: Option<PathBuf> = None;
+    let mut fail_on_finding = false;
+
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--filelist" => filelist = Some(PathBuf::from(next_flag_value(&mut it, "--filelist")?)),
+            "--module" | "-m" => module = Some(next_flag_value(&mut it, &flag)?),
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_flag_value(&mut it, "--cache-dir")?));
+            }
+            "--lib" => lib_files.push(PathBuf::from(next_flag_value(&mut it, "--lib")?)),
+            "--lib-dir" => lib_dirs.push(PathBuf::from(next_flag_value(&mut it, "--lib-dir")?)),
+            "--libdb" => libdb_files.push(PathBuf::from(next_flag_value(&mut it, "--libdb")?)),
+            "--sgdc" | "--sdc" => {
+                sgdc_files.push(PathBuf::from(next_flag_value(&mut it, &flag)?));
+            }
+            "--jobs" | "-j" => {
+                let raw = next_flag_value(&mut it, &flag)?;
+                jobs = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --jobs '{raw}': {e}"))?;
+            }
+            "--yosys" => yosys_bin = Some(PathBuf::from(next_flag_value(&mut it, "--yosys")?)),
+            "--solver" | "--formal-solver" => {
+                solver_bin = Some(PathBuf::from(next_flag_value(&mut it, &flag)?));
+            }
+            "--max-depth" | "--depth" => {
+                let raw = next_flag_value(&mut it, &flag)?;
+                max_depth = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid {flag} '{raw}': {e}"))?;
+            }
+            "--timeout" => {
+                let raw = next_flag_value(&mut it, "--timeout")?;
+                timeout_sec = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --timeout '{raw}': {e}"))?;
+            }
+            "--max-mem-mb" => {
+                let raw = next_flag_value(&mut it, "--max-mem-mb")?;
+                max_mem_mb = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --max-mem-mb '{raw}': {e}"))?;
+            }
+            "--vcd-dir" => vcd_dir = Some(PathBuf::from(next_flag_value(&mut it, "--vcd-dir")?)),
+            "--refute-comb-loops" => refute_comb_loops = true,
+            "--json-out" => json_out = Some(PathBuf::from(next_flag_value(&mut it, "--json-out")?)),
+            "--sarif-out" => {
+                sarif_out = Some(PathBuf::from(next_flag_value(&mut it, "--sarif-out")?));
+            }
+            "--fail-on-finding" => fail_on_finding = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => return Err(format!("unknown flag for formal: {other}")),
+        }
+    }
+
+    let filelist = filelist.ok_or_else(|| "formal requires --filelist <path>".to_string())?;
+    let module = module.ok_or_else(|| "formal requires --module <name>".to_string())?;
+
+    Ok(Command::Formal(FormalOptions {
+        filelist,
+        module,
+        cache_dir,
+        lib_files,
+        lib_dirs,
+        libdb_files,
+        sgdc_files,
+        jobs,
+        yosys_bin,
+        solver_bin,
+        max_depth,
+        timeout_sec,
+        max_mem_mb,
+        vcd_dir,
+        refute_comb_loops,
+        json_out,
+        sarif_out,
+        fail_on_finding,
     }))
 }
 
@@ -624,6 +802,7 @@ where
         "libdb-compile" => parse_libdb_compile_args(it),
         "rule-list" => parse_rule_list_args(it),
         "baseline-diff" => parse_baseline_diff_args(it),
+        "formal" => parse_formal_args(it),
         "bench-m0" => {
             let mut fixture: Option<PathBuf> = None;
             let mut iterations: usize = 25;
@@ -1132,6 +1311,15 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
             explicit_bin: opts.formatter_bin,
             ..FormatterConfig::default()
         },
+        formal: FormalConfig {
+            explicit_yosys: opts.yosys_bin,
+            explicit_solver: opts.formal_solver_bin,
+            max_depth: opts.formal_max_depth,
+            timeout_sec: opts.formal_timeout_sec,
+            max_mem_mb: opts.formal_max_mem_mb,
+            artifact_dir: opts.formal_vcd_dir,
+            ..FormalConfig::default()
+        },
         ..ServerConfig::default()
     };
 
@@ -1143,7 +1331,8 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         cfg.root_dir = Some(root_dir.clone());
-        cfg.formatter.workspace_root = Some(root_dir);
+        cfg.formatter.workspace_root = Some(root_dir.clone());
+        cfg.formal.workspace_root = Some(root_dir);
     }
 
     match opts.transport {
@@ -1357,6 +1546,164 @@ fn run_baseline_diff_cmd(opts: BaselineDiffOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn run_formal_cmd(opts: FormalOptions) -> Result<(), String> {
+    let parsed = parse_filelist(&opts.filelist)?;
+    let root_dir = opts
+        .filelist
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let cache_dir = opts
+        .cache_dir
+        .unwrap_or_else(|| root_dir.join(".vericore/cache"));
+    let lib_db = load_optional_libdb(&opts.lib_files, &opts.lib_dirs, &opts.libdb_files)?;
+    let constraints = load_optional_constraints(&opts.sgdc_files)?;
+
+    let (mut db, _cold) = VeriCoreDb::build_cold(DbConfig {
+        root_dir: root_dir.clone(),
+        cache_dir: cache_dir.clone(),
+        source_files: parsed.source_files,
+        include_dirs: parsed.include_dirs,
+        defines: parsed.defines,
+        lib_db: lib_db.clone(),
+        constraints: constraints.clone(),
+        top_modules: vec![opts.module.clone()],
+        jobs: opts.jobs,
+    })
+    .map_err(|e| format!("failed to build workspace DB for formal: {e}"))?;
+
+    let Some(mod_path) = db.dag().module_to_file.get(&opts.module).cloned() else {
+        return Err(format!(
+            "module '{}' not found in '{}'",
+            opts.module,
+            opts.filelist.display()
+        ));
+    };
+    let source_text = db
+        .file_content(&mod_path)
+        .map(ToString::to_string)
+        .or_else(|| fs::read_to_string(&mod_path).ok())
+        .ok_or_else(|| format!("unable to read source file '{}'", mod_path.display()))?;
+    let module_ir = db.ensure_ir(&opts.module).ok().flatten().cloned();
+    let child_stubs = db.child_module_stubs(&opts.module);
+
+    let mut package_sources = Vec::new();
+    for (pkg_name, pkg_path) in db.package_files() {
+        if let Some(txt) = db
+            .file_content(pkg_path)
+            .map(ToString::to_string)
+            .or_else(|| fs::read_to_string(pkg_path).ok())
+        {
+            package_sources.push((pkg_name.clone(), txt));
+        }
+    }
+
+    let mut static_candidates = Vec::new();
+    if opts.refute_comb_loops {
+        let mut sources: BTreeMap<String, String> = BTreeMap::new();
+        for p in db.file_paths() {
+            if let Some(txt) = db.file_content(&p) {
+                sources.insert(p.to_string_lossy().into_owned(), txt.to_string());
+            }
+        }
+        let mut irs_map = BTreeMap::new();
+        let all_mods = db.dag().modules.clone();
+        for m in &all_mods {
+            if let Ok(Some(ir)) = db.ensure_ir(m) {
+                irs_map.insert(m.clone(), ir.clone());
+            }
+        }
+        let top_vec = vec![opts.module.clone()];
+        let (spec_irs, spec_ilms) = db.specialized_graph_inputs(&irs_map, 256);
+        let graph = DesignGraph::build(
+            &spec_irs,
+            &spec_ilms,
+            lib_db.as_ref(),
+            constraints.as_ref(),
+            &sources,
+            &top_vec,
+            &GraphBuildOptions::default(),
+        );
+        let engine = RuleEngine::new(PolicyConfig::default());
+        for f in engine.evaluate_design_l3(&graph, &sources) {
+            if f.rule_id == "VC-L3-COMB-LOOP" {
+                static_candidates.push(StaticFindingCandidate {
+                    rule_id: f.rule_id,
+                    hier_path: f.hier_path.as_str().to_string(),
+                    signal: f.signal,
+                    span: f.span,
+                    detail: f.message,
+                });
+            }
+        }
+    }
+
+    let formal_cfg = FormalConfig {
+        explicit_yosys: opts.yosys_bin,
+        explicit_solver: opts.solver_bin,
+        workspace_root: Some(root_dir),
+        artifact_dir: Some(opts.vcd_dir.unwrap_or_else(|| cache_dir.join("formal_vcd"))),
+        max_depth: opts.max_depth,
+        timeout_sec: opts.timeout_sec,
+        max_mem_mb: opts.max_mem_mb,
+        ..FormalConfig::default()
+    };
+
+    let engine = FormalEngine::new(formal_cfg);
+    let report = engine.run_module_formal(&FormalModuleRequest {
+        module_name: opts.module.clone(),
+        source_file: mod_path.to_string_lossy().into_owned(),
+        source_text,
+        module_ir,
+        child_stubs,
+        package_sources,
+        constraints,
+        static_candidates_to_refute: static_candidates,
+    });
+
+    if let Some(json_path) = &opts.json_out {
+        write_json_pretty(json_path, &report)?;
+    }
+    if let Some(sarif_path) = &opts.sarif_out {
+        let evaluated: Vec<EvaluatedFinding> = report
+            .findings
+            .iter()
+            .cloned()
+            .map(|finding| EvaluatedFinding {
+                finding,
+                waived_by: None,
+            })
+            .collect();
+        let sarif = export_sarif_with_clusters(&evaluated, &BTreeMap::new());
+        write_json_pretty(sarif_path, &sarif)?;
+    }
+
+    println!(
+        "formal: module={} status={:?} props={} findings={} fsms={} refutations={} vcds={} elapsed_ms={:.1}",
+        report.module_name,
+        report.status,
+        report.synthesized_properties.len(),
+        report.findings.len(),
+        report.fsms.len(),
+        report.refutations.len(),
+        report.vcd_artifacts.len(),
+        report.elapsed_ms
+    );
+    for note in &report.notes {
+        eprintln!("note: {note}");
+    }
+
+    if opts.fail_on_finding && !report.findings.is_empty() {
+        return Err(format!(
+            "formal check found {} functional violation(s) in module '{}'",
+            report.findings.len(),
+            report.module_name
+        ));
+    }
+    Ok(())
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let idx = ((p * sorted.len() as f64).ceil() as usize)
         .saturating_sub(1)
@@ -1566,6 +1913,7 @@ fn main() -> ExitCode {
         Command::LibdbCompile(opts) => run_libdb_compile(opts),
         Command::RuleList(fmt) => run_rule_list(fmt),
         Command::BaselineDiff(opts) => run_baseline_diff_cmd(opts),
+        Command::Formal(opts) => run_formal_cmd(opts),
         Command::BenchM0 {
             fixture,
             iterations,
@@ -1653,6 +2001,35 @@ mod tests {
         ])
         .expect("parse rule-list");
         assert_eq!(rules_cmd, Command::RuleList(RuleListFormat::Markdown));
+
+        let formal_cmd = parse_args([
+            "vericore-cli".to_string(),
+            "formal".to_string(),
+            "--filelist".to_string(),
+            "chip.f".to_string(),
+            "--module".to_string(),
+            "alu".to_string(),
+            "--max-depth".to_string(),
+            "20".to_string(),
+            "--timeout".to_string(),
+            "45".to_string(),
+            "--max-mem-mb".to_string(),
+            "2048".to_string(),
+            "--refute-comb-loops".to_string(),
+            "--fail-on-finding".to_string(),
+        ])
+        .expect("parse formal");
+        assert!(matches!(
+            formal_cmd,
+            Command::Formal(FormalOptions {
+                max_depth: 20,
+                timeout_sec: 45,
+                max_mem_mb: 2048,
+                refute_comb_loops: true,
+                fail_on_finding: true,
+                ..
+            })
+        ));
     }
 
     #[test]

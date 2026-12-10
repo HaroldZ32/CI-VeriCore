@@ -1,4 +1,4 @@
-//! Static catalog of the 60 core L1/L2/L3 RTL lint rules for CI-VeriCore.
+//! Static catalog of the 68 core L1/L2/L3/L4 RTL lint & formal rules for CI-VeriCore.
 
 use serde::{Deserialize, Serialize};
 use vericore_ir::DiagSeverity;
@@ -12,6 +12,8 @@ pub enum RuleTier {
     L2,
     /// Cross-module bit-level graph, Liberty `.lib`, SGDC, and clock/reset hygiene check.
     L3,
+    /// Process-isolated Tier-3 asynchronous Auto-Formal functional verification (`lint_functional_rtl`).
+    L4,
 }
 
 /// High-level functional category of a lint rule.
@@ -24,6 +26,7 @@ pub enum RuleCategory {
     HierarchyNetlist,
     ClockResetHygiene,
     XPropConsistency,
+    FormalFunctional,
 }
 
 /// Immutable descriptor for a built-in lint rule.
@@ -648,6 +651,87 @@ pub const ALL_RULES: &[RuleMetadata] = &[
         ref_tags: &["W122", "W456"],
         has_quick_fix: false,
     },
+    // --- Group H: Tier-3 Auto-Formal Functional Lint (`lint_functional_rtl`, 8 rules) ---
+    RuleMetadata {
+        id: "VC-L4-DYNAMIC-OOB",
+        name: "formal-dynamic-oob",
+        tier: RuleTier::L4,
+        category: RuleCategory::FormalFunctional,
+        default_severity: DiagSeverity::Error,
+        summary: "Bounded formal check found a reachable out-of-bounds dynamic array or vector index.",
+        ref_tags: &["ArrayIndex", "W263", "FormalOOB"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L4-DIV-BY-ZERO",
+        name: "formal-div-by-zero",
+        tier: RuleTier::L4,
+        category: RuleCategory::FormalFunctional,
+        default_severity: DiagSeverity::Error,
+        summary: "Bounded formal check found a reachable dynamic division or modulo by zero.",
+        ref_tags: &["DivByZero", "FormalDivByZero"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L4-ARITH-OVERFLOW",
+        name: "formal-arith-overflow",
+        tier: RuleTier::L4,
+        category: RuleCategory::FormalFunctional,
+        default_severity: DiagSeverity::Warning,
+        summary: "Bounded formal check found a reachable arithmetic overflow truncating the result.",
+        ref_tags: &["ArithOverflow", "W164a", "FormalOverflow"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L4-CASE-FULL-PARALLEL",
+        name: "formal-case-full-parallel",
+        tier: RuleTier::L4,
+        category: RuleCategory::FormalFunctional,
+        default_severity: DiagSeverity::Error,
+        summary: "Formal verification falsified unique/priority/full_case/parallel_case coverage or mutual exclusion.",
+        ref_tags: &["W71", "W336", "FullCase", "ParallelCase"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L4-TRISTATE-CONTENTION",
+        name: "formal-tristate-contention",
+        tier: RuleTier::L4,
+        category: RuleCategory::FormalFunctional,
+        default_severity: DiagSeverity::Error,
+        summary: "Formal check found multiple tri-state bus drivers enabled simultaneously causing contention.",
+        ref_tags: &["BusContention", "W415", "TriState"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L4-DEAD-BRANCH",
+        name: "formal-dead-branch",
+        tier: RuleTier::L4,
+        category: RuleCategory::FormalFunctional,
+        default_severity: DiagSeverity::Warning,
+        summary: "Bounded formal reachability proved conditional branch is unreachable dead code.",
+        ref_tags: &["DeadCode", "W528", "UnreachableBranch"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L4-FSM-UNREACHABLE",
+        name: "formal-fsm-unreachable-state",
+        tier: RuleTier::L4,
+        category: RuleCategory::FormalFunctional,
+        default_severity: DiagSeverity::Warning,
+        summary: "FSM state is unreachable from reset state under formal reachability analysis.",
+        ref_tags: &["FSMUnreachable", "STARC05-2.11.3.1"],
+        has_quick_fix: false,
+    },
+    RuleMetadata {
+        id: "VC-L4-FSM-DEADLOCK",
+        name: "formal-fsm-deadlock-state",
+        tier: RuleTier::L4,
+        category: RuleCategory::FormalFunctional,
+        default_severity: DiagSeverity::Error,
+        summary: "FSM state has no reachable exit transition and forms a deadlock/trap state.",
+        ref_tags: &["FSMDeadlock", "STARC05-2.11.3.2"],
+        has_quick_fix: false,
+    },
 ];
 
 /// Looks up built-in rule metadata by canonical rule ID (e.g., `"VC-L2-INFER-LATCH"`).
@@ -662,12 +746,12 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn catalog_contains_60_unique_rules() {
-        assert_eq!(ALL_RULES.len(), 60);
+    fn catalog_contains_68_unique_rules() {
+        assert_eq!(ALL_RULES.len(), 68);
         let ids: HashSet<&str> = ALL_RULES.iter().map(|r| r.id).collect();
         let names: HashSet<&str> = ALL_RULES.iter().map(|r| r.name).collect();
-        assert_eq!(ids.len(), 60);
-        assert_eq!(names.len(), 60);
+        assert_eq!(ids.len(), 68);
+        assert_eq!(names.len(), 68);
         for rule in ALL_RULES {
             assert!(lookup_rule(rule.id).is_some());
         }

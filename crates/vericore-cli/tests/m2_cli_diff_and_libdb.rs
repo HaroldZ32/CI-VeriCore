@@ -26,14 +26,14 @@ fn libdb_compile_rule_list_soc_ci_run_and_baseline_diff_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_vericore-cli");
     let ws = temp_dir("diff_lib");
 
-    // 1. `rule-list --format json` outputs all 60 built-in rules.
+    // 1. `rule-list --format json` outputs all 68 built-in rules (L1/L2/L3/L4).
     let rl_out = Command::new(bin)
         .args(["rule-list", "--format", "json"])
         .output()
         .expect("run rule-list");
     assert!(rl_out.status.success());
     let rules: Value = serde_json::from_slice(&rl_out.stdout).expect("parse rule-list json");
-    assert_eq!(rules.as_array().unwrap().len(), 60);
+    assert_eq!(rules.as_array().unwrap().len(), 68);
 
     // 2. `libdb-compile` compiles a synthetic Liberty `.lib` into `.libdb`.
     let lib_dir = ws.join("libs");

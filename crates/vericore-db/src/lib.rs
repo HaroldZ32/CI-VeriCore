@@ -871,6 +871,30 @@ impl VeriCoreDb {
         &self.package_to_file
     }
 
+    /// Returns empty-body [`vericore_ir::ModuleStub`] descriptors for direct children of `module`
+    /// (for populating process-isolated Tier-3 formal sandboxes).
+    #[must_use]
+    pub fn child_module_stubs(&self, module: &str) -> Vec<vericore_ir::ModuleStub> {
+        let Some(children) = self.dag.children.get(module) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for child_name in children {
+            if child_name == module {
+                continue;
+            }
+            if let Some(stored) = self.module_stubs.get(child_name) {
+                out.push(vericore_ir::ModuleStub {
+                    module_name: stored.module_name.clone(),
+                    parameters: Vec::new(),
+                    ports: Vec::new(),
+                    raw_header_sv: Some(stored.stub_text.clone()),
+                });
+            }
+        }
+        out
+    }
+
     /// Returns canonical paths of all files registered in the database.
     #[must_use]
     pub fn file_paths(&self) -> Vec<PathBuf> {

@@ -467,3 +467,141 @@ endmodule
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn formal_rpc_async_dispatch_and_toolchain_status() {
+    let dir = temp_dir("formal_rpc");
+    let dut_path = dir.join("oob_dut.sv");
+    let vcd_dir = dir.join("vcd");
+
+    fs::write(
+        &dut_path,
+        r#"module oob_dut (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic [3:0] idx,
+    output logic [7:0] out_q
+);
+    logic [7:0] mem [0:5];
+    assign out_q = mem[idx];
+endmodule
+"#,
+    )
+    .expect("write dut");
+
+    let fake_yosys = dir.join("yosys");
+    fs::write(
+        &fake_yosys,
+        "#!/bin/sh\ncase \"$*\" in\n  *-s*)\n    cat << 'EOF' > model.btor2\n1 sort bitvec 1\n2 sort bitvec 4\n3 input 1 clk\n4 input 1 rst_n\n5 input 2 idx\nEOF\n    exit 0\n    ;;\n  *)\n    exit 1\n    ;;\nesac\n",
+    )
+    .expect("write fake yosys");
+    let fake_ric3 = dir.join("rIC3");
+    fs::write(
+        &fake_ric3,
+        "#!/bin/sh\ncat << 'EOF'\nsat\nb0\n@0\n0 0 clk\n1 0 rst_n\n2 0000 idx\n@1\n0 1 clk\n1 1 rst_n\n2 1011 idx\n.\nEOF\nexit 0\n",
+    )
+    .expect("write fake ric3");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&fake_yosys, &fake_ric3] {
+            let mut perms = fs::metadata(p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).expect("chmod");
+        }
+    }
+
+    let mut srv = vericore_rpc::VeriCoreServer::new(ServerConfig::default());
+
+    // 1. Configure workspace + explicit formal tools.
+    let (cfg_resp, _) = srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "vericore/workspace/configure",
+        "params": {
+            "root_dir": dir.to_string_lossy(),
+            "cache_dir": dir.join(".cache").to_string_lossy(),
+            "source_files": [dut_path.to_string_lossy()],
+            "yosys_bin": fake_yosys.to_string_lossy(),
+            "formal_solver_bin": fake_ric3.to_string_lossy(),
+            "formal_max_depth": 12,
+            "formal_artifact_dir": vcd_dir.to_string_lossy()
+        }
+    }));
+    assert_eq!(cfg_resp[0]["result"]["ok"], true);
+
+    // 2. Build index & verify live `toolchainStatus` reports `formal_worker` available.
+    let (idx_resp, _) = srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "vericore/workspace/buildIndex",
+        "params": {}
+    }));
+    assert_eq!(idx_resp[0]["result"]["total_modules"], 1);
+
+    let (tc_resp, _) = srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "vericore/workspace/toolchainStatus",
+        "params": {}
+    }));
+    let tools = tc_resp[0]["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[1]["tool"], "formal_worker");
+    assert_eq!(tools[1]["available"], true);
+    assert_eq!(tools[1]["source"], "explicit");
+
+    // 3. Asynchronous background dispatch via `vericore/analysis/runFormal`.
+    let (submit_resp, _) = srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "vericore/analysis/runFormal",
+        "params": { "module": "oob_dut" }
+    }));
+    let job_id = submit_resp[0]["result"]["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    // Poll until background formal job finishes cleanly with VC-L4-DYNAMIC-OOB + VCD artifact.
+    let mut final_snap = Value::Null;
+    for _ in 0..80 {
+        let (poll_resp, _) = srv.handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "vericore/analysis/runFormal",
+            "params": { "job_id": job_id }
+        }));
+        let state = poll_resp[0]["result"]["state"].as_str().unwrap_or("");
+        if state == "completed" {
+            final_snap = poll_resp[0]["result"].clone();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(final_snap["state"], "completed");
+    let findings = final_snap["report"]["findings"]
+        .as_array()
+        .expect("findings");
+    assert!(
+        findings.iter().any(|f| f["rule_id"] == "VC-L4-DYNAMIC-OOB"),
+        "expected VC-L4-DYNAMIC-OOB in RPC formal report: {final_snap}"
+    );
+    let vcd_p = PathBuf::from(
+        final_snap["report"]["vcd_artifacts"][0]["vcd_path"]
+            .as_str()
+            .expect("vcd_path"),
+    );
+    assert!(vcd_p.is_file());
+
+    // 4. `list_jobs: true` lists the completed job.
+    let (list_resp, _) = srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "vericore/analysis/runFormal",
+        "params": { "list_jobs": true }
+    }));
+    assert_eq!(list_resp[0]["result"]["total"], 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -153,7 +153,32 @@ baseline-diff: vc_active=1420 base_total=1680 base_mapped=1390 base_unmapped=290
 
 ---
 
-## 6. 大规模工程常见问题排查（FAQ）
+## 6. 第五步（可选）：模块级 Tier-3 Auto-Formal 功能验证与假环证伪（`formal`）
+
+当需要针对关键控制/运算模块进行免断言自动形式化深挖（覆盖动态数组越界、除零/溢出、`unique`/`priority`/`full_case`/`parallel_case`、三态总线竞争、死分支与 FSM 不可达/死锁状态），或对静态 L3 疑似假 `VC-L3-COMB-LOOP` 进行有界证伪去噪时，可使用 `vericore-cli formal`：
+
+```bash
+./vericore-cli formal \
+  --filelist /proj/soc/flist/chip.f \
+  --module u_ctrl_fsm \
+  --sgdc /proj/soc/constraints/soc.sgdc \
+  --max-depth 16 \
+  --timeout 30 \
+  --max-mem-mb 1024 \
+  --vcd-dir ./vericore_work/formal_vcd \
+  --refute-comb-loops \
+  --json-out ./vericore_work/out/u_ctrl_fsm.formal.json \
+  --sarif-out ./vericore_work/out/u_ctrl_fsm.formal.sarif.json
+```
+
+### 外挂工具与优雅降级
+- 支持独立子进程接入 `yosys`（自动探测 `yosys-slang` 插件或回退内置 `read_verilog -sv -formal`）/ `sby` 与求解器 `rIC3` / `btormc` / `bitwuzla` / `yosys-smtbmc` / `z3`；发现优先级严格为 `--yosys`/`--solver` > `bundled` > `.vericore/tools/bin` > `PATH` > `VERICORE_YOSYS`/`VERICORE_FORMAL_SOLVER`。
+- 未安装外部形式化工具时**不报错不崩溃**，以 `status: "degraded_tool_missing"` 优雅退出，并仍输出自动合成属性清单、工业级 FSM 结构解析报告与符号级假组合环证伪结果。
+- 检出反例时自动将 BTOR2 witness 或求解器波形落盘为标准 IEEE 1364 `.vcd`（记录于 `vcd_artifacts` 并附 `trigger_cycle` 与 `key_signals`），可直接交由 Surfer 或 GTKWave 打开定位。
+
+---
+
+## 7. 大规模工程常见问题排查（FAQ）
 
 | 现象 | 原因与解决办法 |
 | :--- | :--- |
