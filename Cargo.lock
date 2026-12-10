@@ -360,10 +360,14 @@ dependencies = [
  "serde",
  "serde_json",
  "vericore-db",
+ "vericore-graph",
  "vericore-ir",
+ "vericore-libdb",
  "vericore-lsp",
+ "vericore-rca",
  "vericore-rpc",
  "vericore-rules",
+ "vericore-sgdc",
  "vericore-waiver",
 ]
 
@@ -375,6 +379,8 @@ dependencies = [
  "serde_json",
  "thiserror",
  "vericore-ir",
+ "vericore-libdb",
+ "vericore-sgdc",
  "vericore-slang-bridge",
 ]
 
@@ -385,6 +391,14 @@ version = "0.1.0"
 [[package]]
 name = "vericore-graph"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vericore-ir",
+ "vericore-libdb",
+ "vericore-sgdc",
+ "vericore-slang-bridge",
+]
 
 [[package]]
 name = "vericore-ir"
@@ -397,6 +411,12 @@ dependencies = [
 [[package]]
 name = "vericore-libdb"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vericore-ir",
+]
 
 [[package]]
 name = "vericore-lsp"
@@ -414,6 +434,14 @@ dependencies = [
 [[package]]
 name = "vericore-rca"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vericore-graph",
+ "vericore-ir",
+ "vericore-rules",
+ "vericore-slang-bridge",
+]
 
 [[package]]
 name = "vericore-rpc"
@@ -423,9 +451,13 @@ dependencies = [
  "serde_json",
  "thiserror",
  "vericore-db",
+ "vericore-graph",
  "vericore-ir",
+ "vericore-libdb",
  "vericore-lsp",
+ "vericore-rca",
  "vericore-rules",
+ "vericore-sgdc",
  "vericore-waiver",
 ]
 
@@ -437,13 +469,21 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+ "vericore-graph",
  "vericore-ir",
+ "vericore-libdb",
+ "vericore-sgdc",
  "vericore-slang-bridge",
 ]
 
 [[package]]
 name = "vericore-sgdc"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "vericore-slang-bridge"

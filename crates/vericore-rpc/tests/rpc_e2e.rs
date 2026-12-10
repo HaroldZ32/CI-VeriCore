@@ -282,8 +282,57 @@ endmodule
     );
     assert!(fmt_resp["result"].is_array());
 
+    // M2 RPC extensions: compileLibdb, getRootCauseClusters, getConeOfInfluence, resolveSymbol.
+    let tmp_lib = dir.join("mini.lib");
+    let tmp_libdb = dir.join("mini.libdb");
+    fs::write(
+        &tmp_lib,
+        "library (mini) { cell (INV1) { pin (A) { direction : input; } pin (ZN) { direction : output; function : \"!A\"; } } }\n",
+    )
+    .expect("write tmp lib");
+    let lib_resp = send_req(
+        &mut writer,
+        &mut reader,
+        13,
+        "vericore/workspace/compileLibdb",
+        json!({
+            "lib_files": [tmp_lib.to_string_lossy()],
+            "output_path": tmp_libdb.to_string_lossy(),
+        }),
+    );
+    assert_eq!(lib_resp["result"]["ok"], true);
+    assert_eq!(lib_resp["result"]["stats"]["cells"], 1);
+    assert!(tmp_libdb.exists());
+
+    let rca_resp = send_req(
+        &mut writer,
+        &mut reader,
+        14,
+        "vericore/analysis/getRootCauseClusters",
+        json!({}),
+    );
+    assert!(rca_resp["result"]["clusters"].is_array());
+
+    let cone_resp = send_req(
+        &mut writer,
+        &mut reader,
+        15,
+        "vericore/analysis/getConeOfInfluence",
+        json!({ "hier_path": "top.dout", "direction": "fanin", "max_depth": 4 }),
+    );
+    assert!(!cone_resp["result"]["nodes"].as_array().unwrap().is_empty());
+
+    let sym_resp = send_req(
+        &mut writer,
+        &mut reader,
+        16,
+        "vericore/hierarchy/resolveSymbol",
+        json!({ "hier_path": "top.dout" }),
+    );
+    assert_eq!(sym_resp["result"]["hier_path"], "top.dout");
+
     // 7. Clean shutdown + exit
-    let _ = send_req(&mut writer, &mut reader, 13, "shutdown", Value::Null);
+    let _ = send_req(&mut writer, &mut reader, 17, "shutdown", Value::Null);
     write_frame(&mut writer, &json!({ "jsonrpc": "2.0", "method": "exit" })).expect("exit");
     tcp_thread.join().expect("tcp thread join");
 

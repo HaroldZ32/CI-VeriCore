@@ -1,4 +1,4 @@
-//! Modular L1/L2 RTL lint rule catalog, policy configuration, and evaluation engine.
+//! Modular L1/L2/L3 RTL lint rule catalog, policy configuration, and evaluation engine.
 
 #![forbid(unsafe_code)]
 
@@ -6,6 +6,8 @@ pub mod catalog;
 pub mod config;
 pub mod engine;
 pub mod finding;
+mod l2_extra;
+pub mod l3_eval;
 pub mod slang_map;
 pub mod sv_scan;
 

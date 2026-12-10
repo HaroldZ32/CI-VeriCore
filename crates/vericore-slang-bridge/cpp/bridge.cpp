@@ -696,6 +696,10 @@ const slang::ast::ValueSymbol* unwrapValueSymbol(const slang::ast::Expression* e
             expr = &expr->as<slang::ast::MemberAccessExpression>().value();
             continue;
         }
+        if (expr->kind == slang::ast::ExpressionKind::Assignment) {
+            expr = &expr->as<slang::ast::AssignmentExpression>().left();
+            continue;
+        }
         break;
     }
     return nullptr;
@@ -782,47 +786,90 @@ struct RhsReadContext {
     rust::Vec<FfiSymbolRef>* refs = nullptr;
 };
 
+void recordValueRead(const slang::ast::ValueSymbol& sym, uint32_t msb, uint32_t lsb,
+                     slang::SourceRange range, const RhsReadContext& ctx,
+                     std::vector<std::tuple<std::string, uint32_t, uint32_t>>& readSignals) {
+    const std::string name(sym.name);
+    if (name.empty()) {
+        return;
+    }
+    const auto span = makeRangeSpan(*ctx.sm, range, ctx.fallbackFile);
+
+    FfiBitLoadEdge load;
+    load.source_net = rust::String(name);
+    load.msb = msb;
+    load.lsb = lsb;
+    load.consumer = rust::String(std::string(ctx.consumer));
+    load.span = span;
+    ctx.loads->push_back(std::move(load));
+
+    FfiSymbolRef ref;
+    ref.target_name = rust::String(name);
+    auto it = ctx.symbolIds->find(name);
+    if (it != ctx.symbolIds->end()) {
+        ref.has_target_symbol_id = true;
+        ref.target_symbol_id = it->second;
+    } else {
+        ref.has_target_symbol_id = false;
+        ref.target_symbol_id = 0;
+    }
+    ref.context = FfiRefContext::Read;
+    ref.span = span;
+    ctx.refs->push_back(std::move(ref));
+
+    readSignals.emplace_back(name, msb, lsb);
+}
+
 std::vector<std::tuple<std::string, uint32_t, uint32_t>>
 collectRhsReads(const slang::ast::Expression& expr, const RhsReadContext& ctx) {
     std::vector<std::tuple<std::string, uint32_t, uint32_t>> readSignals;
-    auto visitor =
-        slang::ast::makeVisitor([&](auto& v, const slang::ast::NamedValueExpression& nve) {
-            if (nve.bad()) {
+    auto visitor = slang::ast::makeVisitor(
+        [&](auto& v, const slang::ast::ElementSelectExpression& es) {
+            if (es.bad()) {
                 return;
             }
-            const std::string name(nve.symbol.name);
-            if (name.empty()) {
+            if (es.value().kind == slang::ast::ExpressionKind::NamedValue) {
+                const auto& nve = es.value().as<slang::ast::NamedValueExpression>();
+                const auto& ty = nve.symbol.getType();
+                if (!ty.isError() && ty.isIntegral()) {
+                    const uint32_t w =
+                        static_cast<uint32_t>(std::max<uint64_t>(1U, ty.getBitWidth()));
+                    const auto [msb, lsb] = extractBitSlice(&es, w);
+                    recordValueRead(nve.symbol, msb, lsb, es.sourceRange, ctx, readSignals);
+                    es.selector().visit(v);
+                    return;
+                }
+            }
+            v.visitDefault(es);
+        },
+        [&](auto& v, const slang::ast::RangeSelectExpression& rs) {
+            if (rs.bad()) {
+                return;
+            }
+            if (rs.value().kind == slang::ast::ExpressionKind::NamedValue) {
+                const auto& nve = rs.value().as<slang::ast::NamedValueExpression>();
+                const auto& ty = nve.symbol.getType();
+                if (!ty.isError() && ty.isIntegral()) {
+                    const uint32_t w =
+                        static_cast<uint32_t>(std::max<uint64_t>(1U, ty.getBitWidth()));
+                    const auto [msb, lsb] = extractBitSlice(&rs, w);
+                    recordValueRead(nve.symbol, msb, lsb, rs.sourceRange, ctx, readSignals);
+                    rs.left().visit(v);
+                    rs.right().visit(v);
+                    return;
+                }
+            }
+            v.visitDefault(rs);
+        },
+        [&](auto& v, const slang::ast::NamedValueExpression& nve) {
+            if (nve.bad()) {
                 return;
             }
             const auto& ty = nve.symbol.getType();
             const uint32_t w =
                 ty.isError() ? 1U : static_cast<uint32_t>(std::max<uint64_t>(1U, ty.getBitWidth()));
             const uint32_t msb = w > 0 ? w - 1 : 0;
-            const auto span = makeRangeSpan(*ctx.sm, nve.sourceRange, ctx.fallbackFile);
-
-            FfiBitLoadEdge load;
-            load.source_net = rust::String(name);
-            load.msb = msb;
-            load.lsb = 0;
-            load.consumer = rust::String(std::string(ctx.consumer));
-            load.span = span;
-            ctx.loads->push_back(std::move(load));
-
-            FfiSymbolRef ref;
-            ref.target_name = rust::String(name);
-            auto it = ctx.symbolIds->find(name);
-            if (it != ctx.symbolIds->end()) {
-                ref.has_target_symbol_id = true;
-                ref.target_symbol_id = it->second;
-            } else {
-                ref.has_target_symbol_id = false;
-                ref.target_symbol_id = 0;
-            }
-            ref.context = FfiRefContext::Read;
-            ref.span = span;
-            ctx.refs->push_back(std::move(ref));
-
-            readSignals.emplace_back(name, msb, 0);
+            recordValueRead(nve.symbol, msb, 0, nve.sourceRange, ctx, readSignals);
             v.visitDefault(nve);
         });
     expr.visit(visitor);
@@ -899,6 +946,11 @@ class TopModuleExtractor final
             if (expr != nullptr && !expr->bad()) {
                 if (expr->syntax != nullptr) {
                     fc.expr_text = rust::String(trimAscii(expr->syntax->toString()));
+                } else if (expr->kind == slang::ast::ExpressionKind::Assignment) {
+                    const auto& lhs = expr->as<slang::ast::AssignmentExpression>().left();
+                    if (lhs.syntax != nullptr) {
+                        fc.expr_text = rust::String(trimAscii(lhs.syntax->toString()));
+                    }
                 }
                 fc.span = makeRangeSpan(*sm_, expr->sourceRange, targetFile_);
                 if (const auto* vs = unwrapValueSymbol(expr)) {

@@ -8,7 +8,7 @@ pub mod server;
 pub mod transport;
 
 pub use framing::{read_frame, write_frame};
-pub use sarif::export_sarif;
+pub use sarif::{export_sarif, export_sarif_with_clusters};
 pub use server::{ServerConfig, VeriCoreServer, path_to_uri, uri_to_path};
 #[cfg(unix)]
 pub use transport::serve_unix;

@@ -7,3 +7,9 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vericore-ir = { version = "0.1.0", path = "../vericore-ir" }

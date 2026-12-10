@@ -1,7 +1,8 @@
 //! Extended SARIF 2.1.0 report exporter carrying object-anchored hierarchy, AST fingerprints,
-//! and waiver status.
+//! Graph-RCA cluster IDs, and waiver status.
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use vericore_ir::DiagSeverity;
 use vericore_rules::ALL_RULES;
 use vericore_waiver::EvaluatedFinding;
@@ -9,6 +10,15 @@ use vericore_waiver::EvaluatedFinding;
 /// Builds a SARIF 2.1.0 JSON report from evaluated lint findings.
 #[must_use]
 pub fn export_sarif(evaluated: &[EvaluatedFinding]) -> Value {
+    export_sarif_with_clusters(evaluated, &BTreeMap::new())
+}
+
+/// Builds a SARIF 2.1.0 JSON report attaching optional Graph-RCA `cluster_id` metadata.
+#[must_use]
+pub fn export_sarif_with_clusters(
+    evaluated: &[EvaluatedFinding],
+    cluster_map: &BTreeMap<usize, String>,
+) -> Value {
     let rules_json: Vec<Value> = ALL_RULES
         .iter()
         .map(|r| {
@@ -31,8 +41,10 @@ pub fn export_sarif(evaluated: &[EvaluatedFinding]) -> Value {
 
     let results_json: Vec<Value> = evaluated
         .iter()
-        .map(|ef| {
+        .enumerate()
+        .map(|(idx, ef)| {
             let f = &ef.finding;
+            let cluster_id = cluster_map.get(&idx).cloned();
             let mut result = json!({
                 "ruleId": f.rule_id,
                 "level": sarif_level(f.severity),
@@ -58,6 +70,7 @@ pub fn export_sarif(evaluated: &[EvaluatedFinding]) -> Value {
                     "ast_fingerprint": f.ast_fingerprint,
                     "ref_tags": f.ref_tags,
                     "waived_by": ef.waived_by,
+                    "cluster_id": cluster_id,
                 }
             });
 

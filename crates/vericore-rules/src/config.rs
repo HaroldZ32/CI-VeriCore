@@ -94,6 +94,10 @@ impl Default for StyleThresholds {
     }
 }
 
+const fn default_max_logic_depth() -> u32 {
+    32
+}
+
 /// Top-level `.vericore.toml` rule policy configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyConfig {
@@ -101,6 +105,14 @@ pub struct PolicyConfig {
     pub enable_l1: bool,
     #[serde(default = "default_true")]
     pub enable_l2: bool,
+    #[serde(default = "default_true")]
+    pub enable_l3: bool,
+    #[serde(default = "default_max_logic_depth")]
+    pub max_logic_depth: u32,
+    #[serde(default)]
+    pub allow_unresolved_blackbox: bool,
+    #[serde(default)]
+    pub blackboxes: Vec<String>,
     #[serde(default)]
     pub style: StyleThresholds,
     #[serde(default)]
@@ -112,6 +124,10 @@ impl Default for PolicyConfig {
         Self {
             enable_l1: true,
             enable_l2: true,
+            enable_l3: true,
+            max_logic_depth: default_max_logic_depth(),
+            allow_unresolved_blackbox: false,
+            blackboxes: Vec::new(),
             style: StyleThresholds::default(),
             rules: BTreeMap::new(),
         }
@@ -147,6 +163,7 @@ impl PolicyConfig {
         match rule.tier {
             RuleTier::L1 => self.enable_l1,
             RuleTier::L2 => self.enable_l2,
+            RuleTier::L3 => self.enable_l3,
         }
     }
 

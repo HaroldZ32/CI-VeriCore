@@ -1,19 +1,25 @@
 //! Unified LSP 3.17 + `vericore/*` JSON-RPC 2.0 request/notification dispatcher.
 
-use crate::sarif::export_sarif;
+use crate::sarif::export_sarif_with_clusters;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use vericore_db::{DbConfig, EditTier, VeriCoreDb};
+use vericore_db::{DbConfig, EditTier, VeriCoreDb, parse_filelist};
+use vericore_graph::{DesignGraph, GraphBuildOptions};
 use vericore_ir::{DiagSeverity, SourceSpan, SymbolKind};
+use vericore_libdb::LibDb;
 use vericore_lsp::{
     CompletionKind, FormatOutcome, FormatterConfig, SymbolIndex, ToolchainSource, ToolchainStatus,
     code_actions_for_range, complete_at, discover_formatter, document_symbols, find_references,
     format_document, goto_definition, hover_at, inlay_hints, normalize_file_key, rename_symbol,
     workspace_symbols,
 };
+use vericore_rca::{
+    ConeDirection, ConeRequest, RootCauseCluster, cluster_findings, extract_cone_of_influence,
+};
 use vericore_rules::{PolicyConfig, RuleEngine, RuleFinding, TextEdit, discover_config};
+use vericore_sgdc::ConstraintSet;
 use vericore_waiver::{
     EvaluatedFinding, WaiverAuditReport, WaiverEntry, WaiverFile, apply_waivers,
 };
@@ -23,9 +29,17 @@ use vericore_waiver::{
 pub struct ServerConfig {
     pub root_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
+    pub filelist: Option<PathBuf>,
     pub source_files: Vec<PathBuf>,
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
+    pub lib_files: Vec<PathBuf>,
+    pub lib_dirs: Vec<PathBuf>,
+    pub libdb_files: Vec<PathBuf>,
+    pub sgdc_files: Vec<PathBuf>,
+    pub top_modules: Vec<String>,
+    pub jobs: usize,
+    pub allow_blackbox: bool,
     pub policy_path: Option<PathBuf>,
     pub waiver_path: Option<PathBuf>,
     pub formatter: FormatterConfig,
@@ -36,8 +50,13 @@ pub struct VeriCoreServer {
     config: ServerConfig,
     policy: PolicyConfig,
     waivers: WaiverFile,
+    lib_db: Option<LibDb>,
+    constraints: Option<ConstraintSet>,
     db: Option<VeriCoreDb>,
     index: SymbolIndex,
+    design_graph: DesignGraph,
+    clusters: Vec<RootCauseCluster>,
+    finding_clusters: BTreeMap<usize, String>,
     open_buffers: BTreeMap<PathBuf, String>,
     evaluated_findings: Vec<EvaluatedFinding>,
     last_audit: WaiverAuditReport,
@@ -55,7 +74,7 @@ impl VeriCoreServer {
     /// Creates a new [`VeriCoreServer`] with optional pre-loaded config.
     #[must_use]
     pub fn new(config: ServerConfig) -> Self {
-        let policy = config
+        let mut policy = config
             .policy_path
             .as_deref()
             .and_then(|p| PolicyConfig::load_from_path(p).ok())
@@ -66,6 +85,9 @@ impl VeriCoreServer {
                     .and_then(|r| discover_config(r).ok().flatten().map(|(_, c)| c))
             })
             .unwrap_or_default();
+        if config.allow_blackbox {
+            policy.allow_unresolved_blackbox = true;
+        }
 
         let waivers = config
             .waiver_path
@@ -77,8 +99,13 @@ impl VeriCoreServer {
             config,
             policy,
             waivers,
+            lib_db: None,
+            constraints: None,
             db: None,
             index: SymbolIndex::default(),
+            design_graph: DesignGraph::default(),
+            clusters: Vec::new(),
+            finding_clusters: BTreeMap::new(),
             open_buffers: BTreeMap::new(),
             evaluated_findings: Vec::new(),
             last_audit: WaiverAuditReport {
@@ -139,10 +166,14 @@ impl VeriCoreServer {
                                 "vericore/workspace/configure",
                                 "vericore/workspace/buildIndex",
                                 "vericore/workspace/reloadConstraints",
+                                "vericore/workspace/compileLibdb",
                                 "vericore/workspace/toolchainStatus",
                                 "vericore/hierarchy/getTree",
                                 "vericore/hierarchy/getIlmSummary",
+                                "vericore/hierarchy/resolveSymbol",
                                 "vericore/analysis/getDiagnostics",
+                                "vericore/analysis/getRootCauseClusters",
+                                "vericore/analysis/getConeOfInfluence",
                                 "vericore/analysis/exportSarif",
                                 "vericore/waiver/list",
                                 "vericore/waiver/add",
@@ -214,6 +245,9 @@ impl VeriCoreServer {
                 out.extend(notifs);
                 (out, false)
             }
+            "vericore/workspace/compileLibdb" => {
+                (reply_opt(id, self.on_compile_libdb(&params)), false)
+            }
             "vericore/workspace/toolchainStatus" => {
                 (reply_opt(id, Ok(self.toolchain_status_json())), false)
             }
@@ -221,8 +255,24 @@ impl VeriCoreServer {
             "vericore/hierarchy/getIlmSummary" => {
                 (reply_opt(id, self.on_get_ilm_summary(&params)), false)
             }
+            "vericore/hierarchy/resolveSymbol" => {
+                (reply_opt(id, self.on_resolve_symbol(&params)), false)
+            }
             "vericore/analysis/getDiagnostics" => {
                 (reply_opt(id, self.on_get_diagnostics(&params)), false)
+            }
+            "vericore/analysis/getRootCauseClusters" => (
+                reply_opt(
+                    id,
+                    Ok(json!({
+                        "total": self.clusters.len(),
+                        "clusters": self.clusters,
+                    })),
+                ),
+                false,
+            ),
+            "vericore/analysis/getConeOfInfluence" => {
+                (reply_opt(id, self.on_get_cone_of_influence(&params)), false)
             }
             "vericore/analysis/exportSarif" => {
                 (reply_opt(id, self.on_export_sarif(&params)), false)
@@ -258,6 +308,29 @@ impl VeriCoreServer {
 
     /// Triggers a full cold/warm index build from the current [`ServerConfig`].
     pub fn build_index(&mut self) -> Result<Value, String> {
+        if let Some(fl_path) = self.config.filelist.clone() {
+            let parsed = parse_filelist(&fl_path)?;
+            if self.config.root_dir.is_none() {
+                let r = fl_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                self.config.root_dir = Some(r.clone());
+                self.config.formatter.workspace_root = Some(r);
+            }
+            self.config.source_files = parsed.source_files;
+            self.config.include_dirs = parsed.include_dirs;
+            self.config.defines = parsed.defines;
+            for top in parsed.top_modules {
+                if !self.config.top_modules.contains(&top) {
+                    self.config.top_modules.push(top);
+                }
+            }
+        }
+
+        self.load_libs_and_constraints()?;
+
         let root_dir = self
             .config
             .root_dir
@@ -275,6 +348,10 @@ impl VeriCoreServer {
             source_files: self.config.source_files.clone(),
             include_dirs: self.config.include_dirs.clone(),
             defines: self.config.defines.clone(),
+            lib_db: self.lib_db.clone(),
+            constraints: self.constraints.clone(),
+            top_modules: self.config.top_modules.clone(),
+            jobs: self.config.jobs,
         };
 
         let (mut db, report) = VeriCoreDb::build_cold(db_cfg).map_err(|e| e.to_string())?;
@@ -293,8 +370,44 @@ impl VeriCoreServer {
             "total_findings": self.last_audit.total_findings,
             "active_findings": self.last_audit.active_findings,
             "waived_findings": self.last_audit.waived_findings,
+            "clusters": self.clusters.len(),
+            "lib_cells": self.lib_db.as_ref().map_or(0, |l| l.cells.len()),
             "revision": self.revision,
         }))
+    }
+
+    fn load_libs_and_constraints(&mut self) -> Result<(), String> {
+        let has_lib_sources = !self.config.libdb_files.is_empty()
+            || !self.config.lib_files.is_empty()
+            || !self.config.lib_dirs.is_empty();
+        if has_lib_sources {
+            let mut merged = self.lib_db.clone().unwrap_or_default();
+            for p in &self.config.libdb_files {
+                let loaded = LibDb::load_libdb(p).map_err(|e| e.to_string())?;
+                merged.merge_db(loaded);
+            }
+            for p in &self.config.lib_files {
+                merged.load_lib_file(p).map_err(|e| e.to_string())?;
+            }
+            for d in &self.config.lib_dirs {
+                let _ = merged.load_lib_dir(d).map_err(|e| e.to_string())?;
+            }
+            self.lib_db = Some(merged);
+        }
+
+        if !self.config.sgdc_files.is_empty() {
+            let mut merged = ConstraintSet::default();
+            for p in &self.config.sgdc_files {
+                let cs = ConstraintSet::load_file(p).map_err(|e| e.to_string())?;
+                merged.merge(cs);
+            }
+            self.constraints = Some(merged);
+        }
+
+        if self.config.allow_blackbox {
+            self.policy.allow_unresolved_blackbox = true;
+        }
+        Ok(())
     }
 
     fn on_configure(&mut self, params: &Value) -> Result<Value, (i32, String)> {
@@ -305,6 +418,9 @@ impl VeriCoreServer {
         }
         if let Some(cache) = params.get("cache_dir").and_then(Value::as_str) {
             self.config.cache_dir = Some(PathBuf::from(cache));
+        }
+        if let Some(fl) = params.get("filelist").and_then(Value::as_str) {
+            self.config.filelist = Some(PathBuf::from(fl));
         }
         if let Some(files) = params.get("source_files").and_then(Value::as_array) {
             self.config.source_files = files
@@ -327,9 +443,54 @@ impl VeriCoreServer {
                 .map(ToString::to_string)
                 .collect();
         }
+        if let Some(arr) = params.get("lib_files").and_then(Value::as_array) {
+            self.config.lib_files = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(arr) = params.get("lib_dirs").and_then(Value::as_array) {
+            self.config.lib_dirs = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(arr) = params.get("libdb_files").and_then(Value::as_array) {
+            self.config.libdb_files = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(arr) = params.get("sgdc_files").and_then(Value::as_array) {
+            self.config.sgdc_files = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(arr) = params.get("top_modules").and_then(Value::as_array) {
+            self.config.top_modules = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+        }
+        if let Some(jobs) = params.get("jobs").and_then(Value::as_u64) {
+            self.config.jobs = jobs as usize;
+        }
+        if let Some(ab) = params.get("allow_blackbox").and_then(Value::as_bool) {
+            self.config.allow_blackbox = ab;
+            self.policy.allow_unresolved_blackbox = ab;
+        }
         if let Some(cfg_path) = params.get("policy_path").and_then(Value::as_str) {
             let p = PathBuf::from(cfg_path);
             self.policy = PolicyConfig::load_from_path(&p).map_err(|e| (-32602, e.to_string()))?;
+            if self.config.allow_blackbox {
+                self.policy.allow_unresolved_blackbox = true;
+            }
             self.config.policy_path = Some(p);
         }
         if let Some(w_path) = params.get("waiver_path").and_then(Value::as_str) {
@@ -342,6 +503,33 @@ impl VeriCoreServer {
         }
 
         Ok(json!({ "ok": true }))
+    }
+
+    fn on_compile_libdb(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let mut db = LibDb::new();
+        if let Some(files) = params.get("lib_files").and_then(Value::as_array) {
+            for f in files.iter().filter_map(Value::as_str) {
+                db.load_lib_file(Path::new(f))
+                    .map_err(|e| (-32000, e.to_string()))?;
+            }
+        }
+        if let Some(dirs) = params.get("lib_dirs").and_then(Value::as_array) {
+            for d in dirs.iter().filter_map(Value::as_str) {
+                let _ = db
+                    .load_lib_dir(Path::new(d))
+                    .map_err(|e| (-32000, e.to_string()))?;
+            }
+        }
+        if let Some(out) = params.get("output_path").and_then(Value::as_str) {
+            db.save_libdb(Path::new(out))
+                .map_err(|e| (-32000, e.to_string()))?;
+        }
+        let stats = db.stats();
+        self.lib_db = Some(db);
+        Ok(json!({
+            "ok": true,
+            "stats": stats,
+        }))
     }
 
     fn on_build_index(&mut self) -> (Result<Value, (i32, String)>, Vec<Value>) {
@@ -363,6 +551,23 @@ impl VeriCoreServer {
         }
         if let Some(p) = params.get("waiver_path").and_then(Value::as_str) {
             self.config.waiver_path = Some(PathBuf::from(p));
+        }
+        if let Some(arr) = params.get("sgdc_files").and_then(Value::as_array) {
+            self.config.sgdc_files = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if !self.config.sgdc_files.is_empty() {
+            let mut merged = ConstraintSet::default();
+            for p in &self.config.sgdc_files {
+                match ConstraintSet::load_file(p) {
+                    Ok(cs) => merged.merge(cs),
+                    Err(e) => return (Err((-32602, e.to_string())), Vec::new()),
+                }
+            }
+            self.constraints = Some(merged);
         }
 
         if let Some(p) = &self.config.policy_path {
@@ -516,7 +721,7 @@ impl VeriCoreServer {
         let diags: Vec<Value> = evals
             .iter()
             .filter(|e| e.waived_by.is_none())
-            .map(|e| evaluated_to_lsp_diag(e, tier, self.revision))
+            .map(|e| evaluated_to_lsp_diag(e, tier, self.revision, None))
             .collect();
         vec![json!({
             "jsonrpc": "2.0",
@@ -531,14 +736,32 @@ impl VeriCoreServer {
     fn recompute_all_findings(&mut self) {
         let engine = RuleEngine::new(self.policy.clone());
         let mut all_findings: Vec<RuleFinding> = Vec::new();
+        let mut sources_by_file: BTreeMap<String, String> = BTreeMap::new();
 
-        for (mod_name, ir) in &self.index.irs {
+        for ir in self.index.irs.values() {
             let key = normalize_file_key(Path::new(&ir.source_file));
-            let src = self.index.file_texts.get(&key).map(String::as_str);
-            let mod_findings = engine.evaluate_module(ir, src);
-            let _ = mod_name;
-            all_findings.extend(mod_findings);
+            if let Some(src) = self.index.file_texts.get(&key) {
+                sources_by_file.insert(ir.source_file.clone(), src.clone());
+                all_findings.extend(engine.evaluate_module(ir, Some(src.as_str())));
+            } else {
+                all_findings.extend(engine.evaluate_module(ir, None));
+            }
         }
+
+        let graph_opts = GraphBuildOptions {
+            max_logic_depth: self.policy.max_logic_depth,
+            ..GraphBuildOptions::default()
+        };
+        let graph = DesignGraph::build(
+            &self.index.irs,
+            &self.index.ilms,
+            self.lib_db.as_ref(),
+            self.constraints.as_ref(),
+            &sources_by_file,
+            &self.config.top_modules,
+            &graph_opts,
+        );
+        all_findings.extend(engine.evaluate_design_l3(&graph, &sources_by_file));
 
         all_findings.sort_by(|a, b| {
             a.span
@@ -548,6 +771,11 @@ impl VeriCoreServer {
                 .then_with(|| a.span.start_col.cmp(&b.span.start_col))
                 .then_with(|| a.rule_id.cmp(&b.rule_id))
         });
+
+        let (clusters, cluster_map) = cluster_findings(&graph, &all_findings);
+        self.design_graph = graph;
+        self.clusters = clusters;
+        self.finding_clusters = cluster_map;
 
         let (evals, audit) = apply_waivers(&self.waivers, &all_findings);
         self.evaluated_findings = evals;
@@ -572,11 +800,15 @@ impl VeriCoreServer {
         let diags: Vec<Value> = self
             .evaluated_findings
             .iter()
-            .filter(|e| {
+            .enumerate()
+            .filter(|(_, e)| {
                 e.waived_by.is_none()
                     && normalize_file_key(Path::new(&e.finding.span.file)) == target_key
             })
-            .map(|e| evaluated_to_lsp_diag(e, tier, self.revision))
+            .map(|(idx, e)| {
+                let cid = self.finding_clusters.get(&idx).map(String::as_str);
+                evaluated_to_lsp_diag(e, tier, self.revision, cid)
+            })
             .collect();
 
         json!({
@@ -922,6 +1154,62 @@ impl VeriCoreServer {
         serde_json::to_value(ilm).map_err(|e| (-32000, e.to_string()))
     }
 
+    fn on_resolve_symbol(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let hier = params
+            .get("hier_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'hier_path'".to_string()))?;
+        let (mod_hier, net) = hier.rsplit_once('.').unwrap_or((hier, ""));
+        let span = self
+            .design_graph
+            .node_spans
+            .get(&(mod_hier.to_string(), net.to_string()))
+            .cloned();
+        let drivers = self.design_graph.edges_to(mod_hier, net);
+        let loads = self.design_graph.edges_from(mod_hier, net);
+        Ok(json!({
+            "hier_path": hier,
+            "span": span,
+            "drivers": drivers,
+            "loads": loads,
+        }))
+    }
+
+    fn on_get_cone_of_influence(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let hier_path = params
+            .get("hier_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'hier_path'".to_string()))?
+            .to_string();
+        let direction = match params
+            .get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("both")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "fanin" => ConeDirection::Fanin,
+            "fanout" => ConeDirection::Fanout,
+            "loop" => ConeDirection::Loop,
+            _ => ConeDirection::Both,
+        };
+        let max_depth = params.get("max_depth").and_then(Value::as_u64).unwrap_or(4) as usize;
+        let max_nodes = params
+            .get("max_nodes")
+            .and_then(Value::as_u64)
+            .unwrap_or(80) as usize;
+        let cone = extract_cone_of_influence(
+            &self.design_graph,
+            &ConeRequest {
+                hier_path,
+                direction,
+                max_depth,
+                max_nodes,
+            },
+        );
+        serde_json::to_value(cone).map_err(|e| (-32000, e.to_string()))
+    }
+
     fn on_get_diagnostics(&self, params: &Value) -> Result<Value, (i32, String)> {
         let include_waived = params
             .get("include_waived")
@@ -953,7 +1241,7 @@ impl VeriCoreServer {
     }
 
     fn on_export_sarif(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let sarif = export_sarif(&self.evaluated_findings);
+        let sarif = export_sarif_with_clusters(&self.evaluated_findings, &self.finding_clusters);
         if let Some(out_path) = params.get("output_path").and_then(Value::as_str) {
             let p = Path::new(out_path);
             if let Some(parent) = p.parent()
@@ -1083,7 +1371,12 @@ fn workspace_edit_to_lsp(edit: &vericore_lsp::WorkspaceEdit) -> Value {
     json!({ "changes": changes })
 }
 
-fn evaluated_to_lsp_diag(ef: &EvaluatedFinding, tier: u8, revision: u64) -> Value {
+fn evaluated_to_lsp_diag(
+    ef: &EvaluatedFinding,
+    tier: u8,
+    revision: u64,
+    cluster_id: Option<&str>,
+) -> Value {
     let f = &ef.finding;
     let sev = match f.severity {
         DiagSeverity::Error => 1,
@@ -1104,6 +1397,7 @@ fn evaluated_to_lsp_diag(ef: &EvaluatedFinding, tier: u8, revision: u64) -> Valu
             "signal": f.signal,
             "ast_fingerprint": f.ast_fingerprint,
             "waived_by": ef.waived_by,
+            "cluster_id": cluster_id,
         }
     })
 }
