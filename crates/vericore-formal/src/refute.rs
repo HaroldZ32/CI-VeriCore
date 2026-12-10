@@ -13,10 +13,10 @@ use crate::config::{
     StaticFindingCandidate, SynthesizedProperty,
 };
 use crate::fsm::{
-    extract_identifiers, extract_if_condition, extract_module_region,
-    strip_comments_preserving_lines,
+    extract_identifiers, extract_if_condition, extract_module_region, is_ident_char,
+    strip_comments_preserving_lines, strip_keyword_prefix,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vericore_ir::SourceSpan;
 
 /// Extracts guard predicates controlling assignments to signals mentioned in a suspected `CombLoop`.
@@ -178,7 +178,8 @@ pub fn analyze_comb_loop_guards(
         }
     }
 
-    let mutually_exclusive_reason = detect_mutual_exclusion(&guards);
+    let signal_widths = collect_signal_width_info(&stripped);
+    let mutually_exclusive_reason = detect_mutual_exclusion(&guards, &signal_widths);
     let combined_sensitization_expr = if guards.len() >= 2 {
         Some(
             guards
@@ -280,7 +281,10 @@ pub fn should_dispatch_solver_refutation(
     cfg.max_depth > 0 && !props.is_empty()
 }
 
-fn detect_mutual_exclusion(guards: &[(String, String)]) -> Option<String> {
+fn detect_mutual_exclusion(
+    guards: &[(String, String)],
+    widths: &SignalWidthInfo,
+) -> Option<String> {
     if guards.len() < 2 {
         return None;
     }
@@ -288,7 +292,7 @@ fn detect_mutual_exclusion(guards: &[(String, String)]) -> Option<String> {
         for j in (i + 1)..guards.len() {
             let a = normalize_guard(&guards[i].1);
             let b = normalize_guard(&guards[j].1);
-            if are_complementary_guards(&a, &b) {
+            if are_complementary_guards(&a, &b, widths) {
                 return Some(format!(
                     "Loop edges '{}' (guard `{}`) and '{}' (guard `{}`) are mutually exclusive; combinational cycle is unsensitizable.",
                     guards[i].0, guards[i].1, guards[j].0, guards[j].1
@@ -297,6 +301,510 @@ fn detect_mutual_exclusion(guards: &[(String, String)]) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NegKind {
+    Logical,
+    Bitwise,
+}
+
+#[derive(Default, Debug)]
+struct SignalWidthInfo {
+    /// Signals explicitly declared as 1-bit scalars.
+    one_bit: BTreeSet<String>,
+    /// Signals explicitly declared as 1D packed vectors (so single-bit select `sig[k]` is 1-bit).
+    packed_vectors: BTreeSet<String>,
+    /// Signals declared with width != 1, parameterized/unknown width, custom typedef, or integer type.
+    not_one_bit: BTreeSet<String>,
+    /// Signals with unpacked array dimensions (so `arr[k]` may be multi-bit).
+    unpacked_arrays: BTreeSet<String>,
+}
+
+impl SignalWidthInfo {
+    fn is_proven_one_bit(&self, name: &str) -> bool {
+        self.one_bit.contains(name)
+            && !self.not_one_bit.contains(name)
+            && !self.unpacked_arrays.contains(name)
+    }
+
+    fn is_proven_1d_packed(&self, name: &str) -> bool {
+        (self.packed_vectors.contains(name) || self.is_proven_one_bit(name))
+            && !self.unpacked_arrays.contains(name)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DeclWidthKind {
+    OneBit,
+    PackedVector1D,
+    MultiOrUnknown,
+}
+
+fn collect_signal_width_info(stripped: &str) -> SignalWidthInfo {
+    let mut info = SignalWidthInfo::default();
+
+    // Normalize whitespace so multi-line module headers and declarations parse uniformly.
+    let mut flat = String::with_capacity(stripped.len());
+    for line in stripped.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('`') {
+            continue;
+        }
+        flat.push_str(t);
+        flat.push(' ');
+    }
+
+    // 1. Parse ANSI module port list `module name #(...) ( ... );` if present.
+    let body_slice = if let Some(after_mod) = find_after_module_header_name(&flat) {
+        let mut rest = after_mod.trim_start();
+        // Skip optional `#(...)` parameter port list.
+        if let Some(after_hash) = rest.strip_prefix('#') {
+            let trimmed = after_hash.trim_start();
+            if let Some((_, next_pos)) = extract_paren_group(trimmed, 0) {
+                rest = trimmed[next_pos..].trim_start();
+            }
+        }
+        if rest.starts_with('(')
+            && let Some((port_list, next_pos)) = extract_paren_group(rest, 0)
+        {
+            parse_ansi_port_list(port_list, &mut info);
+            let after_ports = rest[next_pos..].trim_start();
+            after_ports.strip_prefix(';').unwrap_or(after_ports)
+        } else if let Some((_, after_semi)) = rest.split_once(';') {
+            after_semi
+        } else {
+            rest
+        }
+    } else {
+        flat.as_str()
+    };
+
+    // 2. Parse module body declarations separated by `;`.
+    for stmt in body_slice.split(';') {
+        parse_decl_statement(stmt.trim(), &mut info);
+    }
+
+    info
+}
+
+fn find_after_module_header_name(flat: &str) -> Option<&str> {
+    let mut rest = flat.trim_start();
+    // Advance until `module` keyword.
+    let bytes = rest.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if let Some(after_kw) = strip_keyword_prefix(&rest[pos..], "module") {
+            rest = after_kw.trim_start();
+            // Skip module identifier.
+            let rb = rest.as_bytes();
+            let mut i = 0;
+            while i < rb.len() && is_ident_char(rb[i]) {
+                i += 1;
+            }
+            if i > 0 {
+                return Some(&rest[i..]);
+            }
+            return None;
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn extract_paren_group(s: &str, open_idx: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx).copied() != Some(b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[open_idx + 1..idx], idx + 1));
+            }
+        }
+    }
+    None
+}
+
+fn extract_bracket_group(s: &str, open_idx: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx).copied() != Some(b'[') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[open_idx + 1..idx], idx + 1));
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut start = 0;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b',' if paren == 0 && bracket == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn parse_ansi_port_list(port_list: &str, info: &mut SignalWidthInfo) {
+    let mut inherited: Option<DeclWidthKind> = None;
+    for item in split_top_level_commas(port_list) {
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((kind, rest)) = parse_decl_prefix(item) {
+            inherited = Some(kind);
+            record_declarator(rest, kind, info);
+        } else if let Some(kind) = inherited {
+            record_declarator(item, kind, info);
+        }
+    }
+}
+
+fn parse_decl_statement(stmt: &str, info: &mut SignalWidthInfo) {
+    if stmt.is_empty() {
+        return;
+    }
+    let Some((kind, rest)) = parse_decl_prefix(stmt) else {
+        return;
+    };
+    for decl in split_top_level_commas(rest) {
+        record_declarator(decl, kind, info);
+    }
+}
+
+fn parse_decl_prefix(raw: &str) -> Option<(DeclWidthKind, &str)> {
+    let mut rest = raw.trim_start();
+    let mut saw_decl_kw = false;
+    let mut multi_int_type = false;
+
+    loop {
+        let mut matched = false;
+        for kw in [
+            "input", "output", "inout", "wire", "reg", "logic", "bit", "signed", "unsigned", "var",
+            "tri", "uwire",
+        ] {
+            if let Some(r) = strip_keyword_prefix(rest, kw) {
+                rest = r.trim_start();
+                saw_decl_kw = true;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        for kw in [
+            "int", "integer", "shortint", "longint", "byte", "time", "real",
+        ] {
+            if let Some(r) = strip_keyword_prefix(rest, kw) {
+                rest = r.trim_start();
+                saw_decl_kw = true;
+                multi_int_type = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+
+    if !saw_decl_kw {
+        return None;
+    }
+
+    if multi_int_type {
+        return Some((DeclWidthKind::MultiOrUnknown, rest));
+    }
+
+    // Consume all leading packed range groups `[hi:lo]` (e.g. `[1:0]` or `[1:0][3:0]`).
+    let mut packed_dims: Vec<&str> = Vec::new();
+    while rest.starts_with('[') {
+        if let Some((inside, next_pos)) = extract_bracket_group(rest, 0) {
+            packed_dims.push(inside.trim());
+            rest = rest[next_pos..].trim_start();
+        } else {
+            return Some((DeclWidthKind::MultiOrUnknown, rest));
+        }
+    }
+
+    // Check if there is a user-defined type name before the signal identifier
+    // (e.g., `input my_t sel` or `input my_pkg::my_t sel`).
+    if let Some((first_id, after_first)) = take_leading_ident(rest) {
+        let mut trimmed_after = after_first.trim_start();
+        if let Some(after_scope) = trimmed_after.strip_prefix("::")
+            && let Some((_, after_type)) = take_leading_ident(after_scope.trim_start())
+        {
+            let var_rest = skip_brackets(after_type.trim_start());
+            return Some((DeclWidthKind::MultiOrUnknown, var_rest));
+        }
+        trimmed_after = after_first.trim_start();
+        if !first_id.is_empty()
+            && !trimmed_after.is_empty()
+            && (trimmed_after.starts_with('[')
+                && packed_dims.is_empty()
+                && take_leading_ident(skip_brackets(trimmed_after)).is_some()
+                || take_leading_ident(trimmed_after).is_some())
+        {
+            // Custom typedef or parameterized type before variable name -> width unknown.
+            let var_rest = skip_brackets(trimmed_after);
+            return Some((DeclWidthKind::MultiOrUnknown, var_rest));
+        }
+    }
+
+    let kind = if packed_dims.is_empty() {
+        DeclWidthKind::OneBit
+    } else if packed_dims.len() == 1 {
+        if let Some((a, b)) = packed_dims[0].split_once(':')
+            && let (Some(va), Some(vb)) = (eval_sv_const_int(a), eval_sv_const_int(b))
+            && va == vb
+        {
+            DeclWidthKind::OneBit
+        } else {
+            DeclWidthKind::PackedVector1D
+        }
+    } else {
+        DeclWidthKind::MultiOrUnknown
+    };
+
+    Some((kind, rest))
+}
+
+fn skip_brackets(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with('[')
+            && let Some((_, next_pos)) = extract_bracket_group(s, 0)
+        {
+            s = &s[next_pos..];
+            continue;
+        }
+        return s.trim_start();
+    }
+}
+
+fn take_leading_ident(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut i = 0;
+    while i < bytes.len() && is_ident_char(bytes[i]) {
+        i += 1;
+    }
+    Some((&s[..i], &s[i..]))
+}
+
+fn record_declarator(decl: &str, kind: DeclWidthKind, info: &mut SignalWidthInfo) {
+    // Drop optional `= init_expr`.
+    let before_eq = decl.split('=').next().unwrap_or("").trim();
+    let Some((name, after_name)) = take_leading_ident(before_eq) else {
+        return;
+    };
+    let has_unpacked = after_name.trim_start().starts_with('[');
+    if has_unpacked {
+        info.unpacked_arrays.insert(name.to_string());
+        info.not_one_bit.insert(name.to_string());
+        return;
+    }
+    match kind {
+        DeclWidthKind::OneBit => {
+            info.one_bit.insert(name.to_string());
+        }
+        DeclWidthKind::PackedVector1D => {
+            info.packed_vectors.insert(name.to_string());
+            info.not_one_bit.insert(name.to_string());
+        }
+        DeclWidthKind::MultiOrUnknown => {
+            info.not_one_bit.insert(name.to_string());
+        }
+    }
+}
+
+fn is_atomic_unary_operand(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('(') && s.ends_with(')') && is_outer_paren_pair(s) {
+        return true;
+    }
+    // Allow chained unary prefix (`!`, `~`) on an atomic operand.
+    if let Some(rest) = s.strip_prefix('!').or_else(|| s.strip_prefix('~')) {
+        return is_atomic_unary_operand(rest);
+    }
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    for b in s.bytes() {
+        match b {
+            b'(' => paren += 1,
+            b')' => {
+                paren -= 1;
+                if paren < 0 {
+                    return false;
+                }
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return false;
+                }
+            }
+            _ if paren > 0 || bracket > 0 => {}
+            b if is_ident_char(b) || matches!(b, b'.' | b'\'') => {}
+            _ => return false,
+        }
+    }
+    paren == 0 && bracket == 0
+}
+
+fn strip_whole_negation(s: &str) -> Option<(NegKind, String)> {
+    let (kind, raw_rest) = if let Some(r) = s.strip_prefix('!') {
+        (NegKind::Logical, r)
+    } else {
+        let r = s.strip_prefix('~')?;
+        // Reject reduction operators `~&`, `~|`, `~^` (not bitwise NOT).
+        if r.starts_with('&') || r.starts_with('|') || r.starts_with('^') {
+            return None;
+        }
+        (NegKind::Bitwise, r)
+    };
+
+    if !is_atomic_unary_operand(raw_rest) {
+        return None;
+    }
+    Some((kind, normalize_guard(raw_rest)))
+}
+
+fn has_top_level_bool_op(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            _ if paren == 0 && bracket == 0 => {
+                let two = bytes.get(i..i + 2);
+                if matches!(two, Some(b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||")) {
+                    return true;
+                }
+                if bytes[i] == b'<' || bytes[i] == b'>' {
+                    let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                    let next = bytes.get(i + 1).copied().unwrap_or(0);
+                    // Exclude shifts `<<` / `>>`.
+                    if prev != bytes[i] && next != bytes[i] {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_top_level_or(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'|' if paren == 0 && bracket == 0 && bytes.get(i + 1) == Some(&b'|') => {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_proven_one_bit_expr(expr: &str, widths: &SignalWidthInfo) -> bool {
+    let s = normalize_guard(expr);
+    if s.is_empty() {
+        return false;
+    }
+
+    // 1. Plain identifier declared as 1-bit scalar.
+    if s.bytes().all(is_ident_char) && !(s.as_bytes()[0].is_ascii_digit()) {
+        return widths.is_proven_one_bit(&s);
+    }
+
+    // 2. Explicit 1-bit literal (`1'b0`, `1'b1`, `1'd0`, `1'd1`, `1'h0`, `1'h1`).
+    let lower = s.to_ascii_lowercase().replace('_', "");
+    if matches!(
+        lower.as_str(),
+        "1'b0" | "1'b1" | "1'd0" | "1'd1" | "1'h0" | "1'h1"
+    ) {
+        return true;
+    }
+
+    // 3. Single-bit select `ident[idx]` on a proven 1D packed vector or 1-bit signal (no slice `:`).
+    if let Some((base, rest)) = take_leading_ident(&s)
+        && rest.starts_with('[')
+        && let Some((inside, end_pos)) = extract_bracket_group(rest, 0)
+        && end_pos == rest.len()
+        && !inside.is_empty()
+        && !inside.contains(':')
+        && widths.is_proven_1d_packed(base)
+    {
+        return true;
+    }
+
+    // 4. Whole-expression logical negation `!x` or reduction `&x` / `|x` / `^x` / `~&x` / `~|x` / `~^x` / `^~x`.
+    if let Some(rest) = s
+        .strip_prefix('!')
+        .or_else(|| s.strip_prefix("~&"))
+        .or_else(|| s.strip_prefix("~|"))
+        .or_else(|| s.strip_prefix("~^"))
+        .or_else(|| s.strip_prefix("^~"))
+        .or_else(|| s.strip_prefix('&'))
+        .or_else(|| s.strip_prefix('|'))
+        .or_else(|| s.strip_prefix('^'))
+        && is_atomic_unary_operand(rest)
+    {
+        return true;
+    }
+
+    // 5. Top-level comparison or logical boolean operator always evaluates to 1 bit in SV.
+    has_top_level_bool_op(&s)
 }
 
 fn normalize_guard(g: &str) -> String {
@@ -327,20 +835,19 @@ fn is_outer_paren_pair(s: &str) -> bool {
     depth == 0
 }
 
-fn are_complementary_guards(a: &str, b: &str) -> bool {
-    // Check direct boolean negation: `x` vs `!x` / `~x` / `!(x)`.
-    let strip_neg = |s: &str| -> Option<String> {
-        let rest = s.strip_prefix('!').or_else(|| s.strip_prefix('~'))?;
-        Some(normalize_guard(rest))
-    };
-
-    if let Some(na) = strip_neg(a)
+fn are_complementary_guards(a: &str, b: &str, widths: &SignalWidthInfo) -> bool {
+    // Check direct whole-expression negation:
+    // - Logical negation (`!x` / `!(x)`) is complementary to `x` for any bit width.
+    // - Bitwise negation (`~x` / `~(x)`) is complementary to `x` ONLY when `x` is proven 1-bit wide.
+    if let Some((kind, na)) = strip_whole_negation(a)
         && na == b
+        && (kind == NegKind::Logical || is_proven_one_bit_expr(&na, widths))
     {
         return true;
     }
-    if let Some(nb) = strip_neg(b)
+    if let Some((kind, nb)) = strip_whole_negation(b)
         && nb == a
+        && (kind == NegKind::Logical || is_proven_one_bit_expr(&nb, widths))
     {
         return true;
     }
@@ -351,6 +858,7 @@ fn are_complementary_guards(a: &str, b: &str) -> bool {
     if let (Some((va, ca)), Some((vb, cb))) = (a.split_once("=="), b.split_once("=="))
         && va == vb
         && !va.is_empty()
+        && !has_top_level_or(va)
         && let (Some(val_a), Some(val_b)) = (eval_sv_const_int(ca), eval_sv_const_int(cb))
         && val_a != val_b
     {

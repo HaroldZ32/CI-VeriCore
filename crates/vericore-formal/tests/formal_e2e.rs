@@ -717,3 +717,348 @@ endmodule
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn codex_round2_regressions_bitwise_neg_ternary_rhs_onehot_fsm_and_oob_bounds() {
+    use vericore_formal::config::FormalCheckSelection;
+    use vericore_formal::fsm::{FsmStyle, extract_fsms};
+    use vericore_formal::refute::plan_static_refutation;
+    use vericore_formal::synth::synthesize_properties;
+
+    // 1. P1: Bitwise negation `~sel` is NOT mutually exclusive with `sel` for multi-bit or unknown widths!
+    let multibit_bitwise_loop = r#"
+module mb_bitwise_loop (
+    input  logic [1:0] sel,
+    input  logic [7:0] din,
+    output logic [7:0] a,
+    output logic [7:0] b
+);
+    assign a = sel ? b : din;
+    assign b = (~sel) ? a : din;
+endmodule
+"#;
+    let cand_mb = comb_loop_candidate(
+        "mb_bitwise_loop.a",
+        Some("a".to_string()),
+        SourceSpan::new("mb_bitwise_loop.sv", 8, 1, 8, 25).expect("span"),
+        "Combinational loop detected: a -> b -> a",
+    );
+    let (imm_mb, query_mb) = plan_static_refutation(multibit_bitwise_loop, &cand_mb, 0);
+    assert!(
+        imm_mb.is_none() && query_mb.is_some(),
+        "multi-bit sel vs ~sel is NOT mutually exclusive (e.g. 2'b01) and must dispatch solver, got imm={imm_mb:?}"
+    );
+
+    let param_bitwise_loop = r#"
+module param_bitwise_loop #(parameter W = 4) (
+    input  logic [W-1:0] sel,
+    input  logic [7:0]   din,
+    output logic [7:0]   a,
+    output logic [7:0]   b
+);
+    assign a = sel ? b : din;
+    assign b = (~sel) ? a : din;
+endmodule
+"#;
+    let cand_param = comb_loop_candidate(
+        "param_bitwise_loop.a",
+        Some("a".to_string()),
+        SourceSpan::new("param_bitwise_loop.sv", 8, 1, 8, 25).expect("span"),
+        "Combinational loop detected: a -> b -> a",
+    );
+    let (imm_param, query_param) = plan_static_refutation(param_bitwise_loop, &cand_param, 0);
+    assert!(
+        imm_param.is_none() && query_param.is_some(),
+        "parameterized-width sel vs ~sel is not proven 1-bit and must not be statically refuted"
+    );
+
+    // Logical negation `!sel` IS always complementary even for multi-bit `sel`,
+    // and `~sel` IS complementary for a proven 1-bit scalar or 1-bit packed vector select `sel[0]`.
+    let multibit_logical_loop = r#"
+module mb_logical_loop (
+    input  logic [1:0] sel,
+    input  logic [7:0] din,
+    output logic [7:0] a,
+    output logic [7:0] b
+);
+    assign a = sel ? b : din;
+    assign b = (!sel) ? a : din;
+endmodule
+"#;
+    let cand_ml = comb_loop_candidate(
+        "mb_logical_loop.a",
+        Some("a".to_string()),
+        SourceSpan::new("mb_logical_loop.sv", 8, 1, 8, 25).expect("span"),
+        "Combinational loop detected: a -> b -> a",
+    );
+    let (imm_ml, query_ml) = plan_static_refutation(multibit_logical_loop, &cand_ml, 0);
+    assert!(query_ml.is_none());
+    assert_eq!(
+        imm_ml.expect("logical !sel refutation").verdict,
+        RefutationVerdict::RefutedFalsePositive
+    );
+
+    let onebit_bitwise_loop = r#"
+module ob_bitwise_loop (
+    input  logic       sel,
+    input  logic [7:0] din,
+    output logic [7:0] a,
+    output logic [7:0] b
+);
+    assign a = sel ? b : din;
+    assign b = (~sel) ? a : din;
+endmodule
+"#;
+    let cand_ob = comb_loop_candidate(
+        "ob_bitwise_loop.a",
+        Some("a".to_string()),
+        SourceSpan::new("ob_bitwise_loop.sv", 8, 1, 8, 25).expect("span"),
+        "Combinational loop detected: a -> b -> a",
+    );
+    let (imm_ob, query_ob) = plan_static_refutation(onebit_bitwise_loop, &cand_ob, 0);
+    assert!(query_ob.is_none());
+    assert_eq!(
+        imm_ob.expect("1-bit ~sel refutation").verdict,
+        RefutationVerdict::RefutedFalsePositive
+    );
+
+    let bitsel_bitwise_loop = r#"
+module bitsel_loop (
+    input  logic [1:0] sel,
+    input  logic [7:0] din,
+    output logic [7:0] a,
+    output logic [7:0] b
+);
+    assign a = sel[0] ? b : din;
+    assign b = (~sel[0]) ? a : din;
+endmodule
+"#;
+    let cand_bs = comb_loop_candidate(
+        "bitsel_loop.a",
+        Some("a".to_string()),
+        SourceSpan::new("bitsel_loop.sv", 8, 1, 8, 25).expect("span"),
+        "Combinational loop detected: a -> b -> a",
+    );
+    let (imm_bs, query_bs) = plan_static_refutation(bitsel_bitwise_loop, &cand_bs, 0);
+    assert!(query_bs.is_none());
+    assert_eq!(
+        imm_bs.expect("1-bit select ~sel[0] refutation").verdict,
+        RefutationVerdict::RefutedFalsePositive
+    );
+
+    // 2. P2: Ternary guard extraction must strip assignment LHS (`assign q =`, `q <=`, `q =`) and handle bit slices & both branches.
+    let ternary_div_sv = r#"
+module ternary_div (
+    input  logic       clk,
+    input  logic       sel,
+    input  logic [7:0] num,
+    input  logic [7:0] den,
+    input  logic [7:0] d1,
+    input  logic [7:0] d2,
+    output logic [7:0] q_cont,
+    output logic [7:0] q_reg,
+    output logic [7:0] q_comb,
+    output logic [7:0] q_dual
+);
+    assign q_cont = (den != 0) ? num / den : 8'd0;
+    assign q_dual = sel ? (num / d1) : (num / d2);
+
+    always_ff @(posedge clk) begin
+        q_reg <= (den != 0) ? num[7:0] / den : 8'd0;
+    end
+
+    always_comb begin
+        q_comb = (den == 0) ? 8'd0 : (num / den);
+    end
+endmodule
+"#;
+    let div_props: Vec<_> = synthesize_properties(
+        "ternary_div",
+        "ternary_div.sv",
+        ternary_div_sv,
+        None,
+        &[],
+        &FormalCheckSelection::default(),
+    )
+    .into_iter()
+    .filter(|p| p.kind == FormalPropertyKind::DivByZero)
+    .collect();
+    assert!(
+        div_props.len() >= 4,
+        "expected >=4 guarded div properties, got: {div_props:#?}"
+    );
+    for p in &div_props {
+        assert!(
+            !p.expression.contains("assign")
+                && !p.expression.contains("q_cont")
+                && !p.expression.contains("q_reg")
+                && !p.expression.contains("q_comb")
+                && !p.expression.contains("q_dual")
+                && !p.expression.contains("<="),
+            "synthesized ternary guard leaked assignment LHS: {}",
+            p.expression
+        );
+    }
+    assert!(
+        div_props
+            .iter()
+            .any(|p| p.expression.contains("den != 0") && p.expression.contains("(den) != 0")),
+        "expected guarded `den != 0` division assertion: {div_props:#?}"
+    );
+    assert!(
+        div_props
+            .iter()
+            .any(|p| p.expression.contains("!((den == 0))") && p.expression.contains("(den) != 0")),
+        "expected negated false-branch `!((den == 0))` division assertion: {div_props:#?}"
+    );
+    assert!(
+        div_props
+            .iter()
+            .any(|p| p.expression.contains("(sel)") && p.expression.contains("(d1) != 0"))
+            && div_props
+                .iter()
+                .any(|p| p.expression.contains("!(sel)") && p.expression.contains("(d2) != 0")),
+        "expected separate true/false branch guards for dual-branch ternary: {div_props:#?}"
+    );
+
+    // 3. P2: Reverse-case one-hot FSM properties must use bit predicates `state[ST]` and `!(next_state[ST])`.
+    let onehot_fsm_sv = r#"
+module onehot_fsm (
+    input  logic clk,
+    input  logic rst_n,
+    input  logic go,
+    output logic busy
+);
+    localparam IDLE = 0;
+    localparam RUN  = 1;
+    localparam DONE = 2;
+
+    logic [2:0] state, next_state;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            state <= 3'b001;
+        else
+            state <= next_state;
+    end
+
+    always_comb begin
+        next_state = 3'b000;
+        busy = 1'b0;
+        case (1'b1)
+            state[IDLE]: begin
+                if (go) next_state[RUN] = 1'b1;
+                else    next_state[IDLE] = 1'b1;
+            end
+            state[RUN]: begin
+                busy = 1'b1;
+                next_state[DONE] = 1'b1;
+            end
+            state[DONE]: begin
+                next_state[IDLE] = 1'b1;
+            end
+        endcase
+    end
+endmodule
+"#;
+    let fsms = extract_fsms("onehot_fsm", "onehot_fsm.sv", onehot_fsm_sv);
+    assert_eq!(fsms.len(), 1);
+    assert_eq!(fsms[0].style, FsmStyle::OneHotReverseCase);
+    assert_eq!(fsms[0].next_state_var.as_deref(), Some("next_state"));
+    let fsm_props: Vec<_> = synthesize_properties(
+        "onehot_fsm",
+        "onehot_fsm.sv",
+        onehot_fsm_sv,
+        None,
+        &fsms,
+        &FormalCheckSelection::default(),
+    )
+    .into_iter()
+    .filter(|p| {
+        matches!(
+            p.kind,
+            FormalPropertyKind::FsmUnreachableState | FormalPropertyKind::FsmDeadlockState
+        )
+    })
+    .collect();
+    assert!(!fsm_props.is_empty());
+    assert!(
+        fsm_props
+            .iter()
+            .any(|p| p.kind == FormalPropertyKind::FsmUnreachableState
+                && p.expression == "state[RUN]"),
+        "expected bit-select reachability `state[RUN]`, got: {fsm_props:#?}"
+    );
+    assert!(
+        fsm_props
+            .iter()
+            .any(|p| p.kind == FormalPropertyKind::FsmDeadlockState
+                && p.expression == "(state[RUN]) && !(next_state[RUN])"),
+        "expected bit-select exit `(state[RUN]) && !(next_state[RUN])`, got: {fsm_props:#?}"
+    );
+    for p in &fsm_props {
+        assert!(
+            !p.expression.contains("=="),
+            "reverse-case one-hot FSM must not compare register equality `==`: {}",
+            p.expression
+        );
+    }
+
+    // 4. P2: OOB synthesis must compare representable index range against actual `[lo, hi]` bounds, not just depth.
+    let oob_bounds_sv = r#"
+module oob_bounds (
+    input  logic        [1:0] idx,
+    input  logic signed [1:0] sidx,
+    output logic        [7:0] out_offset,
+    output logic        [7:0] out_signed,
+    output logic        [7:0] out_safe,
+    output logic              out_vec_bit
+);
+    logic [7:0] mem_off  [4:7];
+    logic [7:0] mem_zero [0:3];
+    logic [7:0] mem_safe [0:3];
+    logic [7:4] vec_off;
+
+    assign out_offset  = mem_off[idx];
+    assign out_signed  = mem_zero[sidx];
+    assign out_safe    = mem_safe[idx];
+    assign out_vec_bit = vec_off[idx];
+endmodule
+"#;
+    let oob_props: Vec<_> = synthesize_properties(
+        "oob_bounds",
+        "oob_bounds.sv",
+        oob_bounds_sv,
+        None,
+        &[],
+        &FormalCheckSelection::default(),
+    )
+    .into_iter()
+    .filter(|p| p.kind == FormalPropertyKind::DynamicOob)
+    .collect();
+    assert!(
+        oob_props.iter().any(|p| {
+            p.signal.as_deref() == Some("mem_off") && p.expression == "((idx) >= 4) && ((idx) <= 7)"
+        }),
+        "2-bit unsigned idx on mem_off[4:7] must NOT be skipped; got: {oob_props:#?}"
+    );
+    assert!(
+        oob_props.iter().any(|p| {
+            p.signal.as_deref() == Some("mem_zero")
+                && p.expression == "((sidx) >= 0) && ((sidx) <= 3)"
+        }),
+        "2-bit signed sidx on mem_zero[0:3] can be negative and must NOT be skipped; got: {oob_props:#?}"
+    );
+    assert!(
+        oob_props.iter().any(|p| {
+            p.signal.as_deref() == Some("vec_off") && p.expression == "((idx) >= 4) && ((idx) <= 7)"
+        }),
+        "2-bit unsigned idx on packed vec_off[7:4] must NOT be skipped; got: {oob_props:#?}"
+    );
+    assert!(
+        !oob_props
+            .iter()
+            .any(|p| p.signal.as_deref() == Some("mem_safe")),
+        "2-bit unsigned idx on mem_safe[0:3] is provably in-bounds and should be skipped; got: {oob_props:#?}"
+    );
+}

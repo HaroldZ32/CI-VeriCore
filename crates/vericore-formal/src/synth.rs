@@ -13,9 +13,10 @@ use crate::config::{
     PropertyCheckMode, SynthesizedProperty,
 };
 use crate::fsm::{
-    FsmDescriptor, extract_balanced_parens, extract_case_header_expr, extract_identifiers,
-    extract_if_condition, extract_module_region, extract_single_ident, find_whole_word,
-    is_ident_char, line_span, strip_comments_preserving_lines, strip_keyword_prefix,
+    FsmDescriptor, FsmStyle, extract_balanced_parens, extract_case_header_expr,
+    extract_identifiers, extract_if_condition, extract_module_region, extract_single_ident,
+    find_whole_word, is_ident_char, line_span, strip_comments_preserving_lines,
+    strip_keyword_prefix,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -419,9 +420,21 @@ impl ArrayBound {
     fn max_idx(&self) -> i64 {
         self.lo.max(self.hi)
     }
-    fn depth(&self) -> u64 {
-        (self.max_idx() - self.min_idx() + 1).max(1) as u64
+}
+
+/// Returns `true` iff every value representable by an index of `width` bits (with `is_signed`)
+/// lies within the actual `[bound.min_idx(), bound.max_idx()]` range.
+fn index_always_in_bounds(width: u32, is_signed: bool, bound: &ArrayBound) -> bool {
+    if width == 0 || width >= 63 {
+        return false;
     }
+    let (min_repr, max_repr) = if is_signed {
+        let half = 1i128 << (width - 1);
+        (-half, half - 1)
+    } else {
+        (0i128, (1i128 << width) - 1)
+    };
+    min_repr >= i128::from(bound.min_idx()) && max_repr <= i128::from(bound.max_idx())
 }
 
 fn synth_dynamic_oob(
@@ -432,6 +445,8 @@ fn synth_dynamic_oob(
     seq: &mut usize,
 ) {
     let mut signal_widths: BTreeMap<String, u32> = BTreeMap::new();
+    let mut signed_signals: BTreeSet<String> = BTreeSet::new();
+    let mut packed_bounds: BTreeMap<String, ArrayBound> = BTreeMap::new();
     if let Some(ir) = module_ir {
         for p in &ir.ilm.ports {
             signal_widths.insert(p.name.clone(), p.width);
@@ -460,19 +475,26 @@ fn synth_dynamic_oob(
             }
         }
 
-        // Track unpacked array declarations: `logic [7:0] mem [0:5];` or `reg [31:0] arr [6];`
-        if let Some((arr_name, bound, packed_width)) = parse_array_or_vec_decl(t, &int_params) {
-            if let Some(b) = bound {
-                array_bounds.insert(arr_name.clone(), b);
+        // Track unpacked array declarations (`logic [7:0] mem [0:5];` or `reg [31:0] arr [6];`),
+        // packed vector bounds (`logic [7:4] vec;`), widths, and signedness.
+        if let Some(decl) = parse_array_or_vec_decl(t, &int_params) {
+            if decl.is_signed {
+                signed_signals.insert(decl.name.clone());
             }
-            if let Some(w) = packed_width {
-                signal_widths.entry(arr_name).or_insert(w);
+            if let Some(b) = decl.unpacked {
+                array_bounds.insert(decl.name.clone(), b);
+            }
+            if let Some(pb) = decl.packed {
+                packed_bounds.insert(decl.name.clone(), pb);
+            }
+            if let Some(w) = decl.packed_width {
+                signal_widths.entry(decl.name).or_insert(w);
             }
         }
     }
 
-    // Also include packed vectors from `signal_widths` with non-power-of-two width or width > 1
-    // when indexed by a variable whose max representable value can exceed the bound.
+    // Also include packed vectors from `signal_widths` / `packed_bounds` with width > 1
+    // when indexed by a variable whose representable range can fall outside the actual bounds.
     let mut seen_checks: BTreeSet<(String, String)> = BTreeSet::new();
 
     for (line_idx, raw_line) in stripped.lines().enumerate() {
@@ -506,19 +528,20 @@ fn synth_dynamic_oob(
                         {
                             continue;
                         }
+                        let idx_ident = extract_single_ident(idx_expr);
+                        let idx_is_signed = idx_ident.is_some_and(|id| signed_signals.contains(id));
                         if let Some(bound) = array_bounds.get(ident) {
-                            let idx_can_overflow = match extract_single_ident(idx_expr)
-                                .and_then(|id| signal_widths.get(id).copied())
-                            {
-                                Some(w) if w < 31 => (1u64 << w) > bound.depth(),
-                                _ => true,
-                            };
-                            if idx_can_overflow
+                            let idx_can_oob =
+                                match idx_ident.and_then(|id| signal_widths.get(id).copied()) {
+                                    Some(w) => !index_always_in_bounds(w, idx_is_signed, bound),
+                                    None => true,
+                                };
+                            if idx_can_oob
                                 && seen_checks.insert((ident.to_string(), idx_expr.to_string()))
                             {
                                 let id = format!("vc_prop_oob_{}", *seq);
                                 *seq += 1;
-                                let expr = if bound.min_idx() == 0 {
+                                let expr = if bound.min_idx() == 0 && !idx_is_signed {
                                     format!("({idx_expr}) <= {}", bound.max_idx())
                                 } else {
                                     format!(
@@ -545,29 +568,44 @@ fn synth_dynamic_oob(
                             }
                         } else if let Some(&vec_w) = signal_widths.get(ident)
                             && vec_w > 1
-                            && let Some(idx_w) = extract_single_ident(idx_expr)
-                                .and_then(|id| signal_widths.get(id).copied())
-                            && idx_w < 31
-                            && (1u64 << idx_w) > u64::from(vec_w)
-                            && seen_checks.insert((ident.to_string(), idx_expr.to_string()))
+                            && let Some(idx_w) =
+                                idx_ident.and_then(|id| signal_widths.get(id).copied())
                         {
-                            let id = format!("vc_prop_oob_{}", *seq);
-                            *seq += 1;
-                            props.push(SynthesizedProperty {
-                                id,
-                                kind: FormalPropertyKind::DynamicOob,
-                                check_mode: PropertyCheckMode::SafetyAssert,
-                                rule_id: FormalPropertyKind::DynamicOob
-                                    .rule_id()
-                                    .map(str::to_string),
-                                expression: format!("({idx_expr}) < {vec_w}"),
-                                description: format!(
-                                    "Dynamic bit index '{idx_expr}' (width {idx_w}) on vector '{ident}[{}:0]' may exceed bounds",
-                                    vec_w - 1
-                                ),
-                                signal: Some(ident.to_string()),
-                                span: line_span(source_file, line_no),
-                            });
+                            let fallback_bound = ArrayBound {
+                                lo: 0,
+                                hi: i64::from(vec_w) - 1,
+                            };
+                            let p_bound = packed_bounds.get(ident).unwrap_or(&fallback_bound);
+                            if !index_always_in_bounds(idx_w, idx_is_signed, p_bound)
+                                && seen_checks.insert((ident.to_string(), idx_expr.to_string()))
+                            {
+                                let id = format!("vc_prop_oob_{}", *seq);
+                                *seq += 1;
+                                let expr = if p_bound.min_idx() == 0 && !idx_is_signed {
+                                    format!("({idx_expr}) <= {}", p_bound.max_idx())
+                                } else {
+                                    format!(
+                                        "(({idx_expr}) >= {}) && (({idx_expr}) <= {})",
+                                        p_bound.min_idx(),
+                                        p_bound.max_idx()
+                                    )
+                                };
+                                props.push(SynthesizedProperty {
+                                    id,
+                                    kind: FormalPropertyKind::DynamicOob,
+                                    check_mode: PropertyCheckMode::SafetyAssert,
+                                    rule_id: FormalPropertyKind::DynamicOob
+                                        .rule_id()
+                                        .map(str::to_string),
+                                    expression: expr,
+                                    description: format!(
+                                        "Dynamic bit index '{idx_expr}' (width {idx_w}) on vector '{ident}[{}:{}]' may exceed bounds",
+                                        p_bound.lo, p_bound.hi
+                                    ),
+                                    signal: Some(ident.to_string()),
+                                    span: line_span(source_file, line_no),
+                                });
+                            }
                         }
                     }
                 }
@@ -726,15 +764,9 @@ fn synth_div_and_overflow(
                         {
                             let mut active_guards: Vec<String> =
                                 guard_stack.iter().map(|(_, g)| format!("({g})")).collect();
-                            // Also preserve ternary inline guard (`(den != 0) ? (num / den) : 0`).
-                            if let Some((t_cond, t_true, t_false)) = split_ternary(t) {
-                                let op_ch = bytes[i] as char;
-                                if t_true.contains(op_ch) && !t_false.contains(op_ch) {
-                                    active_guards.push(format!("({})", t_cond.trim()));
-                                } else if t_false.contains(op_ch) && !t_true.contains(op_ch) {
-                                    active_guards.push(format!("!({})", t_cond.trim()));
-                                }
-                            }
+                            // Also preserve ternary inline guard(s) extracted strictly from the
+                            // assignment RHS / subexpression enclosing byte offset `i`.
+                            active_guards.extend(extract_ternary_guards_for_offset(t, i));
                             let guard_key = active_guards.join(" && ");
                             if seen_div.insert((denom.clone(), guard_key.clone())) {
                                 let id = format!("vc_prop_div0_{}", *seq);
@@ -1175,10 +1207,16 @@ fn synth_fsm_properties(
 ) {
     for fsm in fsms {
         let reg = &fsm.state_reg;
+        let is_reverse_one_hot = fsm.style == FsmStyle::OneHotReverseCase;
         for st in &fsm.states {
             if fsm.reset_state.as_deref() != Some(st.name.as_str()) {
                 let id = format!("vc_prop_fsm_reach_{}", *seq);
                 *seq += 1;
+                let reach_expr = if is_reverse_one_hot {
+                    format!("{reg}[{}]", st.name)
+                } else {
+                    format!("({reg}) == ({})", st.name)
+                };
                 props.push(SynthesizedProperty {
                     id,
                     kind: FormalPropertyKind::FsmUnreachableState,
@@ -1186,7 +1224,7 @@ fn synth_fsm_properties(
                     rule_id: FormalPropertyKind::FsmUnreachableState
                         .rule_id()
                         .map(str::to_string),
-                    expression: format!("({reg}) == ({})", st.name),
+                    expression: reach_expr,
                     description: format!(
                         "FSM '{reg}' state '{}' must be reachable from reset",
                         st.name
@@ -1197,10 +1235,16 @@ fn synth_fsm_properties(
             }
 
             // Deadlock check: if `next_state_var` exists, verify that from state `st`,
-            // `next_state != st` is reachable; otherwise verify `state != st` after entering `st`.
+            // an exit transition (`next_state != st`, or `!next_state[st]` for reverse-case
+            // one-hot FSMs) is reachable.
             if let Some(nxt) = &fsm.next_state_var {
                 let id = format!("vc_prop_fsm_exit_{}", *seq);
                 *seq += 1;
+                let exit_expr = if is_reverse_one_hot {
+                    format!("({reg}[{}]) && !({nxt}[{}])", st.name, st.name)
+                } else {
+                    format!("(({reg}) == ({})) && (({nxt}) != ({}))", st.name, st.name)
+                };
                 props.push(SynthesizedProperty {
                     id,
                     kind: FormalPropertyKind::FsmDeadlockState,
@@ -1208,7 +1252,7 @@ fn synth_fsm_properties(
                     rule_id: FormalPropertyKind::FsmDeadlockState
                         .rule_id()
                         .map(str::to_string),
-                    expression: format!("(({reg}) == ({})) && (({nxt}) != ({}))", st.name, st.name),
+                    expression: exit_expr,
                     description: format!(
                         "FSM '{reg}' state '{}' must have a reachable exit transition (non-deadlock)",
                         st.name
@@ -1245,22 +1289,52 @@ fn is_decl_line(t: &str) -> bool {
     .any(|kw| strip_keyword_prefix(t, kw).is_some())
 }
 
-fn parse_array_or_vec_decl(
-    line: &str,
-    params: &BTreeMap<String, i64>,
-) -> Option<(String, Option<ArrayBound>, Option<u32>)> {
+struct ParsedDecl {
+    name: String,
+    unpacked: Option<ArrayBound>,
+    packed: Option<ArrayBound>,
+    packed_width: Option<u32>,
+    is_signed: bool,
+}
+
+fn parse_array_or_vec_decl(line: &str, params: &BTreeMap<String, i64>) -> Option<ParsedDecl> {
     let mut rest = line.trim();
     // Consume leading direction/type keywords.
     let mut saw_type = false;
+    let mut is_signed = false;
+    let mut explicit_unsigned = false;
+    let mut builtin_int_width: Option<u32> = None;
     loop {
         let mut matched = false;
         for kw in [
-            "input", "output", "inout", "wire", "reg", "logic", "bit", "signed", "unsigned",
+            "input", "output", "inout", "wire", "reg", "logic", "bit", "signed", "unsigned", "int",
+            "integer", "shortint", "longint", "byte",
         ] {
             if let Some(r) = strip_keyword_prefix(rest, kw) {
                 rest = r.trim_start();
                 saw_type = true;
                 matched = true;
+                match kw {
+                    "signed" => is_signed = true,
+                    "unsigned" => explicit_unsigned = true,
+                    "int" | "integer" => {
+                        is_signed = true;
+                        builtin_int_width = Some(32);
+                    }
+                    "shortint" => {
+                        is_signed = true;
+                        builtin_int_width = Some(16);
+                    }
+                    "longint" => {
+                        is_signed = true;
+                        builtin_int_width = Some(64);
+                    }
+                    "byte" => {
+                        is_signed = true;
+                        builtin_int_width = Some(8);
+                    }
+                    _ => {}
+                }
                 break;
             }
         }
@@ -1271,13 +1345,18 @@ fn parse_array_or_vec_decl(
     if !saw_type {
         return None;
     }
+    if explicit_unsigned {
+        is_signed = false;
+    }
 
     // Optional packed range `[hi:lo]` before signal name.
-    let mut packed_width: Option<u32> = None;
+    let mut packed: Option<ArrayBound> = None;
+    let mut packed_width: Option<u32> = builtin_int_width;
     if rest.starts_with('[')
         && let Some((inside, next_pos)) = extract_bracket_slice(rest, 0)
     {
         if let Some((a, b)) = parse_range_bounds(inside, params) {
+            packed = Some(ArrayBound { lo: a, hi: b });
             packed_width = Some(((a - b).abs() + 1) as u32);
         }
         rest = rest[next_pos..].trim_start();
@@ -1312,7 +1391,13 @@ fn parse_array_or_vec_decl(
         }
     }
 
-    Some((name, unpacked, packed_width))
+    Some(ParsedDecl {
+        name,
+        unpacked,
+        packed,
+        packed_width,
+        is_signed,
+    })
 }
 
 fn parse_range_bounds(inside: &str, params: &BTreeMap<String, i64>) -> Option<(i64, i64)> {
@@ -1447,26 +1532,202 @@ fn parse_simple_binop(rhs: &str) -> Option<(char, &str, &str)> {
     None
 }
 
-fn split_ternary(s: &str) -> Option<(&str, &str, &str)> {
+fn split_ternary_spans(s: &str) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
     let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut ternary_depth = 0i32;
     let mut q_pos = None;
     let mut c_pos = None;
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'(' => paren += 1,
             b')' => paren -= 1,
-            b'?' if paren == 0 && q_pos.is_none() => q_pos = Some(i),
-            b':' if paren == 0 && q_pos.is_some() => {
-                c_pos = Some(i);
-                break;
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'?' if paren == 0 && bracket == 0 => {
+                if q_pos.is_none() {
+                    q_pos = Some(i);
+                }
+                ternary_depth += 1;
+            }
+            b':' if paren == 0 && bracket == 0 && ternary_depth > 0 => {
+                // Skip `::` scope resolution operators if any.
+                let prev_c = i > 0 && bytes[i - 1] == b':';
+                let next_c = i + 1 < bytes.len() && bytes[i + 1] == b':';
+                if !prev_c && !next_c {
+                    ternary_depth -= 1;
+                    if ternary_depth == 0 {
+                        c_pos = Some(i);
+                        break;
+                    }
+                }
             }
             _ => {}
         }
     }
-    let q = q_pos?;
-    let c = c_pos?;
+    Some((q_pos?, c_pos?))
+}
+
+fn split_ternary(s: &str) -> Option<(&str, &str, &str)> {
+    let (q, c) = split_ternary_spans(s)?;
     Some((&s[..q], &s[q + 1..c], &s[c + 1..]))
+}
+
+/// Extracts all enclosing ternary execution guard predicates for an operator at byte offset
+/// `op_offset` on `line`, strictly after stripping statement prefixes (`if (...)`, `else`,
+/// `begin`, `assign`) and the assignment LHS (`lhs =` / `lhs <=`).
+fn extract_ternary_guards_for_offset(line: &str, op_offset: usize) -> Vec<String> {
+    if op_offset >= line.len() {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+
+    // 1. Narrow to the `;`-delimited statement containing `op_offset`.
+    let mut cur_start = line[..op_offset].rfind(';').map_or(0, |p| p + 1);
+    let mut cur_end = line[op_offset..]
+        .find(';')
+        .map_or(line.len(), |rel| op_offset + rel);
+
+    let trim_bounds = |s: &str, mut lo: usize, mut hi: usize| -> (usize, usize) {
+        let b = s.as_bytes();
+        while lo < hi && b[lo].is_ascii_whitespace() {
+            lo += 1;
+        }
+        while hi > lo && b[hi - 1].is_ascii_whitespace() {
+            hi -= 1;
+        }
+        (lo, hi)
+    };
+
+    (cur_start, cur_end) = trim_bounds(line, cur_start, cur_end);
+
+    // 2. Peel leading statement/control keywords (`end`, `else`, `if (...)`, `begin`, `assign`).
+    let mut inside_control_cond = false;
+    loop {
+        let slice = &line[cur_start..cur_end];
+        if let Some(rest) = strip_keyword_prefix(slice, "end")
+            .or_else(|| strip_keyword_prefix(slice, "else"))
+            .or_else(|| strip_keyword_prefix(slice, "begin"))
+            .or_else(|| strip_keyword_prefix(slice, "assign"))
+        {
+            let advance = slice.len() - rest.len();
+            let new_start = cur_start + advance;
+            if new_start <= op_offset {
+                (cur_start, cur_end) = trim_bounds(line, new_start, cur_end);
+                continue;
+            }
+        }
+        if let Some(after_if) = strip_keyword_prefix(slice, "if") {
+            let ws_off = slice.len() - after_if.len();
+            let after_ws = after_if.trim_start();
+            let paren_open = cur_start + ws_off + (after_if.len() - after_ws.len());
+            if bytes.get(paren_open) == Some(&b'(')
+                && let Some((_, after_paren)) = extract_balanced_parens(&line[paren_open..cur_end])
+            {
+                let paren_close = cur_end - after_paren.len();
+                if op_offset >= paren_close {
+                    (cur_start, cur_end) = trim_bounds(line, paren_close, cur_end);
+                    continue;
+                } else if op_offset > paren_open && op_offset < paren_close {
+                    // Operator lies inside the `if (...)` condition expression itself.
+                    (cur_start, cur_end) = trim_bounds(line, paren_open + 1, paren_close - 1);
+                    inside_control_cond = true;
+                    break;
+                }
+            }
+        }
+        break;
+    }
+
+    // 3. Extract the assignment RHS (`lhs = rhs` or `lhs <= rhs`) before scanning ternaries.
+    if !inside_control_cond {
+        let slice = &line[cur_start..cur_end];
+        let sb = slice.as_bytes();
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut i = 0;
+        while i < sb.len() {
+            let abs = cur_start + i;
+            if abs >= op_offset {
+                break;
+            }
+            match sb[i] {
+                b'(' => paren += 1,
+                b')' => paren -= 1,
+                b'[' => bracket += 1,
+                b']' => bracket -= 1,
+                b'?' if paren == 0 && bracket == 0 => {
+                    // Reached ternary before any assignment operator; stop looking for LHS.
+                    break;
+                }
+                b'<' if paren == 0 && bracket == 0 && sb.get(i + 1) == Some(&b'=') => {
+                    let rhs_start = abs + 2;
+                    if rhs_start <= op_offset {
+                        (cur_start, cur_end) = trim_bounds(line, rhs_start, cur_end);
+                    }
+                    break;
+                }
+                b'=' if paren == 0 && bracket == 0 => {
+                    let prev = if i > 0 { sb[i - 1] } else { 0 };
+                    let next = sb.get(i + 1).copied().unwrap_or(0);
+                    if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                        let rhs_start = abs + 1;
+                        if rhs_start <= op_offset {
+                            (cur_start, cur_end) = trim_bounds(line, rhs_start, cur_end);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    // 4. Descend through nested outer parens and ternary branches enclosing `op_offset`.
+    let mut guards = Vec::new();
+    loop {
+        (cur_start, cur_end) = trim_bounds(line, cur_start, cur_end);
+        if cur_start >= cur_end || op_offset < cur_start || op_offset >= cur_end {
+            break;
+        }
+        let slice = &line[cur_start..cur_end];
+        if slice.starts_with('(')
+            && slice.ends_with(')')
+            && let Some((_, after_paren)) = extract_balanced_parens(slice)
+            && after_paren.is_empty()
+            && op_offset > cur_start
+            && op_offset + 1 < cur_end
+        {
+            cur_start += 1;
+            cur_end -= 1;
+            continue;
+        }
+        let Some((q_rel, c_rel)) = split_ternary_spans(slice) else {
+            break;
+        };
+        let q_abs = cur_start + q_rel;
+        let c_abs = cur_start + c_rel;
+        let cond = line[cur_start..q_abs].trim();
+        if op_offset > q_abs && op_offset < c_abs {
+            if !cond.is_empty() {
+                guards.push(format!("({cond})"));
+            }
+            cur_start = q_abs + 1;
+            cur_end = c_abs;
+        } else if op_offset > c_abs {
+            if !cond.is_empty() {
+                guards.push(format!("!({cond})"));
+            }
+            cur_start = c_abs + 1;
+        } else {
+            // Operator is inside the ternary condition itself.
+            cur_end = q_abs;
+        }
+    }
+
+    guards
 }
 
 fn is_high_z_literal(s: &str) -> bool {
