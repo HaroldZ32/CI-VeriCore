@@ -141,8 +141,8 @@ fn m4_vcilm_hierarchical_export_top_integration_waiver_promotion_and_mixed_vhdl_
     );
     let clean_rep: Value = serde_json::from_str(&fs::read_to_string(&clean_json).unwrap()).unwrap();
     assert_eq!(
-        clean_rep["total_modules"], 1,
-        "ONLY top_clean should be elaborated; subsys_top & leaf_comb come from .vcilm!"
+        clean_rep["total_modules"], 2,
+        "ONLY top_clean (SV) and vhdl_filter (VHDL) should be elaborated; subsys_top & leaf_comb come from .vcilm!"
     );
     assert_eq!(clean_rep["abstracted_modules"], 1);
     assert_eq!(clean_rep["vhdl_entities"], 1);

@@ -43,6 +43,7 @@ struct ProcInit {
 
 fn comb_assign_logic_weight(
     is_procedural: bool,
+    is_vhdl: bool,
     src_lines: &[&str],
     start_line: u32,
     end_line: u32,
@@ -60,11 +61,15 @@ fn comb_assign_logic_weight(
         .saturating_sub(1) as usize;
     let hi = hi.min(src_lines.len() - 1);
 
-    // Join the assignment lines stripping `//` line comments and preprocessor directives (`ifdef/...).
+    // Join the assignment lines stripping line comments (`//` or `--`) and preprocessor directives.
     let mut joined = String::new();
     for &raw in &src_lines[lo..=hi] {
-        let code = raw.split("//").next().unwrap_or(raw).trim();
-        if code.is_empty() || code.starts_with('`') {
+        let code = if is_vhdl {
+            raw.split("--").next().unwrap_or(raw).trim()
+        } else {
+            raw.split("//").next().unwrap_or(raw).trim()
+        };
+        if code.is_empty() || (!is_vhdl && code.starts_with('`')) {
             continue;
         }
         if !joined.is_empty() {
@@ -76,8 +81,16 @@ fn comb_assign_logic_weight(
         }
     }
 
-    let Some((_, rhs_with_tail)) = joined.split_once('=') else {
-        return 1;
+    let rhs_with_tail = if is_vhdl {
+        let Some((_, r)) = joined.split_once("<=") else {
+            return 1;
+        };
+        r
+    } else {
+        let Some((_, r)) = joined.split_once('=') else {
+            return 1;
+        };
+        r
     };
     let Some((rhs, _)) = rhs_with_tail.split_once(';') else {
         return 1;
@@ -85,6 +98,19 @@ fn comb_assign_logic_weight(
     let rhs = rhs.trim();
     if rhs.is_empty() {
         return 1;
+    }
+    if is_vhdl {
+        let low = format!(" {} ", rhs.to_ascii_lowercase());
+        let has_vhdl_op = low.contains(" not ")
+            || low.contains(" and ")
+            || low.contains(" or ")
+            || low.contains(" xor ")
+            || low.contains(" nand ")
+            || low.contains(" nor ")
+            || low.contains(" xnor ")
+            || low.contains(" when ")
+            || rhs.contains(['+', '-', '*', '/', '&']);
+        return if has_vhdl_op { 1 } else { 0 };
     }
     let is_pure_wire = rhs.bytes().all(|b| {
         b.is_ascii_alphanumeric()
@@ -241,6 +267,10 @@ pub(crate) fn analyze_comb_loops_and_depth(
     for inst in instances {
         let Some(ir) = irs.get(&inst.module_name) else {
             continue;
+        };
+        let is_vhdl = {
+            let fl = ir.source_file.to_ascii_lowercase();
+            fl.ends_with(".vhd") || fl.ends_with(".vhdl")
         };
         let src_lines: Vec<&str> = sources
             .get(&ir.source_file)
@@ -404,6 +434,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                     let src_sig_id = graph.intern_sig(&inst.hier, &load.source_net);
                     let weight = comb_assign_logic_weight(
                         is_procedural,
+                        is_vhdl,
                         &src_lines,
                         drv.span.start_line,
                         drv.span.end_line,
@@ -803,10 +834,43 @@ fn pruned_rhs_idents_from_case_analysis(
     }
 
     let rhs = line_text
-        .split_once('=')
+        .split_once("<=")
+        .or_else(|| line_text.split_once('='))
         .map_or(line_text, |(_, r)| r)
         .trim()
         .trim_end_matches(';');
+
+    // Case 0 (VHDL): Conditional concurrent assignment `t_expr when cond = '1' else f_expr`
+    let rhs_low = rhs.to_ascii_lowercase();
+    if let Some(when_pos) = rhs_low.find(" when ")
+        && let Some(else_rel) = rhs_low[when_pos + 6..].find(" else ")
+    {
+        let true_part = rhs[..when_pos].trim();
+        let cond_raw = rhs[when_pos + 6..when_pos + 6 + else_rel].trim();
+        let false_part = rhs[when_pos + 6 + else_rel + 6..].trim();
+        if let Some((clhs, crhs)) = cond_raw.split_once('=') {
+            let cond_sig = clhs.trim().trim_matches(['(', ')']).trim();
+            let expect_val = match crhs.trim().trim_matches(['(', ')']).trim() {
+                "'0'" => Some(0u8),
+                "'1'" => Some(1u8),
+                _ => None,
+            };
+            if let (Some(actual_v), Some(exp_v)) =
+                (is_case_constant(Some(cs), hier, cond_sig), expect_val)
+            {
+                let cond_true = actual_v == exp_v;
+                let dead_branch = if cond_true { false_part } else { true_part };
+                let live_branch = if cond_true { true_part } else { false_part };
+                let live_idents: HashSet<String> =
+                    extract_identifiers(live_branch).into_iter().collect();
+                for id in extract_identifiers(dead_branch) {
+                    if !live_idents.contains(&id) {
+                        pruned.insert(id);
+                    }
+                }
+            }
+        }
+    }
 
     // Case 1: Ternary mux `cond ? true_branch : false_branch`
     if let Some((cond_part, rest)) = rhs.split_once('?')
@@ -916,15 +980,33 @@ pub(crate) fn extract_conn_signals(
 fn parse_simple_slice(expr: &str, sig: &str) -> Option<(u32, u32)> {
     let idx = expr.find(sig)?;
     let rest = expr[idx + sig.len()..].trim_start();
-    let inner = rest.strip_prefix('[')?.split(']').next()?.trim();
-    if let Some((a, b)) = inner.split_once(':') {
-        let hi = a.trim().parse::<u32>().ok()?;
-        let lo = b.trim().parse::<u32>().ok()?;
-        Some((hi, lo))
-    } else {
+    if let Some(bracket_rest) = rest.strip_prefix('[') {
+        let inner = bracket_rest.split(']').next()?.trim();
+        if let Some((a, b)) = inner.split_once(':') {
+            let hi = a.trim().parse::<u32>().ok()?;
+            let lo = b.trim().parse::<u32>().ok()?;
+            return Some((hi, lo));
+        }
         let bit = inner.parse::<u32>().ok()?;
-        Some((bit, bit))
+        return Some((bit, bit));
     }
+    if let Some(paren_rest) = rest.strip_prefix('(') {
+        let inner = paren_rest.split(')').next()?.trim();
+        let inner_l = inner.to_ascii_lowercase();
+        if let Some(pos) = inner_l.find("downto") {
+            let hi = inner[..pos].trim().parse::<u32>().ok()?;
+            let lo = inner[pos + 6..].trim().parse::<u32>().ok()?;
+            return Some((hi, lo));
+        }
+        if let Some(pos) = inner_l.find("to") {
+            let lo = inner[..pos].trim().parse::<u32>().ok()?;
+            let hi = inner[pos + 2..].trim().parse::<u32>().ok()?;
+            return Some((hi, lo));
+        }
+        let bit = inner.parse::<u32>().ok()?;
+        return Some((bit, bit));
+    }
+    None
 }
 
 /// Iterative Tarjan's Strongly Connected Components algorithm over compact `u32` vertices.

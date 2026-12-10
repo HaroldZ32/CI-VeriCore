@@ -75,10 +75,12 @@ fn filelist_classifies_verilog_sv_and_vhdl_sources_without_feeding_vhdl_to_slang
     })
     .expect("cold build mixed SV + VHDL");
 
-    assert_eq!(report.total_modules, 2);
+    assert_eq!(report.total_modules, 4);
     assert_eq!(report.vhdl_entities, 2);
     assert!(db.get_ilm("block").is_some());
+    assert!(db.get_ir("block").is_some());
     assert!(db.get_ilm("helper").is_some());
+    assert!(db.get_ir("helper").is_some());
     assert!(db.collect_diagnostics().is_empty());
 
     let _ = fs::remove_dir_all(&dir);

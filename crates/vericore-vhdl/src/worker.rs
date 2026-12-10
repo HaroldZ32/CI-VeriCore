@@ -3,7 +3,7 @@
 
 use crate::config::{ExtractedVhdlEntity, VhdlAnalysisResult, VhdlConfig};
 use crate::discovery::discover_vhdl_toolchain;
-use crate::parser::extract_vhdl_sources;
+use crate::parser::extract_vhdl_sources_with_stubs;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use vericore_ir::{DiagSeverity, Diagnostic, HierPath, SourceSpan};
+use vericore_ir::{DiagSeverity, Diagnostic, HierPath, ModuleStub, SourceSpan};
 
 const MAX_CAPTURED_BYTES: usize = 512 * 1024;
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -57,6 +57,17 @@ struct ExternalWorkerPayload {
 /// extractor and reports the reason in [`VhdlAnalysisResult::degraded_reason`].
 #[must_use]
 pub fn analyze_vhdl_files(files: &[(PathBuf, String)], cfg: &VhdlConfig) -> VhdlAnalysisResult {
+    analyze_vhdl_files_with_stubs(files, &[], cfg)
+}
+
+/// Analyzes VHDL source files with visibility into external module stubs (SystemVerilog modules,
+/// Liberty cells, `.vcilm` abstracts) for full cross-language port resolution & lint parity.
+#[must_use]
+pub fn analyze_vhdl_files_with_stubs(
+    files: &[(PathBuf, String)],
+    external_stubs: &[ModuleStub],
+    cfg: &VhdlConfig,
+) -> VhdlAnalysisResult {
     if files.is_empty() {
         return VhdlAnalysisResult {
             backend_used: "none".to_string(),
@@ -68,12 +79,14 @@ pub fn analyze_vhdl_files(files: &[(PathBuf, String)], cfg: &VhdlConfig) -> Vhdl
         .iter()
         .map(|(p, c)| (p.to_string_lossy().into_owned(), c.clone()))
         .collect();
-    let (builtin_entities, mut diagnostics) = extract_vhdl_sources(&str_files);
+    let (builtin_entities, mut diagnostics, package_files) =
+        extract_vhdl_sources_with_stubs(&str_files, external_stubs);
 
     if !cfg.enable_external_worker {
         return VhdlAnalysisResult {
             entities: builtin_entities,
             diagnostics,
+            package_files,
             backend_used: "builtin_only".to_string(),
             degraded_reason: None,
         };
@@ -90,6 +103,7 @@ pub fn analyze_vhdl_files(files: &[(PathBuf, String)], cfg: &VhdlConfig) -> Vhdl
                 return VhdlAnalysisResult {
                     entities: merged_entities,
                     diagnostics,
+                    package_files,
                     backend_used: "external_worker".to_string(),
                     degraded_reason: None,
                 };
@@ -98,6 +112,7 @@ pub fn analyze_vhdl_files(files: &[(PathBuf, String)], cfg: &VhdlConfig) -> Vhdl
                 return VhdlAnalysisResult {
                     entities: builtin_entities,
                     diagnostics,
+                    package_files,
                     backend_used: "builtin_fallback".to_string(),
                     degraded_reason: Some(reason),
                 };
@@ -108,12 +123,20 @@ pub fn analyze_vhdl_files(files: &[(PathBuf, String)], cfg: &VhdlConfig) -> Vhdl
     // 2. Otherwise, if `ghdl` is available, run isolated `ghdl -a` in a sandbox directory to
     //    augment built-in entity ILMs with full IEEE-1076 semantic/type diagnostics.
     if let Some(ghdl_bin) = status.ghdl.path.as_deref() {
-        match run_ghdl_analyze(ghdl_bin, files, &cfg.vhdl_std, cfg.timeout_sec) {
+        match run_ghdl_analyze(
+            ghdl_bin,
+            files,
+            &builtin_entities,
+            &package_files,
+            &cfg.vhdl_std,
+            cfg.timeout_sec,
+        ) {
             Ok(ghdl_diags) => {
                 diagnostics.extend(ghdl_diags);
                 return VhdlAnalysisResult {
                     entities: builtin_entities,
                     diagnostics,
+                    package_files,
                     backend_used: "ghdl_and_builtin".to_string(),
                     degraded_reason: None,
                 };
@@ -122,6 +145,7 @@ pub fn analyze_vhdl_files(files: &[(PathBuf, String)], cfg: &VhdlConfig) -> Vhdl
                 return VhdlAnalysisResult {
                     entities: builtin_entities,
                     diagnostics,
+                    package_files,
                     backend_used: "builtin_fallback".to_string(),
                     degraded_reason: Some(reason),
                 };
@@ -133,6 +157,7 @@ pub fn analyze_vhdl_files(files: &[(PathBuf, String)], cfg: &VhdlConfig) -> Vhdl
     VhdlAnalysisResult {
         entities: builtin_entities,
         diagnostics,
+        package_files,
         backend_used: "builtin_only".to_string(),
         degraded_reason: status.ghdl.hint,
     }
@@ -147,8 +172,16 @@ fn merge_entities(
         by_lower.insert(e.entity_name.to_ascii_lowercase(), e);
     }
     for mut e in primary {
+        let key = e.entity_name.to_ascii_lowercase();
         e.ilm.compute_hashes();
-        by_lower.insert(e.entity_name.to_ascii_lowercase(), e);
+        // If external JSON worker omitted full `ModuleIr`, preserve built-in `ir` so L2/L3/LSP stay complete.
+        if e.ir.module_name.is_empty()
+            && let Some(prev) = by_lower.get(&key)
+        {
+            e.ir = prev.ir.clone();
+            e.ir.ilm = e.ilm.clone();
+        }
+        by_lower.insert(key, e);
     }
     by_lower.into_values().collect()
 }
@@ -203,9 +236,152 @@ fn run_external_json_worker(
     })
 }
 
+fn detect_vhdl_work_library(files: &[(PathBuf, String)]) -> Option<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, content) in files {
+        for raw_line in content.lines() {
+            let line = raw_line.split("--").next().unwrap_or("").trim();
+            if line.len() > 8
+                && line[..7].eq_ignore_ascii_case("library")
+                && !line.as_bytes()[7].is_ascii_alphanumeric()
+            {
+                let rest = line[7..].split(';').next().unwrap_or("");
+                for tok in rest.split(',') {
+                    let lib = tok.trim().to_ascii_lowercase();
+                    if !lib.is_empty()
+                        && lib.as_bytes()[0].is_ascii_alphabetic()
+                        && lib.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !matches!(
+                            lib.as_str(),
+                            "ieee"
+                                | "std"
+                                | "work"
+                                | "vital"
+                                | "unisim"
+                                | "altera"
+                                | "altera_mf"
+                                | "lpm"
+                        )
+                    {
+                        *counts.entry(lib).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(lib, _)| lib)
+}
+
+/// Topologically orders VHDL files so packages come first and child entities precede parent
+/// architectures (avoiding false GHDL `"unit not found in library"` errors on alphabetical filelists).
+fn order_vhdl_files_for_ghdl(
+    files: &[(PathBuf, String)],
+    entities: &[ExtractedVhdlEntity],
+    package_files: &BTreeMap<String, String>,
+) -> Vec<usize> {
+    let n = files.len();
+    let path_to_idx: BTreeMap<String, usize> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| (p.to_string_lossy().into_owned(), i))
+        .collect();
+
+    let mut is_pkg_file = vec![false; n];
+    for pfile in package_files.values() {
+        if let Some(&idx) = path_to_idx.get(pfile) {
+            is_pkg_file[idx] = true;
+        }
+    }
+
+    // Map entity_lower -> defining file index.
+    let mut ent_to_file: BTreeMap<String, usize> = BTreeMap::new();
+    for e in entities {
+        if let Some(&idx) = path_to_idx.get(&e.source_file) {
+            ent_to_file.insert(e.entity_name.to_ascii_lowercase(), idx);
+        }
+    }
+
+    // Build dependency edges: dep_idx -> user_idx (dep must be analyzed before user).
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg = vec![0usize; n];
+    let mut seen_edges: std::collections::BTreeSet<(usize, usize)> =
+        std::collections::BTreeSet::new();
+
+    // Every package file precedes every non-package file; and within package files, packages
+    // referencing another package (`use <lib>.<pkg>.all;`) come after the referenced package.
+    let pkg_indices: Vec<usize> = (0..n).filter(|&i| is_pkg_file[i]).collect();
+    for &pi in &pkg_indices {
+        for j in 0..n {
+            if !is_pkg_file[j] && seen_edges.insert((pi, j)) {
+                adj[pi].push(j);
+                indeg[j] += 1;
+            }
+        }
+    }
+    for (pkg_lower, pfile) in package_files {
+        if let Some(&pi) = path_to_idx.get(pfile) {
+            for &other in &pkg_indices {
+                if other != pi
+                    && files[other]
+                        .1
+                        .to_ascii_lowercase()
+                        .contains(&format!(".{pkg_lower}."))
+                    && seen_edges.insert((pi, other))
+                {
+                    adj[pi].push(other);
+                    indeg[other] += 1;
+                }
+            }
+        }
+    }
+
+    // Entity instantiation dependencies: child defining file precedes parent defining file.
+    for e in entities {
+        let Some(&parent_idx) = path_to_idx.get(&e.source_file) else {
+            continue;
+        };
+        for inst in &e.ir.instances {
+            if let Some(&child_idx) = ent_to_file.get(&inst.module_name.to_ascii_lowercase())
+                && child_idx != parent_idx
+                && seen_edges.insert((child_idx, parent_idx))
+            {
+                adj[child_idx].push(parent_idx);
+                indeg[parent_idx] += 1;
+            }
+        }
+    }
+
+    // Deterministic Kahn's topological sort (min-heap / BTreeSet for stable order).
+    let mut ready: std::collections::BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_first() {
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] = indeg[v].saturating_sub(1);
+            if indeg[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+    // Append any cycle participants deterministically.
+    if order.len() < n {
+        for i in 0..n {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+    }
+    order
+}
+
 fn run_ghdl_analyze(
     ghdl_bin: &Path,
     files: &[(PathBuf, String)],
+    entities: &[ExtractedVhdlEntity],
+    package_files: &BTreeMap<String, String>,
     vhdl_std: &str,
     timeout_sec: u64,
 ) -> Result<Vec<Diagnostic>, String> {
@@ -214,8 +390,10 @@ fn run_ghdl_analyze(
     fs::create_dir_all(&workdir)
         .map_err(|e| format!("failed to create ghdl workdir '{}': {e}", workdir.display()))?;
 
+    let ordered_indices = order_vhdl_files_for_ghdl(files, entities, package_files);
     let mut staged_paths: Vec<(PathBuf, String)> = Vec::with_capacity(files.len());
-    for (idx, (orig_path, content)) in files.iter().enumerate() {
+    for idx in ordered_indices {
+        let (orig_path, content) = &files[idx];
         if orig_path.is_file() {
             staged_paths.push((orig_path.clone(), orig_path.to_string_lossy().into_owned()));
         } else {
@@ -231,6 +409,9 @@ fn run_ghdl_analyze(
         format!("--std={vhdl_std}"),
         format!("--workdir={}", workdir.display()),
     ];
+    if let Some(work_lib) = detect_vhdl_work_library(files) {
+        args.push(format!("--work={work_lib}"));
+    }
     for (p, _) in &staged_paths {
         args.push(p.to_string_lossy().into_owned());
     }

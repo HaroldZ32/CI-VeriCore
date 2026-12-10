@@ -672,7 +672,8 @@ fn m4_rpc_export_ilm_vcilm_load_and_vhdl_toolchain_status() {
         "method": "vericore/workspace/buildIndex",
         "params": {}
     }));
-    assert_eq!(idx_b[0]["result"]["total_modules"], 1);
+    // `top_clean` (SV) + `vhdl_filter` (VHDL full IR) = 2 elaborated modules; `subsys_top` comes from `.vcilm`.
+    assert_eq!(idx_b[0]["result"]["total_modules"], 2);
     assert_eq!(idx_b[0]["result"]["abstracted_modules"], 1);
     assert_eq!(idx_b[0]["result"]["vhdl_entities"], 1);
 

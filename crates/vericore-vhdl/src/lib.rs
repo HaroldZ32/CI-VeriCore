@@ -11,6 +11,7 @@
 
 pub mod config;
 pub mod discovery;
+mod ir_builder;
 pub mod parser;
 pub mod worker;
 
@@ -19,5 +20,5 @@ pub use config::{
     VhdlConfig, VhdlToolSource, VhdlToolchainStatus,
 };
 pub use discovery::discover_vhdl_toolchain;
-pub use parser::{extract_vhdl_sources, strip_vhdl_comments};
-pub use worker::{analyze_vhdl_files, parse_ghdl_diagnostics};
+pub use parser::{extract_vhdl_sources, extract_vhdl_sources_with_stubs, strip_vhdl_comments};
+pub use worker::{analyze_vhdl_files, analyze_vhdl_files_with_stubs, parse_ghdl_diagnostics};

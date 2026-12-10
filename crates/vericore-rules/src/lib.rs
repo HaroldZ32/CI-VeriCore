@@ -10,6 +10,7 @@ mod l2_extra;
 pub mod l3_eval;
 pub mod slang_map;
 pub mod sv_scan;
+pub mod vhdl_scan;
 
 pub use catalog::{ALL_RULES, RuleCategory, RuleMetadata, RuleTier, lookup_rule};
 pub use config::{

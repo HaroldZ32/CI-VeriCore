@@ -527,8 +527,16 @@ fn format_symbol_hover(sym: &IndexedSymbol) -> String {
         Some(PortDirection::Ref) => "ref ",
         _ => "",
     };
+    let lang = {
+        let fl = sym.def.span.file.to_ascii_lowercase();
+        if fl.ends_with(".vhd") || fl.ends_with(".vhdl") {
+            "vhdl"
+        } else {
+            "systemverilog"
+        }
+    };
     lines.push(format!(
-        "```systemverilog\n{dir_prefix}{} {}\n```",
+        "```{lang}\n{dir_prefix}{} {}\n```",
         sym.def.type_text, sym.def.name
     ));
     lines.push(format!(
@@ -601,6 +609,12 @@ fn identifier_at_cursor(
     let span = SourceSpan::clamped(file_key, line, start_col, line, end_col);
 
     let before = source[line_start..start].trim_end();
+    let line_end = source[end..].find('\n').map_or(source.len(), |p| end + p);
+    let after = source[end..line_end].trim_start();
+    let is_vhdl_file = {
+        let fl = file_key.to_ascii_lowercase();
+        fl.ends_with(".vhd") || fl.ends_with(".vhdl")
+    };
     let prefix = if let Some(before_scope) = before.strip_suffix("::") {
         let t = before_scope.trim_end();
         let pkg_s = t
@@ -612,7 +626,7 @@ fn identifier_at_cursor(
         } else {
             IdentPrefix::None
         }
-    } else if before.ends_with('.') {
+    } else if before.ends_with('.') || (is_vhdl_file && after.starts_with("=>")) {
         IdentPrefix::DotPort
     } else {
         IdentPrefix::None
@@ -628,7 +642,7 @@ fn find_port_binding_at<'a>(
     port_name: &str,
 ) -> Option<&'a crate::index::PortBindingSite> {
     for ((_child, pname), sites) in &index.port_bindings {
-        if pname != port_name {
+        if !pname.eq_ignore_ascii_case(port_name) {
             continue;
         }
         for site in sites {

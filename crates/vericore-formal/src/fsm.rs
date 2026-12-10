@@ -52,9 +52,18 @@ pub struct FsmDescriptor {
     pub static_deadlock_states: Vec<String>,
 }
 
-/// Extracts all industrial-style FSMs from a module's SystemVerilog/Verilog source text.
+/// Returns `true` if `source_file` has a VHDL extension (`.vhd` / `.vhdl`).
+pub(crate) fn is_vhdl_source(source_file: &str) -> bool {
+    let low = source_file.to_ascii_lowercase();
+    low.ends_with(".vhd") || low.ends_with(".vhdl")
+}
+
+/// Extracts all industrial-style FSMs from a module's SystemVerilog, Verilog, or VHDL source text.
 #[must_use]
 pub fn extract_fsms(module_name: &str, source_file: &str, source_text: &str) -> Vec<FsmDescriptor> {
+    if is_vhdl_source(source_file) {
+        return extract_vhdl_fsms(module_name, source_file, source_text);
+    }
     let stripped_full = strip_comments_preserving_lines(source_text);
     let stripped = extract_module_region(&stripped_full, module_name);
 
@@ -267,6 +276,421 @@ pub fn extract_fsms(module_name: &str, source_file: &str, source_text: &str) -> 
             static_unreachable_states,
             static_deadlock_states,
         });
+    }
+
+    fsms
+}
+
+/// Strips VHDL `--` and `/* ... */` comments while preserving exact `\n` line counts.
+pub(crate) fn strip_vhdl_comments_preserving_lines(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            out.push(b as char);
+            if b == b'"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quote = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// Extracts VHDL enum- and constant-encoded FSMs (`type state_t is (...);` + `case state is when ... end case;`),
+/// computing exact `static_unreachable_states` and `static_deadlock_states` identically to SV FSMs.
+fn extract_vhdl_fsms(
+    module_name: &str,
+    source_file: &str,
+    source_text: &str,
+) -> Vec<FsmDescriptor> {
+    let stripped = strip_vhdl_comments_preserving_lines(source_text);
+    let lines: Vec<&str> = stripped.lines().collect();
+
+    // 1. Collect VHDL enum types (`type state_t is (S_IDLE, S_RUN, ...);`)
+    let mut enum_types: BTreeMap<String, Vec<FsmStateInfo>> = BTreeMap::new();
+    let mut const_states: BTreeMap<String, FsmStateInfo> = BTreeMap::new();
+    let mut enum_vars: BTreeMap<String, String> = BTreeMap::new();
+
+    // Join multi-line `type ... is (...);` declarations cleanly.
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line_no = (i + 1) as u32;
+        let t = lines[i].trim();
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("type ") && low.contains(" is ") && low.contains('(') {
+            let mut joined = t.to_string();
+            let mut end_i = i;
+            while !joined.contains(';') && end_i + 1 < lines.len() {
+                end_i += 1;
+                joined.push(' ');
+                joined.push_str(lines[end_i].trim());
+            }
+            let jlow = joined.to_ascii_lowercase();
+            if !jlow.contains(" array")
+                && !jlow.contains(" record")
+                && let Some(open) = joined.find('(')
+                && let Some(close) = joined[open..].find(')').map(|r| open + r)
+            {
+                let type_name = joined["type ".len()..]
+                    .trim_start()
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut states = Vec::new();
+                for (val_idx, item) in joined[open + 1..close].split(',').enumerate() {
+                    let sname = item.trim();
+                    if let Some(id) = extract_single_ident(sname) {
+                        states.push(FsmStateInfo {
+                            name: id.to_string(),
+                            value_expr: val_idx.to_string(),
+                            span: line_span(source_file, line_no),
+                        });
+                    }
+                }
+                if !type_name.is_empty() && states.len() >= 2 {
+                    enum_types.insert(type_name, states);
+                }
+            }
+            i = end_i + 1;
+            continue;
+        }
+        if low.starts_with("constant ")
+            && let Some((lhs, rhs)) = t["constant ".len()..].split_once(":=")
+            && let Some((name_part, _)) = lhs.split_once(':')
+            && let Some(cname) = extract_single_ident(name_part.trim())
+        {
+            let val = rhs.split(';').next().unwrap_or("").trim();
+            if !val.is_empty() {
+                const_states.insert(
+                    cname.to_string(),
+                    FsmStateInfo {
+                        name: cname.to_string(),
+                        value_expr: val.to_string(),
+                        span: line_span(source_file, line_no),
+                    },
+                );
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Collect signals/record fields typed with an enum type (`signal state, next_state : state_t;`).
+    for &raw in &lines {
+        let t = raw.trim();
+        let low = t.to_ascii_lowercase();
+        let decl_body = if low.starts_with("signal ") {
+            &t["signal ".len()..]
+        } else if low.starts_with("variable ") {
+            &t["variable ".len()..]
+        } else {
+            t
+        };
+        if let Some((lhs, rhs)) = decl_body.split_once(':') {
+            let ty_tok = rhs
+                .trim()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if enum_types.contains_key(&ty_tok) {
+                for raw_v in lhs.split(',') {
+                    if let Some(id) = extract_single_ident(raw_v.trim()) {
+                        enum_vars.insert(id.to_ascii_lowercase(), ty_tok.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_state_lower_to_canon: BTreeMap<String, String> = BTreeMap::new();
+    for sts in enum_types.values() {
+        for s in sts {
+            all_state_lower_to_canon.insert(s.name.to_ascii_lowercase(), s.name.clone());
+        }
+    }
+    for s in const_states.values() {
+        all_state_lower_to_canon.insert(s.name.to_ascii_lowercase(), s.name.clone());
+    }
+
+    // 3. Collect reset state assignments (`if rst_n = '0' then state <= S_IDLE;`) and
+    //    2-process sequential state updates (`state <= next_state;`).
+    let mut reset_vals: BTreeMap<String, String> = BTreeMap::new();
+    let mut next_links: BTreeMap<String, String> = BTreeMap::new();
+    let mut in_reset = false;
+
+    for &raw in &lines {
+        let t = raw.trim();
+        let low = t.to_ascii_lowercase();
+        if (low.starts_with("if ") || low.starts_with("if("))
+            && (low.contains("rst") || low.contains("reset"))
+        {
+            in_reset = true;
+            continue;
+        }
+        if low.starts_with("elsif ") || low.starts_with("else") || low.starts_with("end if") {
+            in_reset = false;
+            continue;
+        }
+        if !low.starts_with("if ")
+            && !low.starts_with("elsif ")
+            && let Some((lhs_raw, rhs_raw)) = t.split_once("<=")
+        {
+            let lhs_key = lhs_raw.trim().to_ascii_lowercase();
+            let rhs_clean = rhs_raw.split(';').next().unwrap_or("").trim();
+            let rhs_low = rhs_clean.to_ascii_lowercase();
+            if in_reset {
+                if let Some(canon) = all_state_lower_to_canon.get(&rhs_low) {
+                    reset_vals.entry(lhs_key).or_insert_with(|| canon.clone());
+                }
+            } else if extract_single_ident(rhs_clean).is_some()
+                && !all_state_lower_to_canon.contains_key(&rhs_low)
+                && rhs_low != lhs_key
+            {
+                next_links
+                    .entry(lhs_key)
+                    .or_insert_with(|| rhs_clean.to_string());
+            }
+        }
+    }
+
+    // 4. Parse all VHDL `case <expr> is when ... => ... end case;` blocks!
+    let mut fsms = Vec::new();
+    let mut seen_regs: BTreeSet<String> = BTreeSet::new();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let t = lines[idx].trim();
+        let low = t.to_ascii_lowercase();
+        if (low.starts_with("case ") || low.starts_with("case(")) && low.contains(" is") {
+            let Some(is_pos) = low.rfind(" is") else {
+                idx += 1;
+                continue;
+            };
+            let reg_raw = t["case".len()..is_pos]
+                .trim()
+                .trim_matches(['(', ')'])
+                .trim();
+            let reg_low = reg_raw.to_ascii_lowercase();
+            let reg_field_low = reg_low.rsplit('.').next().unwrap_or(&reg_low).to_string();
+
+            // Collect arms until matching `end case;`.
+            type VhdlCaseArm = (Vec<String>, Vec<(u32, String)>);
+            let mut arms: Vec<VhdlCaseArm> = Vec::new();
+            let mut cur_labels: Option<Vec<String>> = None;
+            let mut cur_body: Vec<(u32, String)> = Vec::new();
+            let mut depth = 1usize;
+            let mut j = idx + 1;
+
+            while j < lines.len() && depth > 0 {
+                let lt = lines[j].trim();
+                let llow = lt.to_ascii_lowercase();
+                if (llow.starts_with("case ") || llow.starts_with("case(")) && llow.contains(" is")
+                {
+                    depth += 1;
+                } else if llow.starts_with("end case") {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(lbls) = cur_labels.take() {
+                            arms.push((lbls, std::mem::take(&mut cur_body)));
+                        }
+                        break;
+                    }
+                } else if depth == 1
+                    && llow.starts_with("when ")
+                    && let Some(arrow) = lt.find("=>")
+                {
+                    if let Some(lbls) = cur_labels.take() {
+                        arms.push((lbls, std::mem::take(&mut cur_body)));
+                    }
+                    let choices: Vec<String> = lt["when ".len()..arrow]
+                        .split('|')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    cur_labels = Some(choices);
+                    let after_arrow = lt[arrow + 2..].trim();
+                    if !after_arrow.is_empty() {
+                        cur_body.push(((j + 1) as u32, after_arrow.to_string()));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if depth >= 1 && cur_labels.is_some() {
+                    cur_body.push(((j + 1) as u32, lt.to_string()));
+                }
+                j += 1;
+            }
+            idx = j + 1;
+
+            // Resolve candidate states from enum type or constant labels.
+            let candidate_states = if let Some(en) = enum_vars
+                .get(&reg_low)
+                .or_else(|| enum_vars.get(&reg_field_low))
+                && let Some(sts) = enum_types.get(en)
+            {
+                sts.clone()
+            } else {
+                // Infer enum type if >= 2 arm labels belong to the same enum type!
+                let mut matched_enum: Option<&Vec<FsmStateInfo>> = None;
+                for sts in enum_types.values() {
+                    let hits = arms
+                        .iter()
+                        .flat_map(|(lbls, _)| lbls.iter())
+                        .filter(|l| sts.iter().any(|s| s.name.eq_ignore_ascii_case(l)))
+                        .count();
+                    if hits >= 2 {
+                        matched_enum = Some(sts);
+                        break;
+                    }
+                }
+                if let Some(sts) = matched_enum {
+                    sts.clone()
+                } else {
+                    let mut by_name: BTreeMap<String, FsmStateInfo> = BTreeMap::new();
+                    for (lbls, _) in &arms {
+                        for l in lbls {
+                            if l.eq_ignore_ascii_case("others") {
+                                continue;
+                            }
+                            if let Some((_, info)) =
+                                const_states.iter().find(|(k, _)| k.eq_ignore_ascii_case(l))
+                            {
+                                by_name.insert(info.name.clone(), info.clone());
+                            }
+                        }
+                    }
+                    if by_name.len() < 2 {
+                        continue;
+                    }
+                    collect_sibling_state_params(&const_states, &mut by_name);
+                    by_name.into_values().collect()
+                }
+            };
+
+            if candidate_states.len() < 2 || !seen_regs.insert(reg_low.clone()) {
+                continue;
+            }
+
+            let state_by_low: BTreeMap<String, String> = candidate_states
+                .iter()
+                .map(|s| (s.name.to_ascii_lowercase(), s.name.clone()))
+                .collect();
+
+            let next_state_var = next_links.get(&reg_low).cloned();
+            let style = if next_state_var.is_some() {
+                FsmStyle::TwoProcess
+            } else {
+                FsmStyle::OneProcess
+            };
+            let mut target_lows = vec![reg_low.clone()];
+            if let Some(ref nxt) = next_state_var {
+                target_lows.push(nxt.to_ascii_lowercase());
+            }
+
+            let mut transitions = Vec::new();
+            for (lbls, body_lines) in &arms {
+                let from_states: Vec<String> = lbls
+                    .iter()
+                    .filter_map(|l| state_by_low.get(&l.to_ascii_lowercase()).cloned())
+                    .collect();
+                if from_states.is_empty() {
+                    continue;
+                }
+                let mut cur_guard: Option<String> = None;
+                for (ln, bline) in body_lines {
+                    let bl = bline.to_ascii_lowercase();
+                    if (bl.starts_with("if ") || bl.starts_with("elsif "))
+                        && let Some(tp) = bl.find(" then")
+                    {
+                        let kw_len = if bl.starts_with("elsif ") { 6 } else { 3 };
+                        cur_guard = Some(bline[kw_len..tp].trim().to_string());
+                    } else if bl.starts_with("else") || bl.starts_with("end if") {
+                        cur_guard = None;
+                    }
+                    if let Some((lhs_raw, rhs_raw)) =
+                        bline.split_once("<=").or_else(|| bline.split_once(":="))
+                    {
+                        let lhs_l = lhs_raw.trim().to_ascii_lowercase();
+                        let rhs_l = rhs_raw
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if target_lows.iter().any(|tl| tl == &lhs_l)
+                            && let Some(to_st) = state_by_low.get(&rhs_l)
+                        {
+                            for from_st in &from_states {
+                                transitions.push(FsmTransition {
+                                    from_state: from_st.clone(),
+                                    to_state: to_st.clone(),
+                                    guard_expr: cur_guard.clone(),
+                                    span: line_span(source_file, *ln),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let reset_state = reset_vals
+                .get(&reg_low)
+                .filter(|r| state_by_low.contains_key(&r.to_ascii_lowercase()))
+                .cloned()
+                .or_else(|| candidate_states.first().map(|s| s.name.clone()));
+
+            let (static_unreachable_states, static_deadlock_states) =
+                analyze_fsm_graph(&candidate_states, &transitions, reset_state.as_deref());
+
+            fsms.push(FsmDescriptor {
+                module_name: module_name.to_string(),
+                state_reg: reg_raw.to_string(),
+                next_state_var,
+                reset_state,
+                style,
+                states: candidate_states,
+                transitions,
+                static_unreachable_states,
+                static_deadlock_states,
+            });
+            continue;
+        }
+        idx += 1;
     }
 
     fsms

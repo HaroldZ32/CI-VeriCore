@@ -9,7 +9,7 @@ use crate::discovery::discover_formal_toolchain;
 use crate::fsm::extract_fsms;
 use crate::refute::plan_static_refutation;
 use crate::runner::{SandboxDir, SubprocessOutcome, run_isolated_command};
-use crate::synth::{build_formal_harness, synthesize_properties};
+use crate::synth::{build_formal_harness, build_vhdl_formal_source, synthesize_properties};
 use crate::vcd::{analyze_vcd, write_btor2_witness_vcd};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -162,83 +162,15 @@ impl FormalEngine {
             }
         };
 
-        let mut pkg_files = Vec::new();
-        for (idx, (_name, content)) in req.package_sources.iter().enumerate() {
-            let fname = format!("pkg_{idx}.sv");
-            if let Err(err) = sandbox.write_file(&fname, content) {
-                notes.push(format!("Failed to write package file '{fname}': {err}"));
-                return self.error_report(
-                    req,
-                    start,
-                    toolchain,
-                    properties,
-                    fsms,
-                    refutations,
-                    notes,
-                    FormalRunStatus::Error,
-                );
-            }
-            pkg_files.push(fname);
-        }
-
-        let mut stub_files = Vec::new();
-        for (idx, stub) in req.child_stubs.iter().enumerate() {
-            let fname = format!("stub_{idx}_{}.sv", sanitize_filename(&stub.module_name));
-            if let Err(err) = sandbox.write_file(&fname, &stub.to_sv_stub()) {
-                notes.push(format!("Failed to write child stub '{fname}': {err}"));
-                return self.error_report(
-                    req,
-                    start,
-                    toolchain,
-                    properties,
-                    fsms,
-                    refutations,
-                    notes,
-                    FormalRunStatus::Error,
-                );
-            }
-            stub_files.push(fname);
-        }
+        let is_vhdl_target = {
+            let f_low = req.source_file.to_ascii_lowercase();
+            f_low.ends_with(".vhd") || f_low.ends_with(".vhdl")
+        };
 
         let frontend_kind = toolchain
             .frontend_kind
             .unwrap_or(FormalFrontendKind::YosysBuiltin);
         let solver_kind = toolchain.solver_kind;
-
-        let bundle = build_formal_harness(
-            &req.module_name,
-            &req.source_text,
-            req.module_ir.as_ref(),
-            req.constraints.as_ref(),
-            &properties,
-            &stub_files,
-            &pkg_files,
-            frontend_kind,
-            solver_kind,
-            &self.config,
-        );
-
-        if let Err(err) = sandbox
-            .write_file("dut_formal.sv", &bundle.instrumented_sv)
-            .and_then(|_| sandbox.write_file("run.ys", &bundle.yosys_script))
-            .and_then(|_| sandbox.write_file("run.sby", &bundle.sby_script))
-            .and_then(|_| {
-                let manifest = serde_json::to_string_pretty(&properties).unwrap_or_default();
-                sandbox.write_file("properties.json", &manifest)
-            })
-        {
-            notes.push(format!("Failed to populate formal sandbox: {err}"));
-            return self.error_report(
-                req,
-                start,
-                toolchain,
-                properties,
-                fsms,
-                refutations,
-                notes,
-                FormalRunStatus::Error,
-            );
-        }
 
         let timeout = Duration::from_secs(self.config.timeout_sec.max(1));
         let Some(frontend_bin) = toolchain.frontend.resolved_path.clone() else {
@@ -254,13 +186,194 @@ impl FormalEngine {
             );
         };
 
-        // 5. Execute frontend (`sby` or `yosys`).
-        let frontend_args = match frontend_kind {
+        let mut frontend_args = match frontend_kind {
             FormalFrontendKind::Sby => vec!["-f".to_string(), "run.sby".to_string()],
             FormalFrontendKind::YosysSlang | FormalFrontendKind::YosysBuiltin => {
                 vec!["-q".to_string(), "-s".to_string(), "run.ys".to_string()]
             }
         };
+
+        if is_vhdl_target {
+            // Stage VHDL package sources + DUT `.vhd` and run Yosys with `-m ghdl`!
+            let mut vhdl_files = Vec::new();
+            let mut seen_contents: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for (idx, (_name, content)) in req.package_sources.iter().enumerate() {
+                if !looks_like_vhdl_source(content)
+                    || content == &req.source_text
+                    || !seen_contents.insert(content.as_str())
+                {
+                    continue;
+                }
+                let fname = format!("pkg_{idx}.vhd");
+                if let Err(err) = sandbox.write_file(&fname, content) {
+                    notes.push(format!("Failed to write VHDL package '{fname}': {err}"));
+                    return self.error_report(
+                        req,
+                        start,
+                        toolchain,
+                        properties,
+                        fsms,
+                        refutations,
+                        notes,
+                        FormalRunStatus::Error,
+                    );
+                }
+                vhdl_files.push(fname);
+            }
+            let instrumented_vhdl = build_vhdl_formal_source(
+                &req.module_name,
+                &req.source_text,
+                req.module_ir.as_ref(),
+                req.constraints.as_ref(),
+                &properties,
+            );
+            if let Err(err) = sandbox.write_file("dut.vhd", &instrumented_vhdl) {
+                notes.push(format!("Failed to write VHDL DUT: {err}"));
+                return self.error_report(
+                    req,
+                    start,
+                    toolchain,
+                    properties,
+                    fsms,
+                    refutations,
+                    notes,
+                    FormalRunStatus::Error,
+                );
+            }
+            vhdl_files.push("dut.vhd".to_string());
+
+            let work_lib = detect_vhdl_formal_library(&req.source_text, &req.package_sources);
+            let work_flag = work_lib.map(|w| format!("--work={w} ")).unwrap_or_default();
+            let out_cmd = match solver_kind {
+                Some(FormalSolverKind::YosysSmtbmc | FormalSolverKind::Z3) => {
+                    "write_smt2 -wires model.smt2\n"
+                }
+                _ => "write_btor -s model.btor2\n",
+            };
+            let mem_cmd = if self.config.blackbox_memories {
+                "memory -nomap\n"
+            } else {
+                "memory\n"
+            };
+            let ys = format!(
+                "ghdl --std=08 {work_flag}{} -e {}\nhierarchy -check -top {}\nproc\nopt\n{mem_cmd}async2sync\ndffunmap\nflatten\nopt_clean\nsetundef -undriven -anyseq\n{out_cmd}",
+                vhdl_files.join(" "),
+                req.module_name,
+                req.module_name,
+            );
+            let manifest = serde_json::to_string_pretty(&properties).unwrap_or_default();
+            if let Err(err) = sandbox
+                .write_file("run.ys", &ys)
+                .and_then(|_| sandbox.write_file("properties.json", &manifest))
+            {
+                notes.push(format!("Failed to populate VHDL formal sandbox: {err}"));
+                return self.error_report(
+                    req,
+                    start,
+                    toolchain,
+                    properties,
+                    fsms,
+                    refutations,
+                    notes,
+                    FormalRunStatus::Error,
+                );
+            }
+            frontend_args = vec![
+                "-q".to_string(),
+                "-m".to_string(),
+                "ghdl".to_string(),
+                "-s".to_string(),
+                "run.ys".to_string(),
+            ];
+        } else {
+            let mut pkg_files = Vec::new();
+            let mut seen_contents: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for (idx, (_name, content)) in req.package_sources.iter().enumerate() {
+                if looks_like_vhdl_source(content)
+                    || content == &req.source_text
+                    || !seen_contents.insert(content.as_str())
+                {
+                    continue;
+                }
+                let fname = format!("pkg_{idx}.sv");
+                if let Err(err) = sandbox.write_file(&fname, content) {
+                    notes.push(format!("Failed to write package file '{fname}': {err}"));
+                    return self.error_report(
+                        req,
+                        start,
+                        toolchain,
+                        properties,
+                        fsms,
+                        refutations,
+                        notes,
+                        FormalRunStatus::Error,
+                    );
+                }
+                pkg_files.push(fname);
+            }
+
+            let mut stub_files = Vec::new();
+            for (idx, stub) in req.child_stubs.iter().enumerate() {
+                // Skip stubs for modules already defined in the same multi-module Verilog/SV file.
+                if module_defined_in_source(&req.source_text, &stub.module_name) {
+                    continue;
+                }
+                let fname = format!("stub_{idx}_{}.sv", sanitize_filename(&stub.module_name));
+                if let Err(err) = sandbox.write_file(&fname, &stub.to_sv_stub()) {
+                    notes.push(format!("Failed to write child stub '{fname}': {err}"));
+                    return self.error_report(
+                        req,
+                        start,
+                        toolchain,
+                        properties,
+                        fsms,
+                        refutations,
+                        notes,
+                        FormalRunStatus::Error,
+                    );
+                }
+                stub_files.push(fname);
+            }
+
+            let bundle = build_formal_harness(
+                &req.module_name,
+                &req.source_text,
+                req.module_ir.as_ref(),
+                req.constraints.as_ref(),
+                &properties,
+                &stub_files,
+                &pkg_files,
+                frontend_kind,
+                solver_kind,
+                &self.config,
+            );
+
+            if let Err(err) = sandbox
+                .write_file("dut_formal.sv", &bundle.instrumented_sv)
+                .and_then(|_| sandbox.write_file("run.ys", &bundle.yosys_script))
+                .and_then(|_| sandbox.write_file("run.sby", &bundle.sby_script))
+                .and_then(|_| {
+                    let manifest = serde_json::to_string_pretty(&properties).unwrap_or_default();
+                    sandbox.write_file("properties.json", &manifest)
+                })
+            {
+                notes.push(format!("Failed to populate formal sandbox: {err}"));
+                return self.error_report(
+                    req,
+                    start,
+                    toolchain,
+                    properties,
+                    fsms,
+                    refutations,
+                    notes,
+                    FormalRunStatus::Error,
+                );
+            }
+        }
+
+        // 5. Execute frontend (`sby` or `yosys`).
 
         let fe_outcome = run_isolated_command(
             &frontend_bin,
@@ -718,8 +831,7 @@ fn build_solver_args(solver_kind: FormalSolverKind, max_depth: u32) -> Vec<Strin
         FormalSolverKind::Btormc => vec![
             "-kmax".to_string(),
             max_depth.to_string(),
-            "--dump-vcd".to_string(),
-            "cex.vcd".to_string(),
+            "--trace-gen".to_string(),
             "model.btor2".to_string(),
         ],
         FormalSolverKind::Bitwuzla => {
@@ -1249,4 +1361,81 @@ const fn status_to_lifecycle(status: FormalRunStatus) -> FormalJobLifecycle {
             FormalJobLifecycle::Failed
         }
     }
+}
+
+fn looks_like_vhdl_source(content: &str) -> bool {
+    for line in content.lines().take(80) {
+        let low = line
+            .split("--")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if low.starts_with("library ")
+            || low.starts_with("entity ")
+            || low.starts_with("architecture ")
+            || (low.starts_with("package ") && low.contains(" is"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn module_defined_in_source(source: &str, module_name: &str) -> bool {
+    for line in source.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("module")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let name: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            if name == module_name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_vhdl_formal_library(dut: &str, pkgs: &[(String, String)]) -> Option<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for text in std::iter::once(dut).chain(pkgs.iter().map(|(_, c)| c.as_str())) {
+        for raw_line in text.lines() {
+            let line = raw_line.split("--").next().unwrap_or("").trim();
+            if line.len() > 8
+                && line[..7].eq_ignore_ascii_case("library")
+                && !line.as_bytes()[7].is_ascii_alphanumeric()
+            {
+                let rest = line[7..].split(';').next().unwrap_or("");
+                for tok in rest.split(',') {
+                    let lib = tok.trim().to_ascii_lowercase();
+                    if !lib.is_empty()
+                        && lib.as_bytes()[0].is_ascii_alphabetic()
+                        && lib.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !matches!(
+                            lib.as_str(),
+                            "ieee"
+                                | "std"
+                                | "work"
+                                | "vital"
+                                | "unisim"
+                                | "altera"
+                                | "altera_mf"
+                                | "lpm"
+                        )
+                    {
+                        *counts.entry(lib).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(lib, _)| lib)
 }

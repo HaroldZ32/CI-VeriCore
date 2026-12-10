@@ -100,6 +100,7 @@ pub fn compose_hierarchical_vcilm(
         irs,
         ilms,
         constraints,
+        sources,
     );
     merge_const_outputs(&mut composed_ilm.const_outputs, propagated_consts);
 
@@ -456,6 +457,25 @@ fn coalesce_bit_feedthroughs(
     for ((in_lo, in_hi), mut outs) in out_groups {
         outs.sort_unstable();
         outs.dedup();
+        if in_hi > in_lo {
+            // Multi-bit input fan-in: keep each output bit as a 1-bit slice (`out_msb == out_lsb`)
+            // so `comb_loop::add_bit_edges` enters its `t_w == 1` fan-in branch and preserves every
+            // cross-bit dependency (`in[in_lo..=in_hi] -> out[b_out]`) instead of collapsing into
+            // a lane-wise 1:1 slice (`0->0, 1->1`).
+            for b_out in outs {
+                out.push(BitFeedthrough {
+                    in_port: in_port.to_string(),
+                    in_msb: in_hi,
+                    in_lsb: in_lo,
+                    out_port: out_port.to_string(),
+                    out_msb: b_out,
+                    out_lsb: b_out,
+                });
+            }
+            continue;
+        }
+        // Single-bit input fan-out (`in_lo == in_hi`): coalescing contiguous output bits is exact
+        // because `add_bit_edges` hits its `f_w == 1` broadcast branch.
         let mut o_start = outs[0];
         let mut o_prev = outs[0];
         for &o in outs.iter().skip(1) {
@@ -655,6 +675,7 @@ fn merge_clk_rst_roles(dst: &mut Vec<PortClkRst>, added: Vec<PortClkRst>) {
         .collect();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn propagate_const_outputs(
     top_module: &str,
     top_ir: &ModuleIr,
@@ -662,6 +683,7 @@ fn propagate_const_outputs(
     irs: &BTreeMap<String, ModuleIr>,
     ilms: &BTreeMap<String, LintIlm>,
     constraints: Option<&ConstraintSet>,
+    sources: &BTreeMap<String, String>,
 ) -> Vec<ConstPortSlice> {
     // Sort instances bottom-up (deepest hierarchy first).
     let mut sorted_insts: Vec<&InstNode> = subtree_instances.iter().collect();
@@ -765,8 +787,15 @@ fn propagate_const_outputs(
                 .push(drv);
         }
 
-        // Fixed-point propagate through single-source combinational wire pass-throughs,
-        // and mark any net with a non-constant RTL driver so it cannot masquerade as constant.
+        let src_lines: Vec<&str> = sources
+            .get(&ir.source_file)
+            .map(|s| s.lines().collect())
+            .unwrap_or_default();
+        let is_vhdl = ir.source_file.to_ascii_lowercase().ends_with(".vhd")
+            || ir.source_file.to_ascii_lowercase().ends_with(".vhdl");
+
+        // Fixed-point propagate through pure single-source identity wire pass-throughs
+        // (`assign y = x;` / `y <= x;`), rejecting value-transforming expressions like `y = ~x;`.
         let mut changed = true;
         let mut rounds = 0usize;
         while changed && rounds < 8 {
@@ -784,6 +813,13 @@ fn propagate_const_outputs(
                     if let Some(srcs) = loads_by_consumer.get(clean_hier)
                         && srcs.len() == 1
                         && let Some(val) = const_nets.get(srcs[0]).cloned()
+                        && is_pure_identity_assign(
+                            &src_lines,
+                            &drvs[0].span,
+                            target,
+                            srcs[0],
+                            is_vhdl,
+                        )
                     {
                         const_nets.insert(target.to_string(), val);
                         changed = true;
@@ -837,4 +873,286 @@ fn merge_const_outputs(dst: &mut Vec<ConstPortSlice>, added: Vec<ConstPortSlice>
         by_port.entry(c.port_name.clone()).or_insert(c);
     }
     *dst = by_port.into_values().collect();
+}
+
+/// Verifies that the assignment at `span` is a pure identity wire pass-through from `src` to
+/// `target` (`assign target = src;`, `target = src;`, or `target <= src;` with optional outer
+/// matching parentheses only), rejecting inversions/shifts/slices/operators such as `y = ~x;`.
+fn is_pure_identity_assign(
+    src_lines: &[&str],
+    span: &vericore_ir::SourceSpan,
+    target: &str,
+    src: &str,
+    is_vhdl: bool,
+) -> bool {
+    if src_lines.is_empty() || span.start_line == 0 {
+        return false;
+    }
+    let lo = span.start_line.saturating_sub(1) as usize;
+    if lo >= src_lines.len() {
+        return false;
+    }
+    let hi = span
+        .end_line
+        .max(span.start_line)
+        .min(span.start_line.saturating_add(12))
+        .saturating_sub(1) as usize;
+    let hi = hi.min(src_lines.len() - 1);
+
+    let mut joined = String::new();
+    for &raw in &src_lines[lo..=hi] {
+        let no_comment = if is_vhdl {
+            raw.split("--").next().unwrap_or(raw)
+        } else {
+            raw.split("//").next().unwrap_or(raw)
+        };
+        let t = no_comment.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(t);
+    }
+
+    let ident_eq = |a: &str, b: &str| {
+        if is_vhdl {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+
+    for raw_stmt in joined.split(';') {
+        let stmt = raw_stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let (lhs_raw, rhs_raw) = if let Some((l, r)) = stmt.split_once("<=") {
+            (l.trim(), r.trim())
+        } else if let Some((l, r)) = stmt.split_once('=') {
+            // Reject relational `==` / `!=` / `>=`.
+            if l.ends_with(['=', '!', '>', '<']) || r.starts_with('=') {
+                continue;
+            }
+            (l.trim(), r.trim())
+        } else {
+            continue;
+        };
+
+        let lhs = if !is_vhdl {
+            lhs_raw
+                .strip_prefix("assign")
+                .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+                .map(str::trim)
+                .unwrap_or(lhs_raw)
+        } else {
+            // Strip optional VHDL concurrent statement label `lbl: target <= src`.
+            lhs_raw.rsplit(':').next().unwrap_or(lhs_raw).trim()
+        };
+
+        let rhs = strip_outer_matching_parens(rhs_raw);
+        if ident_eq(lhs, target) && ident_eq(rhs, src) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_outer_matching_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if !(t.starts_with('(') && t.ends_with(')')) {
+            return t;
+        }
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (i, b) in t.bytes().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < t.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = &t[1..t.len() - 1];
+        } else {
+            return t;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DesignGraph;
+    use vericore_ir::{BitDriverEdge, BitLoadEdge, SourceSpan};
+
+    #[test]
+    fn coalesce_preserves_cross_bit_many_to_many_feedthroughs() {
+        // Every output bit in out[1:0] depends on BOTH input bits in[1:0] (e.g., `out = {a[0]^a[1], a[0]|a[1]}`).
+        let pairs: BTreeSet<(u32, u32)> = [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().collect();
+        let fts = coalesce_bit_feedthroughs("in_bus", "out_bus", &pairs);
+        // Must NOT merge into a single equal-width [1:0]->[1:0] slice (which loses 0->1 and 1->0).
+        assert_eq!(fts.len(), 2);
+        assert!(
+            fts.iter()
+                .all(|ft| ft.in_msb == 1 && ft.in_lsb == 0 && ft.out_msb == ft.out_lsb)
+        );
+
+        // Verify `DesignGraph` detects a cross-bit external feedback loop `out_bus[1] -> in_bus[0]`.
+        let mut child_ilm = LintIlm::new("cross_blk", 0);
+        child_ilm.ports = vec![
+            vericore_ir::PortSummary {
+                name: "in_bus".to_string(),
+                direction: PortDirection::Input,
+                width: 2,
+                msb: 1,
+                lsb: 0,
+                is_signed: false,
+                logic_kind: vericore_ir::LogicValueKind::FourState,
+                type_text: "logic [1:0]".to_string(),
+                span: SourceSpan::synthetic("cross_blk.sv"),
+            },
+            vericore_ir::PortSummary {
+                name: "out_bus".to_string(),
+                direction: PortDirection::Output,
+                width: 2,
+                msb: 1,
+                lsb: 0,
+                is_signed: false,
+                logic_kind: vericore_ir::LogicValueKind::FourState,
+                type_text: "logic [1:0]".to_string(),
+                span: SourceSpan::synthetic("cross_blk.sv"),
+            },
+        ];
+        child_ilm.feedthroughs = fts;
+
+        let mut top_ir = ModuleIr {
+            module_name: "top".to_string(),
+            param_hash: 0,
+            source_file: "top.sv".to_string(),
+            span: SourceSpan::synthetic("top.sv"),
+            ilm: LintIlm::new("top", 0),
+            instances: Vec::new(),
+            nets: Vec::new(),
+            drivers: Vec::new(),
+            loads: Vec::new(),
+            symbols: Vec::new(),
+            references: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        top_ir.ilm.ports = vec![vericore_ir::PortSummary {
+            name: "ext_in".to_string(),
+            direction: PortDirection::Input,
+            width: 1,
+            msb: 0,
+            lsb: 0,
+            is_signed: false,
+            logic_kind: vericore_ir::LogicValueKind::FourState,
+            type_text: "logic".to_string(),
+            span: SourceSpan::synthetic("top.sv"),
+        }];
+        top_ir.nets = vec![
+            vericore_ir::NetDecl {
+                name: "in_bus".to_string(),
+                width: 2,
+                is_signed: false,
+                logic_kind: vericore_ir::LogicValueKind::FourState,
+                span: SourceSpan::synthetic("top.sv"),
+            },
+            vericore_ir::NetDecl {
+                name: "out_bus".to_string(),
+                width: 2,
+                is_signed: false,
+                logic_kind: vericore_ir::LogicValueKind::FourState,
+                span: SourceSpan::synthetic("top.sv"),
+            },
+        ];
+        top_ir.instances.push(vericore_ir::ChildInstance {
+            instance_name: "u_cross".to_string(),
+            module_name: "cross_blk".to_string(),
+            param_overrides: Vec::new(),
+            connections: vec![
+                vericore_ir::PortConnection {
+                    port_name: "in_bus".to_string(),
+                    expr_text: "in_bus".to_string(),
+                    connected_signal: Some("in_bus".to_string()),
+                    span: SourceSpan::synthetic("top.sv"),
+                },
+                vericore_ir::PortConnection {
+                    port_name: "out_bus".to_string(),
+                    expr_text: "out_bus".to_string(),
+                    connected_signal: Some("out_bus".to_string()),
+                    span: SourceSpan::synthetic("top.sv"),
+                },
+            ],
+            span: SourceSpan::synthetic("top.sv"),
+        });
+        // External cross-bit feedback: `in_bus[0] = out_bus[1]`.
+        top_ir.drivers.push(BitDriverEdge {
+            target_net: "in_bus".to_string(),
+            msb: 0,
+            lsb: 0,
+            driver_hier: "top.assign@1".to_string(),
+            is_sequential: false,
+            span: SourceSpan::clamped("top.sv", 5, 1, 5, 25),
+        });
+        top_ir.loads.push(BitLoadEdge {
+            source_net: "out_bus".to_string(),
+            msb: 1,
+            lsb: 1,
+            consumer: "top.assign@1".to_string(),
+            span: SourceSpan::clamped("top.sv", 5, 1, 5, 25),
+        });
+
+        let mut irs = BTreeMap::new();
+        irs.insert("top".to_string(), top_ir);
+        let mut ilms = BTreeMap::new();
+        ilms.insert("cross_blk".to_string(), child_ilm);
+        let graph = DesignGraph::build(
+            &irs,
+            &ilms,
+            None,
+            None,
+            &BTreeMap::new(),
+            &["top".to_string()],
+            &GraphBuildOptions::default(),
+        );
+        assert!(
+            !graph.issues.comb_loops.is_empty(),
+            "cross-bit loop out_bus[1] -> in_bus[0] -> out_bus[1] must be detected through .vcilm"
+        );
+    }
+
+    #[test]
+    fn pure_identity_check_rejects_inverted_const_propagation() {
+        let lines = vec![
+            "module inv_sub(output logic y_inv, output logic y_pass);",
+            "  assign y_inv = ~n;",
+            "  assign y_pass = (n);",
+            "endmodule",
+        ];
+        assert!(!is_pure_identity_assign(
+            &lines,
+            &SourceSpan::clamped("inv.sv", 2, 1, 2, 20),
+            "y_inv",
+            "n",
+            false
+        ));
+        assert!(is_pure_identity_assign(
+            &lines,
+            &SourceSpan::clamped("inv.sv", 3, 1, 3, 22),
+            "y_pass",
+            "n",
+            false
+        ));
+    }
 }

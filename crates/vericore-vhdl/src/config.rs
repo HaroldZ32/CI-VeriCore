@@ -1,8 +1,9 @@
 //! Configuration, discovery types, and output models for optional isolated VHDL extraction.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use vericore_ir::{Diagnostic, LintIlm, ModuleStub};
+use vericore_ir::{Diagnostic, LintIlm, ModuleIr, ModuleStub, SourceSpan};
 
 /// Default subprocess timeout for optional external VHDL workers (`ghdl` / JSON worker).
 pub const DEFAULT_VHDL_TIMEOUT_SEC: u64 = 30;
@@ -91,13 +92,35 @@ impl Default for VhdlConfig {
     }
 }
 
-/// Extracted interface & structural abstraction for one VHDL entity.
+fn default_empty_module_ir() -> ModuleIr {
+    ModuleIr {
+        module_name: String::new(),
+        param_hash: 0,
+        source_file: String::new(),
+        span: SourceSpan::synthetic("<vhdl>"),
+        ilm: LintIlm::new("", 0),
+        instances: Vec::new(),
+        nets: Vec::new(),
+        drivers: Vec::new(),
+        loads: Vec::new(),
+        symbols: Vec::new(),
+        references: Vec::new(),
+        diagnostics: Vec::new(),
+    }
+}
+
+/// Extracted interface, full [`ModuleIr`], and structural abstraction for one VHDL entity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedVhdlEntity {
     pub entity_name: String,
     pub source_file: String,
     pub ilm: LintIlm,
     pub stub: ModuleStub,
+    /// Full elaborated [`ModuleIr`] (nets, instances, drivers, loads, symbols, references, and
+    /// semantic/DFA diagnostics) giving VHDL first-class lint, graph, LSP, `.vcilm`, and formal
+    /// parity with SystemVerilog/Verilog.
+    #[serde(default = "default_empty_module_ir")]
+    pub ir: ModuleIr,
     /// Component/entity names instantiated inside this entity's architecture(s).
     #[serde(default)]
     pub child_entities: Vec<String>,
@@ -108,6 +131,9 @@ pub struct ExtractedVhdlEntity {
 pub struct VhdlAnalysisResult {
     pub entities: Vec<ExtractedVhdlEntity>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Discovered VHDL package declarations (`package_name -> source_file_path`).
+    #[serde(default)]
+    pub package_files: BTreeMap<String, String>,
     pub backend_used: String,
     pub degraded_reason: Option<String>,
 }

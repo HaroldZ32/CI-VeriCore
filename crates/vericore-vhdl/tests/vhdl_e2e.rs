@@ -302,3 +302,34 @@ exit 0
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn first_assignment_in_sequential_process_is_not_misclassified_as_feedthrough() {
+    let src = r#"
+entity reg_only is
+    port (
+        clk : in  std_logic;
+        d   : in  std_logic;
+        q   : out std_logic
+    );
+end entity reg_only;
+
+architecture rtl of reg_only is
+begin
+    p_ff : process (clk)
+    begin
+        if rising_edge(clk) then
+            q <= d;
+        end if;
+    end process p_ff;
+end architecture rtl;
+"#;
+    let (entities, diags) = extract_vhdl_sources(&[("reg_only.vhd".to_string(), src.to_string())]);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(entities.len(), 1);
+    assert!(
+        entities[0].ilm.feedthroughs.is_empty(),
+        "registered path d -> q inside first statement of sequential process must not be a feedthrough, got {:?}",
+        entities[0].ilm.feedthroughs
+    );
+}
