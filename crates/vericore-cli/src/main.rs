@@ -19,8 +19,8 @@ use vericore_formal::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_MEM_MB, DEFAULT_TIMEOUT_SEC, FormalConfig, FormalEngine,
     FormalModuleRequest, StaticFindingCandidate,
 };
-use vericore_graph::{DesignGraph, GraphBuildOptions};
-use vericore_ir::{DiagSeverity, HierPath};
+use vericore_graph::{DesignGraph, GraphBuildOptions, compose_hierarchical_vcilm};
+use vericore_ir::{DiagSeverity, HierPath, VcIlmArchive, VcIlmWaiver};
 use vericore_libdb::{LibDb, LibDbStats};
 use vericore_lsp::FormatterConfig;
 use vericore_rca::{RootCauseCluster, cluster_findings};
@@ -34,7 +34,10 @@ use vericore_rules::{
     discover_config, extract_quoted_identifier,
 };
 use vericore_sgdc::ConstraintSet;
-use vericore_waiver::{EvaluatedFinding, WaiverAuditReport, WaiverFile, apply_waivers};
+use vericore_vhdl::VhdlConfig;
+use vericore_waiver::{
+    EvaluatedFinding, WaiverAuditReport, WaiverEntry, WaiverFile, apply_waivers,
+};
 
 const P95_BUDGET_MS: f64 = 150.0;
 
@@ -57,6 +60,11 @@ struct CheckOptions {
     lib_dirs: Vec<PathBuf>,
     libdb_files: Vec<PathBuf>,
     sgdc_files: Vec<PathBuf>,
+    vcilm_files: Vec<PathBuf>,
+    vcilm_dirs: Vec<PathBuf>,
+    promoted_waivers_out: Option<PathBuf>,
+    vhdl_worker_bin: Option<PathBuf>,
+    ghdl_bin: Option<PathBuf>,
     top_modules: Vec<String>,
     jobs: usize,
     allow_blackbox: bool,
@@ -77,6 +85,8 @@ struct DaemonOptions {
     lib_dirs: Vec<PathBuf>,
     libdb_files: Vec<PathBuf>,
     sgdc_files: Vec<PathBuf>,
+    vcilm_files: Vec<PathBuf>,
+    vcilm_dirs: Vec<PathBuf>,
     top_modules: Vec<String>,
     jobs: usize,
     allow_blackbox: bool,
@@ -87,6 +97,28 @@ struct DaemonOptions {
     formal_timeout_sec: u64,
     formal_max_mem_mb: u64,
     formal_vcd_dir: Option<PathBuf>,
+    vhdl_worker_bin: Option<PathBuf>,
+    ghdl_bin: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IlmExportOptions {
+    filelist: PathBuf,
+    module: String,
+    out_path: PathBuf,
+    cache_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    waiver_path: Option<PathBuf>,
+    lib_files: Vec<PathBuf>,
+    lib_dirs: Vec<PathBuf>,
+    libdb_files: Vec<PathBuf>,
+    sgdc_files: Vec<PathBuf>,
+    vcilm_files: Vec<PathBuf>,
+    vcilm_dirs: Vec<PathBuf>,
+    vhdl_worker_bin: Option<PathBuf>,
+    ghdl_bin: Option<PathBuf>,
+    jobs: usize,
+    json_out: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -163,6 +195,7 @@ enum Command {
     RuleList(RuleListFormat),
     BaselineDiff(BaselineDiffOptions),
     Formal(FormalOptions),
+    IlmExport(IlmExportOptions),
     BenchM0 {
         fixture: PathBuf,
         iterations: usize,
@@ -184,6 +217,10 @@ struct CiJsonReport {
     total_modules: usize,
     cache_hits: usize,
     cache_misses: usize,
+    abstracted_modules: usize,
+    vhdl_entities: usize,
+    vhdl_backend: String,
+    promoted_vcilm_waivers: usize,
     elapsed_ms: f64,
     active_errors: usize,
     active_warnings: usize,
@@ -247,10 +284,14 @@ fn print_usage() {
         "vericore-cli - CI-VeriCore headless RTL Lint (L1/L2/L3/L4), LSP 3.17 & incremental DB CLI\n\n\
          USAGE:\n\
          \x20 vericore-cli ci-run --filelist <chip.f> [--lib <a.lib>...] [--lib-dir <dir>...] [--libdb <tech.libdb>...]\n\
-         \x20                     [--sgdc <chip.sgdc>...] [--top <mod>...] [--jobs <N>] [--allow-blackbox]\n\
-         \x20                     [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>]\n\
+         \x20                     [--sgdc <chip.sgdc>...] [--vcilm <sub.vcilm>...] [--vcilm-dir <dir>...] [--top <mod>...] [--jobs <N>]\n\
+         \x20                     [--allow-blackbox] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>]\n\
+         \x20                     [--promoted-waivers-out <top.vcw.toml>] [--ghdl <bin>] [--vhdl-worker <bin>]\n\
          \x20                     [--sarif-out <out.sarif.json>] [--json-out <out.json>] [--summary-md <out.md>] [--fail-on-warning]\n\
          \x20 vericore-cli check  --filelist <filelist.f> [same options as ci-run]\n\
+         \x20 vericore-cli ilm-export --filelist <subsys.f> --module <mod> --out <subsys.vcilm> [--waivers <subsys.vcw.toml>]\n\
+         \x20                         [--lib ...] [--lib-dir ...] [--libdb ...] [--sgdc ...] [--vcilm ...] [--vcilm-dir ...]\n\
+         \x20                         [--ghdl <bin>] [--vhdl-worker <bin>] [--jobs <N>] [--cache-dir <dir>] [--json-out <out.json>]\n\
          \x20 vericore-cli formal --filelist <chip.f> --module <mod> [--sgdc <chip.sgdc>...] [--lib ...] [--libdb ...]\n\
          \x20                     [--yosys <bin>] [--solver <bin>] [--max-depth <N>] [--timeout <S>] [--max-mem-mb <MB>]\n\
          \x20                     [--vcd-dir <dir>] [--refute-comb-loops] [--json-out <out.json>] [--sarif-out <out.sarif.json>] [--fail-on-finding]\n\
@@ -259,8 +300,9 @@ fn print_usage() {
          \x20                            [--markdown-out <diff.md>] [--json-out <diff.json>]\n\
          \x20 vericore-cli rule-list [--format text|json|markdown]\n\
          \x20 vericore-cli daemon [--stdio | --tcp <addr> | --socket <path>] [--filelist <chip.f>] [--lib ...] [--libdb ...] [--sgdc ...]\n\
-         \x20                     [--top <mod>...] [--jobs <N>] [--allow-blackbox] [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>]\n\
-         \x20                     [--formatter <bin>] [--yosys <bin>] [--formal-solver <bin>]\n\
+         \x20                     [--vcilm <sub.vcilm>...] [--vcilm-dir <dir>...] [--top <mod>...] [--jobs <N>] [--allow-blackbox]\n\
+         \x20                     [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>]\n\
+         \x20                     [--formatter <bin>] [--yosys <bin>] [--formal-solver <bin>] [--ghdl <bin>] [--vhdl-worker <bin>]\n\
          \x20 vericore-cli lsp    [same workspace options as daemon, over stdio]\n\
          \x20 vericore-cli waiver-audit --filelist <chip.f> --waivers <.vcw.toml> [--lib ...] [--libdb ...] [--sgdc ...] [--promote-prefix <p>] [--out <path>] [--json-out <path>] [--fail-on-stale]\n\
          \x20 vericore-cli bench-m0 --fixture <dir> [--iterations <n>] --json-out <path>"
@@ -286,6 +328,11 @@ where
     let mut lib_dirs: Vec<PathBuf> = Vec::new();
     let mut libdb_files: Vec<PathBuf> = Vec::new();
     let mut sgdc_files: Vec<PathBuf> = Vec::new();
+    let mut vcilm_files: Vec<PathBuf> = Vec::new();
+    let mut vcilm_dirs: Vec<PathBuf> = Vec::new();
+    let mut promoted_waivers_out: Option<PathBuf> = None;
+    let mut vhdl_worker_bin: Option<PathBuf> = None;
+    let mut ghdl_bin: Option<PathBuf> = None;
     let mut top_modules: Vec<String> = Vec::new();
     // Default `ci-run` to multi-core auto (`0`), `check` to `1` unless `--jobs` is explicit.
     let mut jobs: usize = if subcommand == "ci-run" { 0 } else { 1 };
@@ -312,6 +359,24 @@ where
             "--libdb" => libdb_files.push(PathBuf::from(next_flag_value(&mut it, "--libdb")?)),
             "--sgdc" | "--sdc" => {
                 sgdc_files.push(PathBuf::from(next_flag_value(&mut it, &flag)?));
+            }
+            "--vcilm" => {
+                vcilm_files.push(PathBuf::from(next_flag_value(&mut it, "--vcilm")?));
+            }
+            "--vcilm-dir" => {
+                vcilm_dirs.push(PathBuf::from(next_flag_value(&mut it, "--vcilm-dir")?));
+            }
+            "--promoted-waivers-out" => {
+                promoted_waivers_out = Some(PathBuf::from(next_flag_value(
+                    &mut it,
+                    "--promoted-waivers-out",
+                )?));
+            }
+            "--vhdl-worker" => {
+                vhdl_worker_bin = Some(PathBuf::from(next_flag_value(&mut it, "--vhdl-worker")?));
+            }
+            "--ghdl" => {
+                ghdl_bin = Some(PathBuf::from(next_flag_value(&mut it, "--ghdl")?));
             }
             "--top" => top_modules.push(next_flag_value(&mut it, "--top")?),
             "--jobs" | "-j" => {
@@ -347,6 +412,11 @@ where
         lib_dirs,
         libdb_files,
         sgdc_files,
+        vcilm_files,
+        vcilm_dirs,
+        promoted_waivers_out,
+        vhdl_worker_bin,
+        ghdl_bin,
         top_modules,
         jobs,
         allow_blackbox,
@@ -371,6 +441,8 @@ where
     let mut lib_dirs: Vec<PathBuf> = Vec::new();
     let mut libdb_files: Vec<PathBuf> = Vec::new();
     let mut sgdc_files: Vec<PathBuf> = Vec::new();
+    let mut vcilm_files: Vec<PathBuf> = Vec::new();
+    let mut vcilm_dirs: Vec<PathBuf> = Vec::new();
     let mut top_modules: Vec<String> = Vec::new();
     let mut jobs: usize = 0;
     let mut allow_blackbox = false;
@@ -381,6 +453,8 @@ where
     let mut formal_timeout_sec = DEFAULT_TIMEOUT_SEC;
     let mut formal_max_mem_mb = DEFAULT_MAX_MEM_MB;
     let mut formal_vcd_dir: Option<PathBuf> = None;
+    let mut vhdl_worker_bin: Option<PathBuf> = None;
+    let mut ghdl_bin: Option<PathBuf> = None;
 
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -423,6 +497,12 @@ where
             "--sgdc" | "--sdc" => {
                 sgdc_files.push(PathBuf::from(next_flag_value(&mut it, &flag)?));
             }
+            "--vcilm" => {
+                vcilm_files.push(PathBuf::from(next_flag_value(&mut it, "--vcilm")?));
+            }
+            "--vcilm-dir" => {
+                vcilm_dirs.push(PathBuf::from(next_flag_value(&mut it, "--vcilm-dir")?));
+            }
             "--top" => top_modules.push(next_flag_value(&mut it, "--top")?),
             "--jobs" | "-j" => {
                 let raw = next_flag_value(&mut it, &flag)?;
@@ -462,6 +542,12 @@ where
             "--formal-vcd-dir" => {
                 formal_vcd_dir = Some(PathBuf::from(next_flag_value(&mut it, "--formal-vcd-dir")?));
             }
+            "--vhdl-worker" => {
+                vhdl_worker_bin = Some(PathBuf::from(next_flag_value(&mut it, "--vhdl-worker")?));
+            }
+            "--ghdl" => {
+                ghdl_bin = Some(PathBuf::from(next_flag_value(&mut it, "--ghdl")?));
+            }
             "-h" | "--help" => return Ok(Command::Help),
             other => {
                 let name = if force_stdio { "lsp" } else { "daemon" };
@@ -480,6 +566,8 @@ where
         lib_dirs,
         libdb_files,
         sgdc_files,
+        vcilm_files,
+        vcilm_dirs,
         top_modules,
         jobs,
         allow_blackbox,
@@ -490,6 +578,93 @@ where
         formal_timeout_sec,
         formal_max_mem_mb,
         formal_vcd_dir,
+        vhdl_worker_bin,
+        ghdl_bin,
+    }))
+}
+
+fn parse_ilm_export_args<I>(mut it: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut filelist: Option<PathBuf> = None;
+    let mut module: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut waiver_path: Option<PathBuf> = None;
+    let mut lib_files: Vec<PathBuf> = Vec::new();
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    let mut libdb_files: Vec<PathBuf> = Vec::new();
+    let mut sgdc_files: Vec<PathBuf> = Vec::new();
+    let mut vcilm_files: Vec<PathBuf> = Vec::new();
+    let mut vcilm_dirs: Vec<PathBuf> = Vec::new();
+    let mut vhdl_worker_bin: Option<PathBuf> = None;
+    let mut ghdl_bin: Option<PathBuf> = None;
+    let mut jobs: usize = 0;
+    let mut json_out: Option<PathBuf> = None;
+
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--filelist" => filelist = Some(PathBuf::from(next_flag_value(&mut it, "--filelist")?)),
+            "--module" | "-m" => module = Some(next_flag_value(&mut it, &flag)?),
+            "--out" | "-o" => out_path = Some(PathBuf::from(next_flag_value(&mut it, &flag)?)),
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_flag_value(&mut it, "--cache-dir")?));
+            }
+            "--config" => {
+                config_path = Some(PathBuf::from(next_flag_value(&mut it, "--config")?));
+            }
+            "--waivers" => {
+                waiver_path = Some(PathBuf::from(next_flag_value(&mut it, "--waivers")?));
+            }
+            "--lib" => lib_files.push(PathBuf::from(next_flag_value(&mut it, "--lib")?)),
+            "--lib-dir" => lib_dirs.push(PathBuf::from(next_flag_value(&mut it, "--lib-dir")?)),
+            "--libdb" => libdb_files.push(PathBuf::from(next_flag_value(&mut it, "--libdb")?)),
+            "--sgdc" | "--sdc" => {
+                sgdc_files.push(PathBuf::from(next_flag_value(&mut it, &flag)?));
+            }
+            "--vcilm" => vcilm_files.push(PathBuf::from(next_flag_value(&mut it, "--vcilm")?)),
+            "--vcilm-dir" => {
+                vcilm_dirs.push(PathBuf::from(next_flag_value(&mut it, "--vcilm-dir")?));
+            }
+            "--vhdl-worker" => {
+                vhdl_worker_bin = Some(PathBuf::from(next_flag_value(&mut it, "--vhdl-worker")?));
+            }
+            "--ghdl" => ghdl_bin = Some(PathBuf::from(next_flag_value(&mut it, "--ghdl")?)),
+            "--jobs" | "-j" => {
+                let raw = next_flag_value(&mut it, &flag)?;
+                jobs = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --jobs '{raw}': {e}"))?;
+            }
+            "--json-out" => json_out = Some(PathBuf::from(next_flag_value(&mut it, "--json-out")?)),
+            "-h" | "--help" => return Ok(Command::Help),
+            other => return Err(format!("unknown flag for ilm-export: {other}")),
+        }
+    }
+
+    let filelist = filelist.ok_or_else(|| "ilm-export requires --filelist <path>".to_string())?;
+    let module = module.ok_or_else(|| "ilm-export requires --module <name>".to_string())?;
+    let out_path = out_path.ok_or_else(|| "ilm-export requires --out <path.vcilm>".to_string())?;
+
+    Ok(Command::IlmExport(IlmExportOptions {
+        filelist,
+        module,
+        out_path,
+        cache_dir,
+        config_path,
+        waiver_path,
+        lib_files,
+        lib_dirs,
+        libdb_files,
+        sgdc_files,
+        vcilm_files,
+        vcilm_dirs,
+        vhdl_worker_bin,
+        ghdl_bin,
+        jobs,
+        json_out,
     }))
 }
 
@@ -803,6 +978,7 @@ where
         "rule-list" => parse_rule_list_args(it),
         "baseline-diff" => parse_baseline_diff_args(it),
         "formal" => parse_formal_args(it),
+        "ilm-export" => parse_ilm_export_args(it),
         "bench-m0" => {
             let mut fixture: Option<PathBuf> = None;
             let mut iterations: usize = 25;
@@ -907,11 +1083,27 @@ fn load_optional_constraints(sgdc_files: &[PathBuf]) -> Result<Option<Constraint
     Ok(Some(merged))
 }
 
+fn load_optional_vcilms(
+    vcilm_files: &[PathBuf],
+    vcilm_dirs: &[PathBuf],
+) -> Result<Vec<VcIlmArchive>, String> {
+    let mut archives = Vec::new();
+    for p in vcilm_files {
+        archives.push(VcIlmArchive::load_from_path(p)?);
+    }
+    for d in vcilm_dirs {
+        archives.extend(VcIlmArchive::load_dir(d)?);
+    }
+    Ok(archives)
+}
+
 type FullEvalResult = (
     Vec<EvaluatedFinding>,
     WaiverAuditReport,
     Vec<RootCauseCluster>,
     BTreeMap<usize, String>,
+    usize,
+    WaiverFile,
 );
 
 fn evaluate_db_findings(
@@ -957,6 +1149,7 @@ fn evaluate_db_findings(
     let (graph_irs, graph_ilms) = db.specialized_graph_inputs(&irs_map, 256);
     let graph_opts = GraphBuildOptions {
         max_logic_depth: policy.max_logic_depth,
+        feedthrough_depths: db.vcilm_feedthrough_depths(),
         ..GraphBuildOptions::default()
     };
     let graph = DesignGraph::build(
@@ -1033,9 +1226,28 @@ fn evaluate_db_findings(
         ))
     });
 
+    // Automatically promote block-level waivers embedded inside loaded `.vcilm` archives to every
+    // instance path where each abstracted module is instantiated in the top-level design.
+    let mut effective_waivers = waivers.clone();
+    let mut promoted_vcilm_waivers = 0usize;
+    for (mod_name, archive) in db.vcilm_archives() {
+        if archive.waivers.is_empty() {
+            continue;
+        }
+        let inst_paths = VeriCoreDb::collect_instance_paths(mod_name, &irs_map, &graph.top_modules);
+        promoted_vcilm_waivers += effective_waivers.promote_vcilm_waivers(archive, &inst_paths);
+    }
+
     let (clusters, cluster_map) = cluster_findings(&graph, &findings);
-    let (evaluated, audit) = apply_waivers(waivers, &findings);
-    Ok((evaluated, audit, clusters, cluster_map))
+    let (evaluated, audit) = apply_waivers(&effective_waivers, &findings);
+    Ok((
+        evaluated,
+        audit,
+        clusters,
+        cluster_map,
+        promoted_vcilm_waivers,
+        effective_waivers,
+    ))
 }
 
 fn write_json_pretty<T: Serialize>(path: &Path, payload: &T) -> Result<(), String> {
@@ -1079,6 +1291,15 @@ fn render_ci_summary_markdown(
         "| Cache Hits / Misses | {} / {} |\n",
         report.cache_hits, report.cache_misses
     ));
+    if report.abstracted_modules > 0 {
+        md.push_str(&format!(
+            "| Abstracted `.vcilm` Modules | {} |\n",
+            report.abstracted_modules
+        ));
+    }
+    if report.vhdl_entities > 0 {
+        md.push_str(&format!("| VHDL Entities | {} |\n", report.vhdl_entities));
+    }
     md.push_str(&format!(
         "| Build Elapsed | {:.2} ms |\n",
         report.elapsed_ms
@@ -1165,6 +1386,7 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
     };
     let lib_db = load_optional_libdb(&opts.lib_files, &opts.lib_dirs, &opts.libdb_files)?;
     let constraints = load_optional_constraints(&opts.sgdc_files)?;
+    let vcilm_archives = load_optional_vcilms(&opts.vcilm_files, &opts.vcilm_dirs)?;
 
     let mut top_modules = opts.top_modules;
     for top in parsed.top_modules {
@@ -1183,7 +1405,7 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
     });
 
     let cfg = DbConfig {
-        root_dir,
+        root_dir: root_dir.clone(),
         cache_dir,
         source_files: parsed.source_files,
         include_dirs: parsed.include_dirs,
@@ -1192,12 +1414,30 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
         constraints,
         top_modules,
         jobs: opts.jobs,
+        vhdl_files: parsed.vhdl_files,
+        vhdl_config: VhdlConfig {
+            explicit_worker: opts.vhdl_worker_bin,
+            explicit_ghdl: opts.ghdl_bin,
+            workspace_root: Some(root_dir),
+            ..VhdlConfig::default()
+        },
+        vcilm_archives,
     };
 
     let (mut db, report) =
         VeriCoreDb::build_cold(cfg).map_err(|e| format!("build_cold failed: {e}"))?;
-    let (evaluated, audit, clusters, cluster_map) =
+    let vhdl_backend = db.vhdl_result().backend_used.clone();
+    let (evaluated, audit, clusters, cluster_map, promoted_vcilm_waivers, effective_waivers) =
         evaluate_db_findings(&mut db, &policy, &waivers)?;
+
+    if let Some(promo_path) = &opts.promoted_waivers_out {
+        effective_waivers.save_to_path(promo_path).map_err(|e| {
+            format!(
+                "failed to write promoted waivers '{}': {e}",
+                promo_path.display()
+            )
+        })?;
+    }
 
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
@@ -1253,6 +1493,10 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
             total_modules: report.total_modules,
             cache_hits: report.cache_hits,
             cache_misses: report.cache_misses,
+            abstracted_modules: report.abstracted_modules,
+            vhdl_entities: report.vhdl_entities,
+            vhdl_backend,
+            promoted_vcilm_waivers,
             elapsed_ms: report.elapsed_ms,
             active_errors: error_count,
             active_warnings: warning_count,
@@ -1268,9 +1512,11 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
     }
 
     println!(
-        "{}: modules={} cache_hits={} cache_misses={} errors={} warnings={} waived={} elapsed_ms={:.3}",
+        "{}: modules={} abstracted={} vhdl={} cache_hits={} cache_misses={} errors={} warnings={} waived={} elapsed_ms={:.3}",
         opts.subcommand,
         report.total_modules,
+        report.abstracted_modules,
+        report.vhdl_entities,
         report.cache_hits,
         report.cache_misses,
         error_count,
@@ -1302,6 +1548,8 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
         lib_dirs: opts.lib_dirs,
         libdb_files: opts.libdb_files,
         sgdc_files: opts.sgdc_files,
+        vcilm_files: opts.vcilm_files,
+        vcilm_dirs: opts.vcilm_dirs,
         top_modules: opts.top_modules,
         jobs: opts.jobs,
         allow_blackbox: opts.allow_blackbox,
@@ -1320,6 +1568,11 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
             artifact_dir: opts.formal_vcd_dir,
             ..FormalConfig::default()
         },
+        vhdl: VhdlConfig {
+            explicit_worker: opts.vhdl_worker_bin,
+            explicit_ghdl: opts.ghdl_bin,
+            ..VhdlConfig::default()
+        },
         ..ServerConfig::default()
     };
 
@@ -1332,7 +1585,8 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
             .to_path_buf();
         cfg.root_dir = Some(root_dir.clone());
         cfg.formatter.workspace_root = Some(root_dir.clone());
-        cfg.formal.workspace_root = Some(root_dir);
+        cfg.formal.workspace_root = Some(root_dir.clone());
+        cfg.vhdl.workspace_root = Some(root_dir);
     }
 
     match opts.transport {
@@ -1403,11 +1657,14 @@ fn run_waiver_audit(opts: WaiverAuditOptions) -> Result<(), String> {
         constraints,
         top_modules,
         jobs: opts.jobs,
+        vhdl_files: parsed.vhdl_files,
+        ..DbConfig::default()
     };
 
     let (mut db, _report) =
         VeriCoreDb::build_cold(cfg).map_err(|e| format!("build_cold failed: {e}"))?;
-    let (_evaluated, audit, _clusters, _cmap) = evaluate_db_findings(&mut db, &policy, &waivers)?;
+    let (_evaluated, audit, _clusters, _cmap, _promoted, _eff) =
+        evaluate_db_findings(&mut db, &policy, &waivers)?;
 
     if let Some(prefix) = &opts.promote_prefix {
         let promoted = waivers.promote(prefix);
@@ -1457,6 +1714,138 @@ fn run_libdb_compile(opts: LibdbCompileOptions) -> Result<(), String> {
         stats.sequential_ffs,
         stats.macros,
         stats.dont_use_cells,
+        elapsed_ms,
+        opts.out_path.display()
+    );
+    Ok(())
+}
+
+fn run_ilm_export_cmd(opts: IlmExportOptions) -> Result<(), String> {
+    let t0 = Instant::now();
+    let parsed = parse_filelist(&opts.filelist)?;
+    let root_dir = opts
+        .filelist
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let cache_dir = opts
+        .cache_dir
+        .unwrap_or_else(|| root_dir.join(".vericore/cache"));
+    let policy = load_policy(&root_dir, opts.config_path.as_deref(), true)?;
+    let lib_db = load_optional_libdb(&opts.lib_files, &opts.lib_dirs, &opts.libdb_files)?;
+    let constraints = load_optional_constraints(&opts.sgdc_files)?;
+    let vcilm_archives = load_optional_vcilms(&opts.vcilm_files, &opts.vcilm_dirs)?;
+    let waivers = match &opts.waiver_path {
+        Some(p) => WaiverFile::load_from_path(p)
+            .map_err(|e| format!("failed to load waivers '{}': {e}", p.display()))?,
+        None => WaiverFile::default(),
+    };
+
+    let (mut db, _cold) = VeriCoreDb::build_cold(DbConfig {
+        root_dir: root_dir.clone(),
+        cache_dir,
+        source_files: parsed.source_files,
+        include_dirs: parsed.include_dirs,
+        defines: parsed.defines,
+        lib_db,
+        constraints,
+        top_modules: vec![opts.module.clone()],
+        jobs: opts.jobs,
+        vhdl_files: parsed.vhdl_files,
+        vhdl_config: VhdlConfig {
+            explicit_worker: opts.vhdl_worker_bin,
+            explicit_ghdl: opts.ghdl_bin,
+            workspace_root: Some(root_dir),
+            ..VhdlConfig::default()
+        },
+        vcilm_archives,
+    })
+    .map_err(|e| format!("ilm-export build failed: {e}"))?;
+
+    let modules: Vec<String> = db.dag().modules.iter().cloned().collect();
+    let mut irs_map = BTreeMap::new();
+    let mut sources_map: BTreeMap<String, String> = BTreeMap::new();
+    for m in &modules {
+        if let Some(ir) = db
+            .ensure_ir(m)
+            .map_err(|e| format!("failed to elaborate '{m}': {e}"))?
+            .cloned()
+        {
+            if let Some(src) = db
+                .file_content(Path::new(&ir.source_file))
+                .map(ToString::to_string)
+                .or_else(|| fs::read_to_string(&ir.source_file).ok())
+            {
+                sources_map.insert(ir.source_file.clone(), src);
+            }
+            irs_map.insert(m.clone(), ir);
+        }
+    }
+
+    let stub = db.module_stub(&opts.module).ok_or_else(|| {
+        format!(
+            "module '{}' not found in '{}'",
+            opts.module,
+            opts.filelist.display()
+        )
+    })?;
+    let (graph_irs, graph_ilms) = db.specialized_graph_inputs(&irs_map, 256);
+    let graph_opts = GraphBuildOptions {
+        max_logic_depth: policy.max_logic_depth,
+        feedthrough_depths: db.vcilm_feedthrough_depths(),
+        ..GraphBuildOptions::default()
+    };
+    let embedded_waivers: Vec<VcIlmWaiver> = waivers
+        .waivers
+        .iter()
+        .map(WaiverEntry::to_vcilm_waiver)
+        .collect();
+
+    let archive = compose_hierarchical_vcilm(
+        &opts.module,
+        &graph_irs,
+        &graph_ilms,
+        stub,
+        db.lib_db(),
+        db.constraints(),
+        &sources_map,
+        &graph_opts,
+        embedded_waivers,
+    )?;
+
+    archive.save_to_path(&opts.out_path)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(json_path) = &opts.json_out {
+        let payload = serde_json::json!({
+            "module_name": archive.module_name,
+            "out_path": opts.out_path.to_string_lossy(),
+            "ports": archive.ilm.ports.len(),
+            "feedthroughs": archive.ilm.feedthroughs.len(),
+            "clock_reset_roles": archive.ilm.clock_reset_roles.len(),
+            "const_outputs": archive.ilm.const_outputs.len(),
+            "embedded_waivers": archive.waivers.len(),
+            "abstracted_module_count": archive.metadata.abstracted_module_count,
+            "abstracted_modules": archive.metadata.abstracted_modules,
+            "max_internal_comb_depth": archive.metadata.max_internal_comb_depth,
+            "interface_hash": archive.ilm.interface_hash,
+            "summary_hash": archive.ilm.summary_hash,
+            "elapsed_ms": elapsed_ms,
+        });
+        write_json_pretty(json_path, &payload)?;
+    }
+
+    println!(
+        "ilm-export: module={} abstracted_modules={} ports={} feedthroughs={} clk_rst={} const_outs={} waivers={} max_depth={} elapsed_ms={:.3} out={}",
+        archive.module_name,
+        archive.metadata.abstracted_module_count,
+        archive.ilm.ports.len(),
+        archive.ilm.feedthroughs.len(),
+        archive.ilm.clock_reset_roles.len(),
+        archive.ilm.const_outputs.len(),
+        archive.waivers.len(),
+        archive.metadata.max_internal_comb_depth,
         elapsed_ms,
         opts.out_path.display()
     );
@@ -1570,6 +1959,8 @@ fn run_formal_cmd(opts: FormalOptions) -> Result<(), String> {
         constraints: constraints.clone(),
         top_modules: vec![opts.module.clone()],
         jobs: opts.jobs,
+        vhdl_files: parsed.vhdl_files,
+        ..DbConfig::default()
     })
     .map_err(|e| format!("failed to build workspace DB for formal: {e}"))?;
 
@@ -1920,6 +2311,7 @@ fn main() -> ExitCode {
         Command::RuleList(fmt) => run_rule_list(fmt),
         Command::BaselineDiff(opts) => run_baseline_diff_cmd(opts),
         Command::Formal(opts) => run_formal_cmd(opts),
+        Command::IlmExport(opts) => run_ilm_export_cmd(opts),
         Command::BenchM0 {
             fixture,
             iterations,
@@ -2036,6 +2428,28 @@ mod tests {
                 ..
             })
         ));
+
+        let ilm_cmd = parse_args([
+            "vericore-cli".to_string(),
+            "ilm-export".to_string(),
+            "--filelist".to_string(),
+            "sub.f".to_string(),
+            "--module".to_string(),
+            "subsys_top".to_string(),
+            "--out".to_string(),
+            "/tmp/subsys_top.vcilm".to_string(),
+            "--waivers".to_string(),
+            "sub.vcw.toml".to_string(),
+        ])
+        .expect("parse ilm-export");
+        assert!(matches!(
+            ilm_cmd,
+            Command::IlmExport(IlmExportOptions {
+                ref module,
+                waiver_path: Some(_),
+                ..
+            }) if module == "subsys_top"
+        ));
     }
 
     #[test]
@@ -2071,6 +2485,11 @@ mod tests {
             lib_dirs: Vec::new(),
             libdb_files: Vec::new(),
             sgdc_files: Vec::new(),
+            vcilm_files: Vec::new(),
+            vcilm_dirs: Vec::new(),
+            promoted_waivers_out: None,
+            vhdl_worker_bin: None,
+            ghdl_bin: None,
             top_modules: Vec::new(),
             jobs: 1,
             allow_blackbox: false,

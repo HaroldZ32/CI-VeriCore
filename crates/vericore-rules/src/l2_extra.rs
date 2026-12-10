@@ -8,6 +8,7 @@
 use crate::catalog::lookup_rule;
 use crate::config::PolicyConfig;
 use crate::finding::{RuleFinding, compute_ast_fingerprint};
+use crate::vhdl_scan::{evaluate_vhdl_m2_l2_rules, is_vhdl_path};
 use std::collections::HashSet;
 use vericore_ir::{HierPath, LogicValueKind, ModuleIr, SourceSpan};
 
@@ -54,6 +55,11 @@ pub(crate) fn evaluate_m2_l2_rules(
     let Some(src) = source else {
         return;
     };
+
+    if is_vhdl_path(&ir.source_file) {
+        evaluate_vhdl_m2_l2_rules(ir, src, policy, out);
+        return;
+    }
 
     let mod_lines = extract_module_lines(src, &ir.module_name);
 

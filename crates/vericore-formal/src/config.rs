@@ -229,6 +229,8 @@ pub enum FormalVerdict {
     ResourceLimit,
     /// Optional formal frontend or solver is not installed (graceful degradation).
     DegradedToolMissing,
+    /// Property was not instrumented by the active frontend/language and was excluded from solver verdicts.
+    Unsupported,
     /// Subprocess failed or produced unparseable output without crashing parent.
     Error,
 }

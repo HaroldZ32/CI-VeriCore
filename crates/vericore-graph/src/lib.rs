@@ -7,6 +7,7 @@ mod clk_rst;
 mod comb_loop;
 mod connectivity;
 mod model;
+mod vcilm_compose;
 
 pub use model::{
     ClkAsDataIssue, CombLoopIssue, ConstFlopIssue, DontUseCellIssue, EdgeKind, FlopNoResetIssue,
@@ -14,6 +15,7 @@ pub use model::{
     LogicDepthIssue, MixedRstPolarityIssue, RippleClkIssue, RstAsDataIssue, RstCombGlitchIssue,
     UndrivenInTermIssue, UnloadedOutTermIssue, UnresolvedBboxIssue,
 };
+pub use vcilm_compose::compose_hierarchical_vcilm;
 
 use comb_loop::InstNode;
 use std::collections::{BTreeMap, BTreeSet, HashSet};

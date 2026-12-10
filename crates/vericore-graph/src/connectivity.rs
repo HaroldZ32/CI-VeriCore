@@ -238,11 +238,15 @@ pub(crate) fn analyze_connectivity(
                                     is_three_state: is_tri,
                                     span: conn.span.clone(),
                                 });
-                            // Propagate constant output from child `LintIlm.const_outputs`!
-                            if let Some(c) = child_ilm
-                                .const_outputs
-                                .iter()
-                                .find(|co| co.port_name == conn.port_name)
+                            // Propagate verified full-net constant output from child `LintIlm.const_outputs`!
+                            let sig_w = net_widths.get(sig.as_str()).copied().unwrap_or(pwidth);
+                            let covers_full_sig = lsb == 0 && msb + 1 >= sig_w;
+                            if covers_full_sig
+                                && let Some(c) = child_ilm.const_outputs.iter().find(|co| {
+                                    co.port_name == conn.port_name
+                                        && co.lsb.min(co.msb) == 0
+                                        && co.lsb.max(co.msb) + 1 >= pwidth
+                                })
                             {
                                 const_nets.insert(sig.clone(), c.const_value.clone());
                             }
@@ -452,6 +456,9 @@ fn check_const_flops(
                     rhs.split("//")
                         .next()
                         .unwrap_or(rhs)
+                        .split("--")
+                        .next()
+                        .unwrap_or(rhs)
                         .split(';')
                         .next()
                         .unwrap_or(rhs)
@@ -531,6 +538,26 @@ fn normalize_const_value(raw: &str) -> String {
     if cleaned.is_empty() {
         return cleaned;
     }
+    let cl_low = cleaned.to_ascii_lowercase();
+    // VHDL literals: `'0'`, `'1'`, `others=>'0'`, `"0000"`, `x"00"`.
+    if cl_low == "'0'" || cl_low == "others=>'0'" {
+        return "0".to_string();
+    }
+    if cl_low == "'1'" || cl_low == "others=>'1'" {
+        return "1".to_string();
+    }
+    if cl_low.starts_with('"')
+        && cl_low.ends_with('"')
+        && cl_low.len() > 2
+        && let Ok(val) = u128::from_str_radix(&cl_low[1..cl_low.len() - 1], 2)
+    {
+        return val.to_string();
+    }
+    if let Some(hex) = cl_low.strip_prefix("x\"").and_then(|s| s.strip_suffix('"'))
+        && let Ok(val) = u128::from_str_radix(hex, 16)
+    {
+        return val.to_string();
+    }
     if let Some((_size_part, radix_and_digits)) = cleaned.split_once('\'') {
         let lower = radix_and_digits.to_ascii_lowercase();
         let rest = lower.strip_prefix('s').unwrap_or(&lower);
@@ -554,7 +581,7 @@ fn normalize_const_value(raw: &str) -> String {
     if let Ok(val) = cleaned.parse::<u128>() {
         return val.to_string();
     }
-    cleaned.to_ascii_lowercase()
+    cl_low
 }
 
 fn ranges_overlap(a_msb: u32, a_lsb: u32, b_msb: u32, b_lsb: u32) -> bool {
@@ -576,7 +603,15 @@ fn looks_like_constant_expr(expr: &str) -> bool {
     if t.is_empty() {
         return false;
     }
+    let tl = t.to_ascii_lowercase().replace(' ', "");
+    if tl.starts_with("(others=>")
+        || tl.starts_with("x\"")
+        || tl.starts_with("b\"")
+        || tl.starts_with("o\"")
+    {
+        return true;
+    }
     t.chars()
         .next()
-        .is_some_and(|c| c.is_ascii_digit() || c == '\'')
+        .is_some_and(|c| c.is_ascii_digit() || c == '\'' || c == '"')
 }

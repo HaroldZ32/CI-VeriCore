@@ -1,9 +1,11 @@
 //! `.vcw.toml` object-anchored waiver schema, persistence, and Block-to-Top promotion.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use vericore_ir::{VcIlmArchive, VcIlmWaiver};
 
 /// Current `.vcw.toml` waiver file schema version.
 pub const WAIVER_SCHEMA_VERSION: u32 = 1;
@@ -51,6 +53,40 @@ pub struct WaiverEntry {
     pub ticket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
+}
+
+impl WaiverEntry {
+    /// Converts this waiver entry into a portable [`VcIlmWaiver`] for embedding in a `.vcilm` archive.
+    #[must_use]
+    pub fn to_vcilm_waiver(&self) -> VcIlmWaiver {
+        VcIlmWaiver {
+            id: self.id.clone(),
+            rule_id: self.rule_id.clone(),
+            hier_path: self.hier_path.clone(),
+            signal: self.signal.clone(),
+            ast_fingerprint: self.ast_fingerprint.clone(),
+            author: self.author.clone(),
+            reason: self.reason.clone(),
+            ticket: self.ticket.clone(),
+            expires: self.expires.clone(),
+        }
+    }
+
+    /// Reconstructs a [`WaiverEntry`] from an embedded `.vcilm` waiver record.
+    #[must_use]
+    pub fn from_vcilm_waiver(w: &VcIlmWaiver) -> Self {
+        Self {
+            id: w.id.clone(),
+            rule_id: w.rule_id.clone(),
+            hier_path: w.hier_path.clone(),
+            signal: w.signal.clone(),
+            ast_fingerprint: w.ast_fingerprint.clone(),
+            author: w.author.clone(),
+            reason: w.reason.clone(),
+            ticket: w.ticket.clone(),
+            expires: w.expires.clone(),
+        }
+    }
 }
 
 const fn default_schema_version() -> u32 {
@@ -191,5 +227,64 @@ impl WaiverFile {
             schema_version: self.schema_version,
             waivers: promoted,
         }
+    }
+
+    /// Promotes block-level waivers embedded inside a `.vcilm` archive for one or more integration
+    /// instance paths (`instance_hiers`, e.g., `["top.u_sub0", "top.u_sub1"]`) and merges them into
+    /// `self` with deterministic unique IDs.
+    ///
+    /// Replaces a leading `archive.module_name` segment on block waivers with the full instance
+    /// path (e.g., `subsys.u_leaf.sig` -> `top.u_sub0.u_leaf.sig`) instead of double-nesting
+    /// `top.u_sub0.subsys.u_leaf.sig`. Returns the number of promoted waivers added.
+    pub fn promote_vcilm_waivers(
+        &mut self,
+        archive: &VcIlmArchive,
+        instance_hiers: &[String],
+    ) -> usize {
+        if archive.waivers.is_empty() || instance_hiers.is_empty() {
+            return 0;
+        }
+        let mut existing_ids: HashSet<String> = self.waivers.iter().map(|w| w.id.clone()).collect();
+        let block_mod = archive.module_name.trim().trim_matches('.');
+        let block_dot = format!("{block_mod}.");
+        let mut added = 0usize;
+
+        for inst in instance_hiers {
+            let clean_inst = inst.trim().trim_matches('.');
+            if clean_inst.is_empty() {
+                continue;
+            }
+            let inst_dot = format!("{clean_inst}.");
+            for raw in &archive.waivers {
+                let mut entry = WaiverEntry::from_vcilm_waiver(raw);
+                let trimmed = entry.hier_path.trim().trim_matches('.');
+                if trimmed.is_empty() || trimmed == block_mod {
+                    entry.hier_path = clean_inst.to_string();
+                } else if let Some(rel) = trimmed.strip_prefix(&block_dot) {
+                    entry.hier_path = format!("{clean_inst}.{rel}");
+                } else if trimmed.starts_with("**")
+                    || trimmed == clean_inst
+                    || trimmed.starts_with(&inst_dot)
+                {
+                    entry.hier_path = trimmed.to_string();
+                } else {
+                    entry.hier_path = format!("{clean_inst}.{trimmed}");
+                }
+
+                // Ensure deterministic non-colliding ID across multiple instances of the same `.vcilm`.
+                let base_id = format!("{}@{}", entry.id, clean_inst);
+                let mut unique_id = base_id.clone();
+                let mut suffix = 2usize;
+                while existing_ids.contains(&unique_id) {
+                    unique_id = format!("{base_id}#{suffix}");
+                    suffix += 1;
+                }
+                entry.id = unique_id.clone();
+                existing_ids.insert(unique_id);
+                self.waivers.push(entry);
+                added += 1;
+            }
+        }
+        added
     }
 }

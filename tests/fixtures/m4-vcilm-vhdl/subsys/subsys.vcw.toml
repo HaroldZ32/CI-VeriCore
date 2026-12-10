@@ -1,0 +1,9 @@
+schema_version = 1
+
+[[waiver]]
+id = "WVR-SUBSYS-CONST-1"
+rule_id = "VC-L3-CONST-FLOP"
+hier_path = "subsys_top.u_leaf.status_reg"
+author = "subsys-owner"
+reason = "Intentional tie-off signoff waived at subsystem level"
+ticket = "SOC-401"

@@ -38,8 +38,8 @@ pub use refute::{
 };
 pub use runner::{SandboxDir, SubprocessOutcome, run_isolated_command};
 pub use synth::{
-    DetectedClkRst, FormalHarnessBundle, build_formal_harness, detect_clk_rst,
-    synthesize_properties,
+    DetectedClkRst, FormalHarnessBundle, VhdlFormalInstrumentation, build_formal_harness,
+    build_vhdl_formal_source, detect_clk_rst, instrument_vhdl_formal_source, synthesize_properties,
 };
 pub use vcd::{BtorSignal, analyze_vcd, parse_btor2_signals, write_btor2_witness_vcd};
 

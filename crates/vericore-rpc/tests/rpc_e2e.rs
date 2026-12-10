@@ -605,3 +605,118 @@ endmodule
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m4_rpc_export_ilm_vcilm_load_and_vhdl_toolchain_status() {
+    use vericore_rpc::VeriCoreServer;
+
+    let dir = temp_dir("rpc_m4_vcilm_vhdl");
+    let fix = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/m4-vcilm-vhdl");
+    let vcilm_path = dir.join("subsys_top.vcilm");
+
+    // 1. Server A: configure & index subsystem, then export `.vcilm` via `vericore/workspace/exportIlm`.
+    let mut sub_srv = VeriCoreServer::default();
+    let (cfg_a, _) = sub_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "vericore/workspace/configure",
+        "params": {
+            "filelist": fix.join("subsys/subsys.f").to_string_lossy(),
+            "cache_dir": dir.join("cache_sub").to_string_lossy(),
+            "waiver_path": fix.join("subsys/subsys.vcw.toml").to_string_lossy()
+        }
+    }));
+    assert_eq!(cfg_a[0]["result"]["ok"], true);
+
+    let (idx_a, _) = sub_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "vericore/workspace/buildIndex",
+        "params": {}
+    }));
+    assert_eq!(idx_a[0]["result"]["total_modules"], 2);
+
+    let (exp_a, _) = sub_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "vericore/workspace/exportIlm",
+        "params": {
+            "module": "subsys_top",
+            "output_path": vcilm_path.to_string_lossy(),
+            "include_waivers": true
+        }
+    }));
+    assert_eq!(exp_a[0]["result"]["ok"], true);
+    assert_eq!(exp_a[0]["result"]["abstracted_module_count"], 2);
+    assert_eq!(exp_a[0]["result"]["embedded_waivers"], 1);
+    assert!(vcilm_path.is_file());
+
+    // 2. Server B: load `top_clean.f` (SV + VHDL) + `subsys_top.vcilm`, verify live `vhdl_detail`
+    //    in `toolchainStatus` and `getIlmSummary` for both `.vcilm` and VHDL entities!
+    let mut top_srv = VeriCoreServer::default();
+    let (cfg_b, _) = top_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "vericore/workspace/configure",
+        "params": {
+            "filelist": fix.join("top/top_clean.f").to_string_lossy(),
+            "cache_dir": dir.join("cache_top").to_string_lossy(),
+            "vcilm_files": [vcilm_path.to_string_lossy()]
+        }
+    }));
+    assert_eq!(cfg_b[0]["result"]["ok"], true);
+
+    let (idx_b, _) = top_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "vericore/workspace/buildIndex",
+        "params": {}
+    }));
+    // `top_clean` (SV) + `vhdl_filter` (VHDL full IR) = 2 elaborated modules; `subsys_top` comes from `.vcilm`.
+    assert_eq!(idx_b[0]["result"]["total_modules"], 2);
+    assert_eq!(idx_b[0]["result"]["abstracted_modules"], 1);
+    assert_eq!(idx_b[0]["result"]["vhdl_entities"], 1);
+
+    let (tc_b, _) = top_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "vericore/workspace/toolchainStatus",
+        "params": {}
+    }));
+    assert_eq!(tc_b[0]["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(tc_b[0]["result"]["tools"][2]["tool"], "vhdl_worker");
+    assert_eq!(
+        tc_b[0]["result"]["vhdl_detail"]["builtin_interface_parser"],
+        true
+    );
+
+    let (ilm_sub, _) = top_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "vericore/hierarchy/getIlmSummary",
+        "params": { "module": "subsys_top" }
+    }));
+    assert_eq!(ilm_sub[0]["result"]["module_name"], "subsys_top");
+    assert!(
+        !ilm_sub[0]["result"]["feedthroughs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let (ilm_vhdl, _) = top_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "vericore/hierarchy/getIlmSummary",
+        "params": { "module": "vhdl_filter" }
+    }));
+    assert_eq!(ilm_vhdl[0]["result"]["module_name"], "vhdl_filter");
+    assert!(
+        !ilm_vhdl[0]["result"]["ports"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

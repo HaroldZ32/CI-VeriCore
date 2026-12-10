@@ -178,7 +178,50 @@ baseline-diff: vc_active=1420 base_total=1680 base_mapped=1390 base_unmapped=290
 
 ---
 
-## 7. 大规模工程常见问题排查（FAQ）
+## 7. 第六步（超大规模 SoC）：`.vcilm` 层次化抽象与混合语言 VHDL 集成
+
+### 7.1 分层签核抽象流（`ilm-export` → `--vcilm-dir`）
+面对亿门级或子系统团队分工协作的 SoC，先对已签核的子系统导出 `.vcilm` 接口抽象模型：
+
+```bash
+./vericore-cli ilm-export \
+  --filelist /proj/soc/subsys_cpu/cpu.f \
+  --module cpu_subsys \
+  --libdb ./vericore_work/cache/tech.libdb \
+  --sgdc /proj/soc/subsys_cpu/cpu.sgdc \
+  --waivers /proj/soc/subsys_cpu/cpu.vcw.toml \
+  --out ./vericore_work/ilms/cpu_subsys.vcilm
+```
+
+顶层集成时，在 `top.f` 中**不再包含 `cpu_subsys` 内部 RTL**，改用 `--vcilm` 或 `--vcilm-dir` 直接挂载抽象模型：
+
+```bash
+./vericore-cli ci-run \
+  --filelist /proj/soc/top/soc_top.f \
+  --libdb ./vericore_work/cache/tech.libdb \
+  --vcilm-dir ./vericore_work/ilms \
+  --promoted-waivers-out ./vericore_work/out/soc_top_promoted.vcw.toml \
+  --json-out ./vericore_work/out/soc_top.json
+```
+
+- **零重复展开**：顶层跳过子系统全部内部模块解析与展开，大幅压低内存与耗时。
+- **跨边界零精度损失**：`.vcilm` 内含传递闭合后的位级组合穿透矩阵、逻辑深度权重、时钟/复位角色与常量输出，顶层跨边界 `VC-L3-COMB-LOOP`、`VC-L3-CONST-FLOP`、`VC-L3-GATED-CLK-NON-ICG`、`VC-L3-LOGIC-DEPTH` 与端口位宽检查均完整保留。
+- **自动 Block→Top Waiver 晋升**：子系统内嵌的 `.vcw.toml` Waiver 自动按顶层所有例化路径（如 `soc_top.u_cpu0`、`soc_top.u_cpu1`）替换模块前缀并生成唯一 ID 生效，同时可落盘供顶层审计。
+
+### 7.2 混合语言 SystemVerilog / Verilog + VHDL 工程
+- `filelist`（`.f`）自动按后缀分类：`.v`/`.vh`/`.sv`/`.svh` 交由 Slang 处理，`.vhd`/`.vhdl`（含 `-vhdl <file>` 及 `-y` + `+libext+.vhd+.vhdl`）自动路由至 `vericore-vhdl`，绝不把 VHDL 文件送给 Slang 引发语法崩溃。
+- 内置纯 Rust、零 GPL 依赖的 VHDL-2008 解析器可直接抽取 `entity`/`generic`/`port`/`architecture` 构造精确 SV Stub 与 `LintIlm`，在 SV↔VHDL 边界原生触发位宽失配（`VC-L2-PORT-WIDTH-EXPAND`/`TRUNC`）与跨语言组合环/时钟复位检查。
+- 如本机已安装 `ghdl` 或外部 JSON Worker，可通过 `--ghdl <path>` / `--vhdl-worker <path>` 或 `VERICORE_GHDL` / `VERICORE_VHDL_WORKER` 启用完全子进程隔离的深度 IEEE-1076 语义检查（带严格超时进程树强杀与缺失优雅降级）。
+
+### 7.3 可重定位打包发布进最小化 Platform
+```bash
+bash scripts/package-release.sh --version v0.1.0 --out-dir dist
+```
+产出 `dist/ci-vericore-v0.1.0-linux-x86_64.tar.gz`（含 `$ORIGIN/../lib` 相对 RPATH、`bin/vericore-cli`、`bin/vericore-daemon` 包装脚本）、`.sha256` 校验文件及 `dist/evidence/v0.1.0/AC-MATRIX.md`。
+
+---
+
+## 8. 大规模工程常见问题排查（FAQ）
 
 | 现象 | 原因与解决办法 |
 | :--- | :--- |

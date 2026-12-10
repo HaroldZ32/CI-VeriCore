@@ -342,10 +342,12 @@ pub(crate) fn analyze_clock_reset_hygiene(
                 }
 
                 // Async reset read on RHS of regular combinational data assignment (not reset logic).
+                let trimmed_low = line.trim_start().to_ascii_lowercase();
                 if all_async_rst.contains(load.source_net.as_str())
                     && !drv.is_sequential
                     && !target_is_rst
-                    && !line.trim_start().starts_with("if")
+                    && !trimmed_low.starts_with("if")
+                    && !trimmed_low.starts_with("elsif")
                     && reported_rst_data.insert((load.source_net.clone(), drv.target_net.clone()))
                 {
                     issues.rst_as_data.push(RstAsDataIssue {
@@ -399,6 +401,23 @@ fn scan_always_blocks_for_clk_rst(
     net_rst_polarities: &mut HashMap<String, (bool, bool)>,
     issues: &mut GraphIssues,
 ) {
+    let f_low = ir.source_file.to_ascii_lowercase();
+    if f_low.ends_with(".vhd") || f_low.ends_with(".vhdl") {
+        scan_vhdl_processes_for_clk_rst(
+            inst,
+            ir,
+            src_text,
+            clock_nets,
+            nets_driving_clock_pins,
+            async_rst_low_nets,
+            async_rst_high_nets,
+            nets_driving_async_rst_pins,
+            net_rst_polarities,
+            issues,
+        );
+        return;
+    }
+
     // Locate this module's text slice (`module <name>` .. `endmodule`) so multi-module files
     // do not attribute blocks across modules.
     let lines: Vec<&str> = src_text.lines().collect();
@@ -418,10 +437,20 @@ fn scan_always_blocks_for_clk_rst(
             break;
         }
 
-        if (trimmed.starts_with("always_ff") || trimmed.starts_with("always"))
-            && let Some(at_pos) = trimmed.find("@(")
+        // Strip leading Verilog-2001/SV attributes `(* ... *)` (e.g. GHDL/Yosys `(* src="..." *)`).
+        let mut line_body = trimmed;
+        while let Some(after_open) = line_body.strip_prefix("(*") {
+            if let Some(end_attr) = after_open.find("*)") {
+                line_body = after_open[end_attr + 2..].trim_start();
+            } else {
+                break;
+            }
+        }
+
+        if (line_body.starts_with("always_ff") || line_body.starts_with("always"))
+            && let Some(at_pos) = line_body.find("@(")
         {
-            let rest = &trimmed[at_pos + 2..];
+            let rest = &line_body[at_pos + 2..];
             if let Some(close) = rest.find(')') {
                 let sens = &rest[..close];
                 let events = parse_edge_events(sens);
@@ -452,9 +481,9 @@ fn scan_always_blocks_for_clk_rst(
                         }
                     }
 
-                    // Check for flop-without-reset on single-edge `always_ff` blocks without a
-                    // synchronous `if (!rst...)` / `if (rst...)` guard in the following lines.
-                    if !has_async_rst && trimmed.starts_with("always_ff") {
+                    // Check for flop-without-reset on single-edge `always_ff` / Verilog-2001
+                    // `always @(posedge/negedge ...)` blocks without a synchronous reset guard.
+                    if !has_async_rst {
                         let mut has_sync_rst = false;
                         let mut first_lhs: Option<String> = None;
                         let lookahead_end = (i + 12).min(lines.len());
@@ -547,8 +576,21 @@ fn has_multi_input_comb_op(line: &str, loads: &[&vericore_ir::BitLoadEdge]) -> b
     if distinct.len() >= 2 {
         return true;
     }
-    let rhs = line.split_once('=').map_or(line, |(_, r)| r);
-    rhs.contains('&') || rhs.contains('|') || rhs.contains('^') || rhs.contains('?')
+    let rhs = line
+        .split_once("<=")
+        .or_else(|| line.split_once('='))
+        .map_or(line, |(_, r)| r);
+    if rhs.contains('&') || rhs.contains('|') || rhs.contains('^') || rhs.contains('?') {
+        return true;
+    }
+    let rhs_l = format!(" {} ", rhs.to_ascii_lowercase());
+    rhs_l.contains(" and ")
+        || rhs_l.contains(" or ")
+        || rhs_l.contains(" xor ")
+        || rhs_l.contains(" nand ")
+        || rhs_l.contains(" nor ")
+        || rhs_l.contains(" xnor ")
+        || rhs_l.contains(" when ")
 }
 
 fn is_case_masked_line(line: &str, hier: &str, constraints: Option<&ConstraintSet>) -> bool {
@@ -558,7 +600,10 @@ fn is_case_masked_line(line: &str, hier: &str, constraints: Option<&ConstraintSe
     if cs.case_analyses.is_empty() {
         return false;
     }
-    let rhs = line.split_once('=').map_or(line, |(_, r)| r);
+    let rhs = line
+        .split_once("<=")
+        .or_else(|| line.split_once('='))
+        .map_or(line, |(_, r)| r);
     for id in crate::comb_loop::extract_identifiers(rhs) {
         if cs
             .case_value(&format!("{hier}.{id}"))
@@ -569,4 +614,219 @@ fn is_case_masked_line(line: &str, hier: &str, constraints: Option<&ConstraintSe
         }
     }
     false
+}
+
+/// VHDL equivalent of `scan_always_blocks_for_clk_rst`: extracts clocked process clock nets,
+/// async reset nets & polarities, mixed reset polarity, and flops without reset.
+#[allow(clippy::too_many_arguments)]
+fn scan_vhdl_processes_for_clk_rst(
+    inst: &InstNode,
+    ir: &ModuleIr,
+    src_text: &str,
+    clock_nets: &mut HashSet<String>,
+    nets_driving_clock_pins: &mut HashSet<String>,
+    async_rst_low_nets: &mut HashSet<String>,
+    async_rst_high_nets: &mut HashSet<String>,
+    nets_driving_async_rst_pins: &mut HashSet<String>,
+    net_rst_polarities: &mut HashMap<String, (bool, bool)>,
+    issues: &mut GraphIssues,
+) {
+    let mut canon_by_lower: HashMap<String, String> = HashMap::new();
+    for p in &ir.ilm.ports {
+        canon_by_lower.insert(p.name.to_ascii_lowercase(), p.name.clone());
+    }
+    for n in &ir.nets {
+        canon_by_lower.insert(n.name.to_ascii_lowercase(), n.name.clone());
+    }
+
+    let lines: Vec<&str> = src_text.lines().collect();
+    let target_ent = ir.module_name.to_ascii_lowercase();
+    let mut in_arch = false;
+    let mut arch_lines: Vec<(usize, &str)> = Vec::new();
+    for (idx, &raw) in lines.iter().enumerate() {
+        let code = raw.split("--").next().unwrap_or(raw).trim();
+        let low = code.to_ascii_lowercase();
+        if !in_arch {
+            if low.starts_with("architecture ")
+                && let Some(of_pos) = low.find(" of ")
+            {
+                let ent_tok: String = low[of_pos + 4..]
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if ent_tok == target_ent {
+                    in_arch = true;
+                }
+            }
+            continue;
+        }
+        if low.starts_with("end architecture") {
+            break;
+        }
+        arch_lines.push((idx, code));
+    }
+    if arch_lines.is_empty() {
+        arch_lines = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, &raw)| (idx, raw.split("--").next().unwrap_or(raw).trim()))
+            .collect();
+    }
+
+    let mut pos = 0usize;
+    while pos < arch_lines.len() {
+        let (proc_line_idx, code) = arch_lines[pos];
+        let low = code.to_ascii_lowercase();
+        let after_lbl = low
+            .split_once(':')
+            .map_or(low.as_str(), |(_, r)| r.trim_start());
+        let is_proc = !low.starts_with("end")
+            && (after_lbl.starts_with("process")
+                && after_lbl
+                    .as_bytes()
+                    .get("process".len())
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'));
+        if !is_proc {
+            pos += 1;
+            continue;
+        }
+
+        // Gather process lines until `end process`.
+        let mut end_pos = pos;
+        while end_pos < arch_lines.len() {
+            let l = arch_lines[end_pos].1.to_ascii_lowercase();
+            if l.starts_with("end ") && l.contains("process") {
+                break;
+            }
+            end_pos += 1;
+        }
+        let proc_slice = &arch_lines[pos..=end_pos.min(arch_lines.len().saturating_sub(1))];
+
+        // Find clock net (`rising_edge(clk)` / `falling_edge(clk)` / `clk'event`).
+        let mut proc_clk: Option<String> = None;
+        let mut edge_line_pos: Option<usize> = None;
+        for (rel_i, &(_, pline)) in proc_slice.iter().enumerate() {
+            let pl = pline.to_ascii_lowercase();
+            for fn_kw in ["rising_edge", "falling_edge"] {
+                if let Some(p) = pl.find(fn_kw) {
+                    let rest = pl[p + fn_kw.len()..].trim_start();
+                    if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.split(')').next()) {
+                        let sig_l = inner.trim();
+                        let canon = canon_by_lower
+                            .get(sig_l)
+                            .cloned()
+                            .unwrap_or_else(|| sig_l.to_string());
+                        if !canon.is_empty() {
+                            clock_nets.insert(canon.clone());
+                            nets_driving_clock_pins.insert(canon.clone());
+                            proc_clk = Some(canon);
+                            edge_line_pos.get_or_insert(rel_i);
+                        }
+                    }
+                }
+            }
+            if let Some(tick) = pl.find("'event") {
+                let sig_l: String = pl[..tick]
+                    .trim_end()
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                if !sig_l.is_empty() {
+                    let canon = canon_by_lower.get(&sig_l).cloned().unwrap_or(sig_l);
+                    clock_nets.insert(canon.clone());
+                    nets_driving_clock_pins.insert(canon.clone());
+                    proc_clk = Some(canon);
+                    edge_line_pos.get_or_insert(rel_i);
+                }
+            }
+        }
+
+        if proc_clk.is_some() {
+            let edge_idx = edge_line_pos.unwrap_or(proc_slice.len());
+            let mut has_async_rst = false;
+            let mut has_sync_rst = false;
+            let mut first_lhs: Option<String> = None;
+
+            // Inspect lines BEFORE `rising_edge` for async reset (`if rst = '0' then` / `if rst = '1' then`).
+            for &(_, pline) in &proc_slice[..edge_idx] {
+                let pl = pline.to_ascii_lowercase();
+                if let Some(after_if) = pl.strip_prefix("if ")
+                    && let Some(then_p) = after_if.find("then")
+                {
+                    let cond = after_if[..then_p].trim();
+                    if let Some((lhs, rhs)) = cond.split_once('=') {
+                        let sig_l = lhs.trim().trim_matches(['(', ')']).trim();
+                        let val = rhs.trim().trim_matches(['(', ')']).trim();
+                        if !sig_l.is_empty() && (val == "'0'" || val == "'1'") {
+                            let canon = canon_by_lower
+                                .get(sig_l)
+                                .cloned()
+                                .unwrap_or_else(|| sig_l.to_string());
+                            has_async_rst = true;
+                            nets_driving_async_rst_pins.insert(canon.clone());
+                            if val == "'0'" {
+                                async_rst_low_nets.insert(canon.clone());
+                                net_rst_polarities.entry(canon).or_insert((false, false)).0 = true;
+                            } else {
+                                async_rst_high_nets.insert(canon.clone());
+                                net_rst_polarities.entry(canon).or_insert((false, false)).1 = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Inspect lines AT/AFTER `rising_edge` for sync reset and first sequential target.
+            for &(_, pline) in &proc_slice[edge_idx..] {
+                let pl = pline.to_ascii_lowercase();
+                if pl.contains("if") && (pl.contains("rst") || pl.contains("reset")) {
+                    has_sync_rst = true;
+                }
+                if first_lhs.is_none()
+                    && !pl.starts_with("if ")
+                    && !pl.starts_with("elsif ")
+                    && let Some((lhs, _)) = pline.split_once("<=")
+                {
+                    let raw_t = lhs
+                        .trim()
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("");
+                    if !raw_t.is_empty() {
+                        let canon = canon_by_lower
+                            .get(&raw_t.to_ascii_lowercase())
+                            .cloned()
+                            .unwrap_or_else(|| raw_t.to_string());
+                        first_lhs = Some(canon);
+                    }
+                }
+            }
+
+            if !has_async_rst
+                && !has_sync_rst
+                && let Some(target) = first_lhs
+            {
+                let line_no = (proc_line_idx + 1) as u32;
+                issues.flops_without_reset.push(FlopNoResetIssue {
+                    hier_path: format!("{}.{target}", inst.hier),
+                    module_name: clean_module_name(&inst.module_name),
+                    target_net: target,
+                    span: vericore_ir::SourceSpan::clamped(
+                        &ir.source_file,
+                        line_no,
+                        1,
+                        line_no,
+                        code.len().max(1) as u32,
+                    ),
+                });
+            }
+        }
+
+        pos = end_pos + 1;
+    }
 }

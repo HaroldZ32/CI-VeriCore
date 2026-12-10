@@ -8,6 +8,7 @@ use crate::l2_extra::evaluate_m2_l2_rules;
 use crate::l3_eval::evaluate_design_l3;
 use crate::slang_map::map_slang_diagnostic;
 use crate::sv_scan::{scan_file_l1, scan_module_procedural_and_ports};
+use crate::vhdl_scan::{is_vhdl_path, scan_vhdl_file_l1, scan_vhdl_module_procedural_and_ports};
 use std::collections::{BTreeMap, HashSet};
 use vericore_graph::DesignGraph;
 use vericore_ir::{HierPath, ModuleIr, SymbolKind};
@@ -31,10 +32,15 @@ impl RuleEngine {
         &self.policy
     }
 
-    /// Runs fast single-file Tier 0 (L1) rules directly on source text without elaboration.
+    /// Runs fast single-file Tier 0 (L1) rules directly on source text without elaboration
+    /// (supporting both Verilog/SystemVerilog and VHDL-2008 with full parity).
     #[must_use]
     pub fn evaluate_file_tier0(&self, file_path: &str, source: &str) -> Vec<RuleFinding> {
-        let mut findings = scan_file_l1(file_path, source, None, &self.policy);
+        let mut findings = if is_vhdl_path(file_path) {
+            scan_vhdl_file_l1(file_path, source, None, &self.policy)
+        } else {
+            scan_file_l1(file_path, source, None, &self.policy)
+        };
         dedup_and_sort(&mut findings);
         findings
     }
@@ -58,15 +64,26 @@ impl RuleEngine {
         // 2. ModuleIr semantic naming convention checks (`VC-L1-NAMING-CONVENTION`).
         self.check_naming_conventions(ir, &source_lines, &mut findings);
 
-        // 3. Source-backed L1 lexical/style + L2 procedural/case/positional-port + M2 X-prop rules.
+        // 3. Source-backed L1 lexical/style + L2 procedural/case/positional-port + M2 X-prop rules
+        //    (dispatched equivalently for Verilog/SystemVerilog and VHDL-2008).
         if let Some(src) = source {
-            findings.extend(scan_file_l1(
-                &ir.source_file,
-                src,
-                Some(&ir.module_name),
-                &self.policy,
-            ));
-            findings.extend(scan_module_procedural_and_ports(ir, src, &self.policy));
+            if is_vhdl_path(&ir.source_file) {
+                findings.extend(scan_vhdl_file_l1(
+                    &ir.source_file,
+                    src,
+                    Some(&ir.module_name),
+                    &self.policy,
+                ));
+                findings.extend(scan_vhdl_module_procedural_and_ports(ir, src, &self.policy));
+            } else {
+                findings.extend(scan_file_l1(
+                    &ir.source_file,
+                    src,
+                    Some(&ir.module_name),
+                    &self.policy,
+                ));
+                findings.extend(scan_module_procedural_and_ports(ir, src, &self.policy));
+            }
         }
         evaluate_m2_l2_rules(ir, source, &self.policy, &mut findings);
 

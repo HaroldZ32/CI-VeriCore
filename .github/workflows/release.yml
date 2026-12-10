@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. v0.1.0-rc1)"
+        required: true
+        default: "v0.1.0-rc1"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-gates:
+    name: Full Release Gate Verification
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+
+      - name: Install C++20 toolchain, clang-format, clang-tidy, ninja, mold, sccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-format clang-tidy cmake ninja-build mold sccache
+
+      - name: Install cargo-deny and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-nextest
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore libslang cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/slang
+          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+
+      - name: Configure parallel build jobs and sccache
+        run: |
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Run all CI gates
+        run: bash scripts/gates.sh --job all
+
+  package-release:
+    name: Build Relocatable Release Package & Evidence
+    needs: verify-gates
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build mold sccache
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore libslang cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/slang
+          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+
+      - name: Configure parallel build jobs and sccache
+        run: |
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package relocatable bundle, audit LDD closure, and generate AC-MATRIX
+        run: |
+          bash scripts/package-release.sh \
+            --version "${{ steps.ver.outputs.version }}" \
+            --out-dir dist
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-vericore-${{ steps.ver.outputs.version }}-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/evidence/${{ steps.ver.outputs.version }}/AC-MATRIX.md
+            dist/evidence/${{ steps.ver.outputs.version }}/README.md
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          gh release create "${VER}" \
+            dist/ci-vericore-${VER}-linux-*.tar.gz \
+            dist/ci-vericore-${VER}-linux-*.tar.gz.sha256 \
+            "dist/evidence/${VER}/AC-MATRIX.md" \
+            "dist/evidence/${VER}/README.md" \
+            --title "CI-VeriCore ${VER}" \
+            --notes-file "dist/evidence/${VER}/AC-MATRIX.md" \
+            --verify-tag

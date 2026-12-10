@@ -355,6 +355,11 @@ fn locate_named_port_spans(
     instance_name: &str,
     inst_line: u32,
 ) -> BTreeMap<String, SourceSpan> {
+    let f_low = file_path.to_ascii_lowercase();
+    if f_low.ends_with(".vhd") || f_low.ends_with(".vhdl") {
+        return locate_vhdl_named_port_spans(source, file_path, instance_name, inst_line);
+    }
+
     let mut map = BTreeMap::new();
     let lines: Vec<&str> = source.lines().collect();
     if lines.is_empty() {
@@ -430,9 +435,91 @@ fn locate_named_port_spans(
     map
 }
 
+/// Scans a VHDL instantiation `port map (formal => actual, ...)` near `inst_line` to find exact
+/// 1-based spans of every named formal port identifier.
+fn locate_vhdl_named_port_spans(
+    source: &str,
+    file_path: &str,
+    instance_name: &str,
+    inst_line: u32,
+) -> BTreeMap<String, SourceSpan> {
+    let mut map = BTreeMap::new();
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return map;
+    }
+    let start_idx = (inst_line.saturating_sub(1) as usize).min(lines.len().saturating_sub(1));
+    let inst_low = instance_name.to_ascii_lowercase();
+    let mut found_inst = false;
+    let mut found_port_map = false;
+    let mut paren_depth: i32 = 0;
+
+    for (line_idx, raw_line) in lines.iter().enumerate().skip(start_idx) {
+        let line_no = (line_idx + 1) as u32;
+        let code = raw_line.split("--").next().unwrap_or(raw_line);
+        let code_low = code.to_ascii_lowercase();
+
+        if !found_inst {
+            if code_low.contains(&inst_low) {
+                found_inst = true;
+            } else {
+                continue;
+            }
+        }
+        if !found_port_map {
+            if let Some(pm) = code_low.find("port")
+                && code_low[pm + 4..].trim_start().starts_with("map")
+            {
+                found_port_map = true;
+            } else {
+                continue;
+            }
+        }
+
+        // Record `formal =>` identifiers at paren depth 1.
+        if let Some(arrow_pos) = code.find("=>") {
+            let lhs = code[..arrow_pos].trim_end();
+            let trimmed_lhs = lhs.rsplit(['(', ',']).next().unwrap_or(lhs).trim();
+            let formal: String = trimmed_lhs
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !formal.is_empty()
+                && let Some(col_idx) = code[..arrow_pos].rfind(&formal)
+            {
+                let span = SourceSpan::clamped(
+                    file_path,
+                    line_no,
+                    (col_idx + 1) as u32,
+                    line_no,
+                    (col_idx + formal.len()) as u32,
+                );
+                map.entry(formal).or_insert(span);
+            }
+        }
+
+        for b in code.bytes() {
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+                if paren_depth <= 0 {
+                    return map;
+                }
+            }
+        }
+    }
+    map
+}
+
 /// Lightweight package symbol scanner extracting exported `localparam`, `parameter`, and `typedef`
-/// declarations for `pkg::` navigation and completion.
+/// declarations (SystemVerilog `package`) or `constant`, `type`, `subtype` (VHDL `package`).
 fn scan_package_exports(pkg_name: &str, file_path: &str, source: &str) -> Vec<PackageExport> {
+    let f_low = file_path.to_ascii_lowercase();
+    if f_low.ends_with(".vhd") || f_low.ends_with(".vhdl") {
+        return scan_vhdl_package_exports(pkg_name, file_path, source);
+    }
+
     let mut exports = Vec::new();
     let mut in_pkg = false;
 
@@ -497,6 +584,77 @@ fn scan_package_exports(pkg_name: &str, file_path: &str, source: &str) -> Vec<Pa
                 package_name: pkg_name.to_string(),
                 name: name.to_string(),
                 kind: SymbolKind::TypeDef,
+                detail: code.to_string(),
+                span: SourceSpan::clamped(
+                    file_path,
+                    line_no,
+                    (col_idx + 1) as u32,
+                    line_no,
+                    (col_idx + name.len()) as u32,
+                ),
+            });
+        }
+    }
+
+    exports
+}
+
+fn scan_vhdl_package_exports(pkg_name: &str, file_path: &str, source: &str) -> Vec<PackageExport> {
+    let mut exports = Vec::new();
+    let pkg_low = pkg_name.to_ascii_lowercase();
+    let mut in_pkg = false;
+
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let code = raw_line.split("--").next().unwrap_or(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        let low = code.to_ascii_lowercase();
+        if low.starts_with("package ") && !low.starts_with("package body ") {
+            let declared = low["package ".len()..]
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            if declared == pkg_low {
+                in_pkg = true;
+            }
+            continue;
+        }
+        if low.starts_with("end package") || (low.starts_with("end ") && low.contains(&pkg_low)) {
+            in_pkg = false;
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+
+        let (kind, rest) = if low.starts_with("constant ") {
+            (
+                SymbolKind::Localparam,
+                code["constant ".len()..].trim_start(),
+            )
+        } else if low.starts_with("type ") {
+            (SymbolKind::TypeDef, code["type ".len()..].trim_start())
+        } else if low.starts_with("subtype ") {
+            (SymbolKind::TypeDef, code["subtype ".len()..].trim_start())
+        } else if low.starts_with("function ") {
+            (SymbolKind::Function, code["function ".len()..].trim_start())
+        } else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty()
+            && let Some(col_idx) = raw_line.find(&name)
+        {
+            exports.push(PackageExport {
+                package_name: pkg_name.to_string(),
+                name: name.clone(),
+                kind,
                 detail: code.to_string(),
                 span: SourceSpan::clamped(
                     file_path,

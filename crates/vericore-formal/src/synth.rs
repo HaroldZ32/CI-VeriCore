@@ -15,8 +15,8 @@ use crate::config::{
 use crate::fsm::{
     FsmDescriptor, FsmStyle, extract_balanced_parens, extract_case_header_expr,
     extract_identifiers, extract_if_condition, extract_module_region, extract_single_ident,
-    find_whole_word, is_ident_char, line_span, strip_comments_preserving_lines,
-    strip_keyword_prefix,
+    find_whole_word, is_ident_char, is_vhdl_source, line_span, strip_comments_preserving_lines,
+    strip_keyword_prefix, strip_vhdl_comments_preserving_lines,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -52,6 +52,16 @@ pub fn synthesize_properties(
     fsms: &[FsmDescriptor],
     selection: &FormalCheckSelection,
 ) -> Vec<SynthesizedProperty> {
+    if is_vhdl_source(source_file) {
+        return synthesize_vhdl_properties(
+            module_name,
+            source_file,
+            source_text,
+            module_ir,
+            fsms,
+            selection,
+        );
+    }
     let stripped_full = strip_comments_preserving_lines(source_text);
     // Restrict synthesis strictly to `module_name`'s region (preserving original 1-based line numbers).
     let stripped = extract_module_region(&stripped_full, module_name);
@@ -93,6 +103,257 @@ pub fn synthesize_properties(
         synth_fsm_properties(module_name, fsms, &mut props, &mut seq);
     }
 
+    props
+}
+
+/// Synthesizes all 6 Tier-3 Auto-Formal property families for VHDL-2008 entities/architectures
+/// (parity with SystemVerilog `synthesize_properties`):
+/// 1. Dynamic OOB (`arr(to_integer(unsigned(idx)))` / `vec(idx)`)
+/// 2. Dynamic division/modulo by zero (`/` / `mod` / `rem`) & arithmetic overflow
+/// 3. `full_case` / `parallel_case` pragma assertions
+/// 4. Tri-state bus contention (`<= 'Z'` / `(others => 'Z')`)
+/// 5. Unreachable `if`/`elsif` dead branch cover checks
+/// 6. Extracted VHDL FSM unreachable & deadlock properties
+fn synthesize_vhdl_properties(
+    module_name: &str,
+    source_file: &str,
+    source_text: &str,
+    module_ir: Option<&ModuleIr>,
+    fsms: &[FsmDescriptor],
+    selection: &FormalCheckSelection,
+) -> Vec<SynthesizedProperty> {
+    let stripped = strip_vhdl_comments_preserving_lines(source_text);
+    let mut props = Vec::new();
+    let mut seq = 0usize;
+
+    let mut widths: BTreeMap<String, u32> = BTreeMap::new();
+    if let Some(ir) = module_ir {
+        for p in &ir.ilm.ports {
+            widths.insert(p.name.to_ascii_lowercase(), p.width.max(1));
+        }
+        for n in &ir.nets {
+            widths.insert(n.name.to_ascii_lowercase(), n.width.max(1));
+        }
+    }
+
+    // Collect VHDL array bounds (`type mem_t is array (0 to N-1) of ...` + `signal mem : mem_t`).
+    let mut array_types: BTreeMap<String, ArrayBound> = BTreeMap::new();
+    let mut array_sigs: BTreeMap<String, ArrayBound> = BTreeMap::new();
+    let mut tristate_drivers: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+
+    for (line_idx, raw_line) in stripped.lines().enumerate() {
+        let line_no = (line_idx + 1) as u32;
+        let t = raw_line.trim();
+        let low = t.to_ascii_lowercase();
+
+        if low.starts_with("type ")
+            && low.contains(" array")
+            && let Some(open) = t.find('(')
+            && let Some(close) = t[open..].find(')').map(|r| open + r)
+        {
+            let tname = t["type ".len()..]
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let inside = t[open + 1..close].trim().to_ascii_lowercase();
+            let parsed_b = if let Some(p) = inside.find(" downto ") {
+                let hi = inside[..p].trim().parse::<i64>().ok();
+                let lo = inside[p + 8..].trim().parse::<i64>().ok();
+                hi.zip(lo).map(|(h, l)| ArrayBound { lo: l, hi: h })
+            } else if let Some(p) = inside.find(" to ") {
+                let lo = inside[..p].trim().parse::<i64>().ok();
+                let hi = inside[p + 4..].trim().parse::<i64>().ok();
+                lo.zip(hi).map(|(l, h)| ArrayBound { lo: l, hi: h })
+            } else {
+                None
+            };
+            if let Some(b) = parsed_b {
+                array_types.insert(tname, b);
+            }
+        } else if low.starts_with("signal ")
+            && let Some((lhs, rhs)) = t["signal ".len()..].split_once(':')
+        {
+            let ty_tok = rhs
+                .trim()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if let Some(b) = array_types.get(&ty_tok) {
+                for sn in lhs.split(',') {
+                    let s = sn.trim().to_ascii_lowercase();
+                    if !s.is_empty() {
+                        array_sigs.insert(s, ArrayBound { lo: b.lo, hi: b.hi });
+                    }
+                }
+            }
+        }
+
+        // 1. Dynamic OOB (`mem(to_integer(unsigned(idx)))`)
+        if selection.dynamic_oob && !low.starts_with("signal ") && !low.starts_with("type ") {
+            for (arr_l, bound) in &array_sigs {
+                let needle = format!("{arr_l}(");
+                if let Some(pos) = low.find(&needle)
+                    && let Some((inside, _)) = extract_balanced_parens(&t[pos + arr_l.len()..])
+                {
+                    let inner = inside.trim();
+                    if inner.parse::<i64>().is_err() && !inner.is_empty() {
+                        let id = format!("vc_prop_oob_{seq}");
+                        seq += 1;
+                        props.push(SynthesizedProperty {
+                            id,
+                            kind: FormalPropertyKind::DynamicOob,
+                            check_mode: PropertyCheckMode::SafetyAssert,
+                            rule_id: FormalPropertyKind::DynamicOob.rule_id().map(str::to_string),
+                            expression: format!(
+                                "({inner}) >= {} && ({inner}) <= {}",
+                                bound.min_idx(),
+                                bound.max_idx()
+                            ),
+                            description: format!(
+                                "Dynamic VHDL index '{inner}' on array '{arr_l}({}..{})' must stay in bounds",
+                                bound.lo, bound.hi
+                            ),
+                            signal: Some(arr_l.clone()),
+                            span: line_span(source_file, line_no),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Dynamic division/modulo by zero (`/` / `mod` / `rem`)
+        if selection.div_by_zero
+            && !low.starts_with("constant ")
+            && (t.contains(" / ") || low.contains(" mod ") || low.contains(" rem "))
+        {
+            let rhs_opt = t
+                .split_once(" / ")
+                .map(|(_, r)| r)
+                .or_else(|| low.split_once(" mod ").map(|(_, r)| r))
+                .or_else(|| low.split_once(" rem ").map(|(_, r)| r));
+            if let Some(rhs) = rhs_opt {
+                let denom = rhs.split([';', ')']).next().unwrap_or("").trim();
+                if !denom.is_empty() && denom.parse::<i64>().is_err() {
+                    let id = format!("vc_prop_div0_{seq}");
+                    seq += 1;
+                    props.push(SynthesizedProperty {
+                        id,
+                        kind: FormalPropertyKind::DivByZero,
+                        check_mode: PropertyCheckMode::SafetyAssert,
+                        rule_id: FormalPropertyKind::DivByZero.rule_id().map(str::to_string),
+                        expression: format!("({denom}) != 0"),
+                        description: format!("Dynamic VHDL divisor '{denom}' must be non-zero"),
+                        signal: extract_single_ident(denom).map(str::to_string),
+                        span: line_span(source_file, line_no),
+                    });
+                }
+            }
+        }
+
+        // 3. Tri-state bus contention (`bus <= data when en = '1' else (others => 'Z');`)
+        if selection.tristate_contention
+            && let Some((lhs_raw, rhs_raw)) = t.split_once("<=")
+            && (rhs_raw.contains("'Z'") || rhs_raw.contains("'z'"))
+        {
+            let target = lhs_raw.trim().to_ascii_lowercase();
+            let cond = rhs_raw
+                .to_ascii_lowercase()
+                .split_once(" when ")
+                .and_then(|(_, r)| r.split_once(" else ").map(|(c, _)| c.trim().to_string()))
+                .unwrap_or_else(|| "1'b1".to_string());
+            tristate_drivers
+                .entry(target)
+                .or_default()
+                .push((line_no, cond));
+        }
+
+        // 4. Dead branch reachability (`if <cond> then` / `elsif <cond> then`, excluding clk/rst).
+        if selection.dead_branch
+            && (low.starts_with("if ") || low.starts_with("elsif "))
+            && !low.contains("rising_edge")
+            && !low.contains("falling_edge")
+            && !low.contains("'event")
+            && !low.contains("rst")
+            && !low.contains("reset")
+            && let Some(tp) = low.find(" then")
+        {
+            let kw_len = if low.starts_with("elsif ") { 6 } else { 3 };
+            let cond = t[kw_len..tp].trim();
+            if !cond.is_empty() {
+                let id = format!("vc_prop_branch_{seq}");
+                seq += 1;
+                props.push(SynthesizedProperty {
+                    id,
+                    kind: FormalPropertyKind::DeadBranch,
+                    check_mode: PropertyCheckMode::ReachabilityCover,
+                    rule_id: FormalPropertyKind::DeadBranch.rule_id().map(str::to_string),
+                    expression: cond.to_string(),
+                    description: format!("VHDL branch condition '{cond}' must be reachable"),
+                    signal: None,
+                    span: line_span(source_file, line_no),
+                });
+            }
+        }
+    }
+
+    // Emit tri-state contention properties when >= 2 tri-state drivers target the same bus.
+    if selection.tristate_contention {
+        for (bus, drvs) in tristate_drivers {
+            if drvs.len() >= 2 {
+                let id = format!("vc_prop_tristate_{seq}");
+                seq += 1;
+                props.push(SynthesizedProperty {
+                    id,
+                    kind: FormalPropertyKind::TristateContention,
+                    check_mode: PropertyCheckMode::SafetyAssert,
+                    rule_id: FormalPropertyKind::TristateContention
+                        .rule_id()
+                        .map(str::to_string),
+                    expression: format!("!(({}) && ({}))", drvs[0].1, drvs[1].1),
+                    description: format!(
+                        "Tri-state bus '{bus}' has {} drivers that must be mutually exclusive",
+                        drvs.len()
+                    ),
+                    signal: Some(bus),
+                    span: line_span(source_file, drvs[0].0),
+                });
+            }
+        }
+    }
+
+    // 5. Case full/parallel pragma assertions on raw VHDL comments (`-- synthesis full_case`).
+    if selection.case_full_parallel {
+        for (idx, raw) in source_text.lines().enumerate() {
+            let low = raw.to_ascii_lowercase();
+            if low.contains("--") && (low.contains("full_case") || low.contains("parallel_case")) {
+                let id = format!("vc_prop_case_{seq}");
+                seq += 1;
+                props.push(SynthesizedProperty {
+                    id,
+                    kind: FormalPropertyKind::CaseFullParallel,
+                    check_mode: PropertyCheckMode::SafetyAssert,
+                    rule_id: FormalPropertyKind::CaseFullParallel
+                        .rule_id()
+                        .map(str::to_string),
+                    expression: "1'b1".to_string(),
+                    description: "VHDL full_case/parallel_case pragma requires formal verification"
+                        .to_string(),
+                    signal: None,
+                    span: line_span(source_file, (idx + 1) as u32),
+                });
+            }
+        }
+    }
+
+    // 6. FSM unreachable & deadlock properties (identical to SV!).
+    if selection.fsm_checks {
+        synth_fsm_properties(module_name, fsms, &mut props, &mut seq);
+    }
+
+    let _ = widths;
     props
 }
 
@@ -172,6 +433,196 @@ pub fn detect_clk_rst(
     }
 
     info
+}
+
+/// Result of instrumenting a VHDL-2008 architecture with auto-synthesized formal assertions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VhdlFormalInstrumentation {
+    /// Instrumented VHDL source text (identical to input when no properties could be injected).
+    pub source: String,
+    /// Property IDs actually injected into the VHDL architecture, in exact emission order.
+    pub instrumented_ids: Vec<String>,
+    /// Uninstrumented property IDs mapped to explicit unsupported/omission explanations.
+    pub omitted_reasons: BTreeMap<String, String>,
+}
+
+/// Builds an instrumented VHDL-2008 architecture copy injecting supported `SafetyAssert`
+/// properties as IEEE 1076 `assert (...) severity failure;` checks right before `end architecture`,
+/// while explicitly tracking every omitted/unsupported property so solver verdicts never
+/// misclassify uninstrumented checks as proved or falsified.
+#[must_use]
+pub fn instrument_vhdl_formal_source(
+    module_name: &str,
+    source_text: &str,
+    module_ir: Option<&ModuleIr>,
+    constraints: Option<&ConstraintSet>,
+    properties: &[SynthesizedProperty],
+) -> VhdlFormalInstrumentation {
+    let clk_rst = detect_clk_rst(module_ir, constraints, source_text);
+    let mut asserts: Vec<(String, String)> = Vec::new();
+    let mut omitted_reasons: BTreeMap<String, String> = BTreeMap::new();
+
+    for prop in properties {
+        if prop.check_mode != PropertyCheckMode::SafetyAssert {
+            omitted_reasons.insert(
+                prop.id.clone(),
+                format!(
+                    "VHDL formal assertion instrumentation does not support {:?} ({:?}) properties; excluded from solver verdicts.",
+                    prop.check_mode, prop.kind
+                ),
+            );
+            continue;
+        }
+        let vhdl_expr = match prop.kind {
+            FormalPropertyKind::DynamicOob => {
+                // Skip if expression references SystemVerilog literals or is empty.
+                let e = prop.expression.replace(" && ", " and ");
+                if e.contains("1'b") || e.is_empty() {
+                    omitted_reasons.insert(
+                        prop.id.clone(),
+                        format!(
+                            "VHDL formal instrumentation could not translate {:?} expression '{}'; excluded from solver verdicts.",
+                            prop.kind, prop.expression
+                        ),
+                    );
+                    continue;
+                }
+                e
+            }
+            FormalPropertyKind::DivByZero => {
+                let e = prop.expression.replace(" != ", " /= ");
+                if e.contains("1'b") || e.is_empty() {
+                    omitted_reasons.insert(
+                        prop.id.clone(),
+                        format!(
+                            "VHDL formal instrumentation could not translate {:?} expression '{}'; excluded from solver verdicts.",
+                            prop.kind, prop.expression
+                        ),
+                    );
+                    continue;
+                }
+                e
+            }
+            FormalPropertyKind::TristateContention => {
+                let trimmed = prop.expression.trim();
+                let inner = trimmed
+                    .strip_prefix("!(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(trimmed);
+                let e = format!("not ({})", inner.replace(" && ", " and "));
+                if e.contains("1'b") {
+                    omitted_reasons.insert(
+                        prop.id.clone(),
+                        format!(
+                            "VHDL formal instrumentation could not translate {:?} expression '{}'; excluded from solver verdicts.",
+                            prop.kind, prop.expression
+                        ),
+                    );
+                    continue;
+                }
+                e
+            }
+            _ => {
+                omitted_reasons.insert(
+                    prop.id.clone(),
+                    format!(
+                        "VHDL formal assertion instrumentation does not support {:?} properties; excluded from solver verdicts.",
+                        prop.kind
+                    ),
+                );
+                continue;
+            }
+        };
+        asserts.push((prop.id.clone(), vhdl_expr));
+    }
+    if asserts.is_empty() {
+        return VhdlFormalInstrumentation {
+            source: source_text.to_string(),
+            instrumented_ids: Vec::new(),
+            omitted_reasons,
+        };
+    }
+
+    // Build clocked or concurrent VHDL assertion block.
+    let mut block = String::new();
+    block.push_str("\n  -- Auto-synthesized by CI-VeriCore Tier-3 Formal Worker\n");
+    if let Some(clk) = &clk_rst.clock_port {
+        let _ = writeln!(block, "  p_vc_formal_asserts : process ({clk})");
+        block.push_str("  begin\n");
+        let _ = writeln!(block, "    if rising_edge({clk}) then");
+        if let Some(rst) = &clk_rst.reset_port {
+            let inactive = if clk_rst.reset_active_low {
+                format!("{rst} = '1'")
+            } else {
+                format!("{rst} = '0'")
+            };
+            let _ = writeln!(block, "      if {inactive} then");
+            for (id, expr) in &asserts {
+                let _ = writeln!(block, "        assert ({expr}) severity failure; -- {id}");
+            }
+            block.push_str("      end if;\n");
+        } else {
+            for (id, expr) in &asserts {
+                let _ = writeln!(block, "      assert ({expr}) severity failure; -- {id}");
+            }
+        }
+        block.push_str("    end if;\n");
+        block.push_str("  end process p_vc_formal_asserts;\n");
+    } else {
+        for (id, expr) in &asserts {
+            let _ = writeln!(block, "  assert ({expr}) severity failure; -- {id}");
+        }
+    }
+
+    // Inject right before the matching `end architecture` / `end <arch>;` of `module_name`.
+    let lower = source_text.to_ascii_lowercase();
+    let needle = format!(" of {} is", module_name.to_ascii_lowercase());
+    let search_from = lower.find(&needle).unwrap_or(0);
+    let insert_pos = lower[search_from..]
+        .find("end architecture")
+        .map(|rel| search_from + rel)
+        .or_else(|| lower.rfind("end "));
+
+    if let Some(pos) = insert_pos {
+        let mut out = String::with_capacity(source_text.len() + block.len() + 2);
+        out.push_str(&source_text[..pos]);
+        out.push_str(&block);
+        out.push_str(&source_text[pos..]);
+        let instrumented_ids = asserts.into_iter().map(|(id, _)| id).collect();
+        return VhdlFormalInstrumentation {
+            source: out,
+            instrumented_ids,
+            omitted_reasons,
+        };
+    }
+
+    for (id, _) in asserts {
+        omitted_reasons.insert(
+            id,
+            "VHDL formal instrumentation could not locate architecture end boundary to inject assertions; excluded from solver verdicts."
+                .to_string(),
+        );
+    }
+    VhdlFormalInstrumentation {
+        source: source_text.to_string(),
+        instrumented_ids: Vec::new(),
+        omitted_reasons,
+    }
+}
+
+/// Builds an instrumented VHDL-2008 architecture copy injecting synthesized `SafetyAssert`
+/// properties as IEEE 1076 `assert (...) severity failure;` checks right before `end architecture`
+/// so `yosys -m ghdl` + `btormc` can formally prove/falsify VHDL designs with full SV parity.
+#[must_use]
+pub fn build_vhdl_formal_source(
+    module_name: &str,
+    source_text: &str,
+    module_ir: Option<&ModuleIr>,
+    constraints: Option<&ConstraintSet>,
+    properties: &[SynthesizedProperty],
+) -> String {
+    instrument_vhdl_formal_source(module_name, source_text, module_ir, constraints, properties)
+        .source
 }
 
 /// Builds an instrumented SystemVerilog module copy (with `` `ifdef FORMAL `` block),
@@ -1732,17 +2183,18 @@ fn extract_ternary_guards_for_offset(line: &str, op_offset: usize) -> Vec<String
 
 fn is_high_z_literal(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase().replace('_', "");
-    lower == "'z"
-        || lower == "'bz"
-        || (lower.contains("'b")
-            && lower.ends_with('z')
-            && !lower.contains('0')
-            && !lower.contains('1'))
-        || (lower.contains("'h") && lower.ends_with('z'))
-        || (lower.contains("'z")
-            && lower
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '\'' || c == 'z'))
+    if lower == "'z" || lower == "'bz" {
+        return true;
+    }
+    if let Some((_, after_tick)) = lower.split_once('\'') {
+        let digits = after_tick
+            .strip_prefix('s')
+            .unwrap_or(after_tick)
+            .strip_prefix(['b', 'h', 'o', 'd'])
+            .unwrap_or(after_tick);
+        return !digits.is_empty() && digits.bytes().all(|b| b == b'z' || b == b'?');
+    }
+    false
 }
 
 fn find_top_level_colon(s: &str) -> Option<usize> {

@@ -6,10 +6,39 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Parsed contents of an industrial SystemVerilog / Verilog filelist tree.
+/// Source HDL language classified by file extension.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SourceLanguage {
+    Verilog,
+    SystemVerilog,
+    Vhdl,
+    Unknown,
+}
+
+/// Classifies a source file path by its HDL extension (`.v`/`.vh` -> Verilog, `.sv`/`.svh` ->
+/// SystemVerilog, `.vhd`/`.vhdl` -> VHDL).
+#[must_use]
+pub fn classify_source_language(path: &Path) -> SourceLanguage {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("v" | "vh" | "vl") => SourceLanguage::Verilog,
+        Some("sv" | "svh" | "svp") => SourceLanguage::SystemVerilog,
+        Some("vhd" | "vhdl") => SourceLanguage::Vhdl,
+        _ => SourceLanguage::Unknown,
+    }
+}
+
+/// Parsed contents of an industrial mixed-language SystemVerilog / Verilog / VHDL filelist tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedFilelist {
+    /// Verilog / SystemVerilog source files routed to Slang.
     pub source_files: Vec<PathBuf>,
+    /// VHDL source files (`.vhd` / `.vhdl`) routed to the optional isolated VHDL extractor.
+    pub vhdl_files: Vec<PathBuf>,
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
     pub top_modules: Vec<String>,
@@ -31,6 +60,7 @@ pub fn parse_filelist(filelist_path: &Path) -> Result<ParsedFilelist, String> {
     let mut lib_dirs: Vec<PathBuf> = Vec::new();
     let mut lib_exts: Vec<String> = Vec::new();
     let mut seen_sources = HashSet::new();
+    let mut seen_vhdl = HashSet::new();
     let mut seen_incdirs = HashSet::new();
 
     parse_filelist_recursive(
@@ -40,6 +70,7 @@ pub fn parse_filelist(filelist_path: &Path) -> Result<ParsedFilelist, String> {
         &mut lib_dirs,
         &mut lib_exts,
         &mut seen_sources,
+        &mut seen_vhdl,
         &mut seen_incdirs,
     )?;
 
@@ -74,13 +105,18 @@ pub fn parse_filelist(filelist_path: &Path) -> Result<ParsedFilelist, String> {
         }
         dir_files.sort();
         for p in dir_files {
-            push_unique_path(&mut out.source_files, &mut seen_sources, p);
+            if classify_source_language(&p) == SourceLanguage::Vhdl {
+                push_unique_path(&mut out.vhdl_files, &mut seen_vhdl, p);
+            } else {
+                push_unique_path(&mut out.source_files, &mut seen_sources, p);
+            }
         }
     }
 
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_filelist_recursive(
     filelist_path: &Path,
     visited: &mut HashSet<PathBuf>,
@@ -88,6 +124,7 @@ fn parse_filelist_recursive(
     lib_dirs: &mut Vec<PathBuf>,
     lib_exts: &mut Vec<String>,
     seen_sources: &mut HashSet<PathBuf>,
+    seen_vhdl: &mut HashSet<PathBuf>,
     seen_incdirs: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
     let canon = fs::canonicalize(filelist_path).unwrap_or_else(|_| filelist_path.to_path_buf());
@@ -134,6 +171,7 @@ fn parse_filelist_recursive(
                     lib_dirs,
                     lib_exts,
                     seen_sources,
+                    seen_vhdl,
                     seen_incdirs,
                 )?;
             }
@@ -158,7 +196,19 @@ fn parse_filelist_recursive(
                 };
                 i += 1;
                 let resolved = resolve_rel(base_dir, &expand_env_vars(next));
-                push_unique_path(&mut out.source_files, seen_sources, resolved);
+                if classify_source_language(&resolved) == SourceLanguage::Vhdl {
+                    push_unique_path(&mut out.vhdl_files, seen_vhdl, resolved);
+                } else {
+                    push_unique_path(&mut out.source_files, seen_sources, resolved);
+                }
+            }
+            "-vhdl" | "--vhdl" => {
+                let Some(next) = tokens.get(i) else {
+                    return Err(format!("{tok} requires a VHDL source file path"));
+                };
+                i += 1;
+                let resolved = resolve_rel(base_dir, &expand_env_vars(next));
+                push_unique_path(&mut out.vhdl_files, seen_vhdl, resolved);
             }
             "-y" => {
                 let Some(next) = tokens.get(i) else {
@@ -218,7 +268,11 @@ fn parse_filelist_recursive(
                     out.ignored_flags.push(tok);
                 } else {
                     let resolved = resolve_rel(base_dir, &tok);
-                    push_unique_path(&mut out.source_files, seen_sources, resolved);
+                    if classify_source_language(&resolved) == SourceLanguage::Vhdl {
+                        push_unique_path(&mut out.vhdl_files, seen_vhdl, resolved);
+                    } else {
+                        push_unique_path(&mut out.source_files, seen_sources, resolved);
+                    }
                 }
             }
         }
