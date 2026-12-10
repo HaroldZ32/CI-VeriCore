@@ -226,3 +226,173 @@ fn m4_vcilm_hierarchical_export_top_integration_waiver_promotion_and_mixed_vhdl_
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn vhdl_control_selector_and_local_variable_feedback_loops_caught_directly_and_via_vcilm() {
+    let work = temp_dir("vhdl_ctrl_var_loop");
+    let cli = env!("CARGO_BIN_EXE_vericore-cli");
+
+    let child_vhd = work.join("vhdl_sub.vhd");
+    fs::write(
+        &child_vhd,
+        r#"
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity vhdl_sub is
+    port (
+        sel_i : in  std_logic;
+        y_ctl : out std_logic;
+        d_i   : in  std_logic;
+        y_var : out std_logic
+    );
+end entity vhdl_sub;
+
+architecture rtl of vhdl_sub is
+begin
+    p_ctrl : process (sel_i)
+    begin
+        if sel_i = '1' then
+            y_ctl <= '0';
+        else
+            y_ctl <= '1';
+        end if;
+    end process p_ctrl;
+
+    p_var : process (d_i)
+        variable tmp : std_logic;
+    begin
+        tmp := d_i;
+        y_var <= tmp;
+    end process p_var;
+end architecture rtl;
+"#,
+    )
+    .unwrap();
+
+    let top_sv = work.join("top_loop.sv");
+    fs::write(
+        &top_sv,
+        r#"
+module top_loop (
+    output logic o_ctl,
+    output logic o_var
+);
+    logic w_ctl, w_var;
+    vhdl_sub u_sub (
+        .sel_i (w_ctl),
+        .y_ctl (w_ctl),
+        .d_i   (w_var),
+        .y_var (w_var)
+    );
+    assign o_ctl = w_ctl;
+    assign o_var = w_var;
+endmodule
+"#,
+    )
+    .unwrap();
+
+    let direct_f = work.join("direct.f");
+    fs::write(
+        &direct_f,
+        format!("{}\n{}\n", top_sv.display(), child_vhd.display()),
+    )
+    .unwrap();
+
+    // 1. Direct mixed SV + VHDL run MUST detect BOTH comb loops (control selector + local variable).
+    let direct_json = work.join("direct.json");
+    let out_direct = Command::new(cli)
+        .args([
+            "ci-run",
+            "--filelist",
+            &direct_f.to_string_lossy(),
+            "--top",
+            "top_loop",
+            "--cache-dir",
+            &work.join("cache_direct").to_string_lossy(),
+            "--json-out",
+            &direct_json.to_string_lossy(),
+        ])
+        .output()
+        .expect("run direct ci-run");
+    assert!(
+        direct_json.is_file(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_direct.stderr)
+    );
+    let direct_rep: Value =
+        serde_json::from_str(&fs::read_to_string(&direct_json).unwrap()).unwrap();
+    let direct_loops: Vec<&Value> = direct_rep["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["finding"]["rule_id"] == "VC-L3-COMB-LOOP")
+        .collect();
+    assert!(
+        direct_loops.len() >= 2,
+        "expected >=2 direct VC-L3-COMB-LOOP findings (sel_i->y_ctl and d_i->y_var), got: {direct_loops:#?}"
+    );
+
+    // 2. Export `vhdl_sub` to `.vcilm`, then run `top_loop.sv` ONLY against `.vcilm` (no VHDL RTL):
+    //    MUST STILL detect BOTH comb loops via exported `.vcilm` feedthroughs!
+    let sub_f = work.join("sub.f");
+    fs::write(&sub_f, format!("{}\n", child_vhd.display())).unwrap();
+    let vcilm_path = work.join("vhdl_sub.vcilm");
+    let exp = Command::new(cli)
+        .args([
+            "ilm-export",
+            "--filelist",
+            &sub_f.to_string_lossy(),
+            "--module",
+            "vhdl_sub",
+            "--out",
+            &vcilm_path.to_string_lossy(),
+            "--cache-dir",
+            &work.join("cache_exp").to_string_lossy(),
+        ])
+        .output()
+        .expect("run ilm-export");
+    assert!(
+        exp.status.success() && vcilm_path.is_file(),
+        "ilm-export failed: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+
+    let top_only_f = work.join("top_only.f");
+    fs::write(&top_only_f, format!("{}\n", top_sv.display())).unwrap();
+    let vcilm_json = work.join("vcilm_top.json");
+    let out_vcilm = Command::new(cli)
+        .args([
+            "ci-run",
+            "--filelist",
+            &top_only_f.to_string_lossy(),
+            "--vcilm",
+            &vcilm_path.to_string_lossy(),
+            "--top",
+            "top_loop",
+            "--cache-dir",
+            &work.join("cache_vcilm").to_string_lossy(),
+            "--json-out",
+            &vcilm_json.to_string_lossy(),
+        ])
+        .output()
+        .expect("run vcilm ci-run");
+    assert!(
+        vcilm_json.is_file(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_vcilm.stderr)
+    );
+    let vcilm_rep: Value = serde_json::from_str(&fs::read_to_string(&vcilm_json).unwrap()).unwrap();
+    let vcilm_loops: Vec<&Value> = vcilm_rep["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["finding"]["rule_id"] == "VC-L3-COMB-LOOP")
+        .collect();
+    assert!(
+        vcilm_loops.len() >= 2,
+        "expected >=2 .vcilm VC-L3-COMB-LOOP findings (sel_i->y_ctl and d_i->y_var), got: {vcilm_loops:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}

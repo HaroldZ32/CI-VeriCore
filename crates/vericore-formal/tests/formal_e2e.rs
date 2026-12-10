@@ -1062,3 +1062,183 @@ endmodule
         "2-bit unsigned idx on mem_safe[0:3] is provably in-bounds and should be skipped; got: {oob_props:#?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn vhdl_formal_marks_uninstrumented_properties_unsupported_and_excludes_from_solver() {
+    let dir = temp_dir("vhdl_formal_uninstrumented");
+    let solver_log = dir.join("solver_calls.log");
+    let manifest_copy = dir.join("manifest_seen.json");
+
+    let fake_yosys = write_exec_script(
+        &dir,
+        "yosys",
+        &format!(
+            "#!/bin/sh\ncp properties.json '{}'\ncat << 'EOF' > model.btor2\n1 sort bitvec 8\n2 input 1 den\nEOF\nexit 0\n",
+            manifest_copy.display()
+        ),
+    );
+    let passing_btormc = write_exec_script(
+        &dir,
+        "btormc",
+        &format!(
+            "#!/bin/sh\necho \"called\" >> '{}'\necho \"unsat\"\nexit 0\n",
+            solver_log.display()
+        ),
+    );
+    let cfg = FormalConfig {
+        explicit_yosys: Some(fake_yosys),
+        explicit_solver: Some(passing_btormc),
+        prefer_yosys_slang: false,
+        ..FormalConfig::default()
+    };
+    let engine = FormalEngine::new(cfg);
+
+    // 1. VHDL design with BOTH an instrumented `DivByZero` assertion AND uninstrumented
+    //    `DeadBranch` (`ReachabilityCover`) + `CaseFullParallel` (`SafetyAssert`, SV-only `1'b1`):
+    //    solver UNSAT must prove ONLY `DivByZero` while marking omitted properties `Unsupported`!
+    let mixed_vhdl = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity vhdl_mixed_props is
+    port (
+        clk : in  std_logic;
+        sel : in  std_logic;
+        a   : in  integer;
+        den : in  integer;
+        y   : out integer
+    );
+end entity vhdl_mixed_props;
+
+architecture rtl of vhdl_mixed_props is
+begin
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            -- synthesis full_case
+            if sel = '1' then
+                y <= a / den;
+            else
+                y <= 0;
+            end if;
+        end if;
+    end process;
+end architecture rtl;
+"#;
+    let rep_mixed = engine.run_module_formal(&FormalModuleRequest {
+        module_name: "vhdl_mixed_props".to_string(),
+        source_file: "vhdl_mixed_props.vhd".to_string(),
+        source_text: mixed_vhdl.to_string(),
+        module_ir: None,
+        child_stubs: Vec::new(),
+        package_sources: Vec::new(),
+        constraints: None,
+        static_candidates_to_refute: Vec::new(),
+    });
+    assert_eq!(rep_mixed.status, FormalRunStatus::Completed);
+    assert!(
+        rep_mixed
+            .results
+            .iter()
+            .any(|r| r.property.kind == FormalPropertyKind::DivByZero
+                && r.verdict == FormalVerdict::Proved),
+        "instrumented DivByZero must be Proved on UNSAT; got: {:#?}",
+        rep_mixed.results
+    );
+    assert!(
+        rep_mixed
+            .results
+            .iter()
+            .any(|r| r.property.kind == FormalPropertyKind::DeadBranch
+                && r.verdict == FormalVerdict::Unsupported),
+        "uninstrumented VHDL DeadBranch cover must be Unsupported (NEVER Proved); got: {:#?}",
+        rep_mixed.results
+    );
+    assert!(
+        rep_mixed
+            .results
+            .iter()
+            .any(|r| r.property.kind == FormalPropertyKind::CaseFullParallel
+                && r.verdict == FormalVerdict::Unsupported),
+        "uninstrumented VHDL CaseFullParallel must be Unsupported (NEVER Proved); got: {:#?}",
+        rep_mixed.results
+    );
+    assert!(
+        !rep_mixed.results.iter().any(|r| {
+            r.property.kind != FormalPropertyKind::DivByZero && r.verdict == FormalVerdict::Proved
+        }),
+        "no uninstrumented VHDL property may ever be marked Proved: {:#?}",
+        rep_mixed.results
+    );
+    let seen_manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_copy).unwrap()).unwrap();
+    let seen_arr = seen_manifest.as_array().unwrap();
+    assert_eq!(
+        seen_arr.len(),
+        1,
+        "properties.json sent to solver must contain ONLY instrumented assertions, got: {seen_arr:#?}"
+    );
+    let calls_after_mixed = fs::read_to_string(&solver_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(calls_after_mixed, 1);
+
+    // 2. VHDL design containing ONLY uninstrumented properties (`DeadBranch` only, 0 safety asserts):
+    //    must report all properties as `Unsupported` without even running a vacuous solver pass!
+    let cover_only_vhdl = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity vhdl_cover_only is
+    port (
+        sel : in  std_logic;
+        y   : out std_logic
+    );
+end entity vhdl_cover_only;
+
+architecture rtl of vhdl_cover_only is
+begin
+    process (sel)
+    begin
+        if sel = '1' then
+            y <= '1';
+        else
+            y <= '0';
+        end if;
+    end process;
+end architecture rtl;
+"#;
+    let rep_cover = engine.run_module_formal(&FormalModuleRequest {
+        module_name: "vhdl_cover_only".to_string(),
+        source_file: "vhdl_cover_only.vhd".to_string(),
+        source_text: cover_only_vhdl.to_string(),
+        module_ir: None,
+        child_stubs: Vec::new(),
+        package_sources: Vec::new(),
+        constraints: None,
+        static_candidates_to_refute: Vec::new(),
+    });
+    assert_eq!(rep_cover.status, FormalRunStatus::Completed);
+    assert!(!rep_cover.results.is_empty());
+    assert!(
+        rep_cover
+            .results
+            .iter()
+            .all(|r| r.verdict == FormalVerdict::Unsupported),
+        "all uninstrumented cover-only VHDL properties must be Unsupported: {:#?}",
+        rep_cover.results
+    );
+    let calls_after_cover = fs::read_to_string(&solver_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        calls_after_cover, 1,
+        "cover-only uninstrumented VHDL run must not invoke solver on a vacuous 0-assertion model"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

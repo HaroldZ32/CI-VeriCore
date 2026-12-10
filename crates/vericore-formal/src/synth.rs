@@ -435,28 +435,56 @@ pub fn detect_clk_rst(
     info
 }
 
-/// Builds an instrumented VHDL-2008 architecture copy injecting synthesized `SafetyAssert`
-/// properties as IEEE 1076 `assert (...) severity failure;` checks right before `end architecture`
-/// so `yosys -m ghdl` + `btormc` can formally prove/falsify VHDL designs with full SV parity.
+/// Result of instrumenting a VHDL-2008 architecture with auto-synthesized formal assertions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VhdlFormalInstrumentation {
+    /// Instrumented VHDL source text (identical to input when no properties could be injected).
+    pub source: String,
+    /// Property IDs actually injected into the VHDL architecture, in exact emission order.
+    pub instrumented_ids: Vec<String>,
+    /// Uninstrumented property IDs mapped to explicit unsupported/omission explanations.
+    pub omitted_reasons: BTreeMap<String, String>,
+}
+
+/// Builds an instrumented VHDL-2008 architecture copy injecting supported `SafetyAssert`
+/// properties as IEEE 1076 `assert (...) severity failure;` checks right before `end architecture`,
+/// while explicitly tracking every omitted/unsupported property so solver verdicts never
+/// misclassify uninstrumented checks as proved or falsified.
 #[must_use]
-pub fn build_vhdl_formal_source(
+pub fn instrument_vhdl_formal_source(
     module_name: &str,
     source_text: &str,
     module_ir: Option<&ModuleIr>,
     constraints: Option<&ConstraintSet>,
     properties: &[SynthesizedProperty],
-) -> String {
+) -> VhdlFormalInstrumentation {
     let clk_rst = detect_clk_rst(module_ir, constraints, source_text);
-    let mut asserts = Vec::new();
+    let mut asserts: Vec<(String, String)> = Vec::new();
+    let mut omitted_reasons: BTreeMap<String, String> = BTreeMap::new();
+
     for prop in properties {
         if prop.check_mode != PropertyCheckMode::SafetyAssert {
+            omitted_reasons.insert(
+                prop.id.clone(),
+                format!(
+                    "VHDL formal assertion instrumentation does not support {:?} ({:?}) properties; excluded from solver verdicts.",
+                    prop.check_mode, prop.kind
+                ),
+            );
             continue;
         }
         let vhdl_expr = match prop.kind {
             FormalPropertyKind::DynamicOob => {
-                // Skip if expression references an architecture-unreachable loop index or non-standard syntax.
+                // Skip if expression references SystemVerilog literals or is empty.
                 let e = prop.expression.replace(" && ", " and ");
                 if e.contains("1'b") || e.is_empty() {
+                    omitted_reasons.insert(
+                        prop.id.clone(),
+                        format!(
+                            "VHDL formal instrumentation could not translate {:?} expression '{}'; excluded from solver verdicts.",
+                            prop.kind, prop.expression
+                        ),
+                    );
                     continue;
                 }
                 e
@@ -464,6 +492,13 @@ pub fn build_vhdl_formal_source(
             FormalPropertyKind::DivByZero => {
                 let e = prop.expression.replace(" != ", " /= ");
                 if e.contains("1'b") || e.is_empty() {
+                    omitted_reasons.insert(
+                        prop.id.clone(),
+                        format!(
+                            "VHDL formal instrumentation could not translate {:?} expression '{}'; excluded from solver verdicts.",
+                            prop.kind, prop.expression
+                        ),
+                    );
                     continue;
                 }
                 e
@@ -476,16 +511,36 @@ pub fn build_vhdl_formal_source(
                     .unwrap_or(trimmed);
                 let e = format!("not ({})", inner.replace(" && ", " and "));
                 if e.contains("1'b") {
+                    omitted_reasons.insert(
+                        prop.id.clone(),
+                        format!(
+                            "VHDL formal instrumentation could not translate {:?} expression '{}'; excluded from solver verdicts.",
+                            prop.kind, prop.expression
+                        ),
+                    );
                     continue;
                 }
                 e
             }
-            _ => continue,
+            _ => {
+                omitted_reasons.insert(
+                    prop.id.clone(),
+                    format!(
+                        "VHDL formal assertion instrumentation does not support {:?} properties; excluded from solver verdicts.",
+                        prop.kind
+                    ),
+                );
+                continue;
+            }
         };
-        asserts.push((prop.id.as_str(), vhdl_expr));
+        asserts.push((prop.id.clone(), vhdl_expr));
     }
     if asserts.is_empty() {
-        return source_text.to_string();
+        return VhdlFormalInstrumentation {
+            source: source_text.to_string(),
+            instrumented_ids: Vec::new(),
+            omitted_reasons,
+        };
     }
 
     // Build clocked or concurrent VHDL assertion block.
@@ -523,22 +578,51 @@ pub fn build_vhdl_formal_source(
     let lower = source_text.to_ascii_lowercase();
     let needle = format!(" of {} is", module_name.to_ascii_lowercase());
     let search_from = lower.find(&needle).unwrap_or(0);
-    if let Some(rel) = lower[search_from..].find("end architecture") {
-        let pos = search_from + rel;
+    let insert_pos = lower[search_from..]
+        .find("end architecture")
+        .map(|rel| search_from + rel)
+        .or_else(|| lower.rfind("end "));
+
+    if let Some(pos) = insert_pos {
         let mut out = String::with_capacity(source_text.len() + block.len() + 2);
         out.push_str(&source_text[..pos]);
         out.push_str(&block);
         out.push_str(&source_text[pos..]);
-        return out;
+        let instrumented_ids = asserts.into_iter().map(|(id, _)| id).collect();
+        return VhdlFormalInstrumentation {
+            source: out,
+            instrumented_ids,
+            omitted_reasons,
+        };
     }
-    if let Some(pos) = lower.rfind("end ") {
-        let mut out = String::with_capacity(source_text.len() + block.len() + 2);
-        out.push_str(&source_text[..pos]);
-        out.push_str(&block);
-        out.push_str(&source_text[pos..]);
-        return out;
+
+    for (id, _) in asserts {
+        omitted_reasons.insert(
+            id,
+            "VHDL formal instrumentation could not locate architecture end boundary to inject assertions; excluded from solver verdicts."
+                .to_string(),
+        );
     }
-    source_text.to_string()
+    VhdlFormalInstrumentation {
+        source: source_text.to_string(),
+        instrumented_ids: Vec::new(),
+        omitted_reasons,
+    }
+}
+
+/// Builds an instrumented VHDL-2008 architecture copy injecting synthesized `SafetyAssert`
+/// properties as IEEE 1076 `assert (...) severity failure;` checks right before `end architecture`
+/// so `yosys -m ghdl` + `btormc` can formally prove/falsify VHDL designs with full SV parity.
+#[must_use]
+pub fn build_vhdl_formal_source(
+    module_name: &str,
+    source_text: &str,
+    module_ir: Option<&ModuleIr>,
+    constraints: Option<&ConstraintSet>,
+    properties: &[SynthesizedProperty],
+) -> String {
+    instrument_vhdl_formal_source(module_name, source_text, module_ir, constraints, properties)
+        .source
 }
 
 /// Builds an instrumented SystemVerilog module copy (with `` `ifdef FORMAL `` block),

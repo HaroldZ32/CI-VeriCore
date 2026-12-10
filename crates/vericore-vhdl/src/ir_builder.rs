@@ -86,6 +86,25 @@ enum ProcStmt {
     Null,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SigBitDep {
+    /// Lowercase signal key in `IrBuilder::signals`.
+    sig_lower: String,
+    msb: u32,
+    lsb: u32,
+}
+
+/// Signal dependency flowing into bit/field range `[dst_lo..=dst_hi]` of a process-local variable.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct VarBitDep {
+    dst_lo: u32,
+    dst_hi: u32,
+    /// True for simple bit-aligned copies (`tmp := a`), allowing narrower reads `tmp(k)` to map
+    /// back to the exact corresponding source bit `a(k)`.
+    direct_copy: bool,
+    dep: SigBitDep,
+}
+
 struct IrBuilder<'a> {
     ent: &'a ParsedEntity,
     env: VhdlWorkspaceEnv,
@@ -1234,8 +1253,19 @@ impl<'a> IrBuilder<'a> {
         let consumer = format!("{}.assign@{}", self.ent.name, self.stmt_seq);
 
         if let Some(sel) = sel_expr_opt {
-            self.emit_loads_for_expr(sel, &consumer, &span, loop_vars, &HashMap::new());
-            let _ = self.analyze_expr(sel, &span, loop_vars, &HashMap::new());
+            let empty_vars = HashMap::new();
+            let empty_var_deps = HashMap::new();
+            let sel_deps = self.collect_expr_signal_deps(
+                sel,
+                &span,
+                loop_vars,
+                &empty_vars,
+                &empty_var_deps,
+                true,
+            );
+            let mut seen_keys = HashSet::new();
+            self.emit_dep_loads(&sel_deps, &consumer, &span, true, &mut seen_keys);
+            let _ = self.analyze_expr(sel, &span, loop_vars, &empty_vars);
         }
 
         // Split conditional concurrent `val1 when cond1 else val2 when cond2 else val3`
@@ -1294,8 +1324,19 @@ impl<'a> IrBuilder<'a> {
             }
             self.emit_loads_for_expr(clean_val, &consumer, &span, loop_vars, &HashMap::new());
             if let Some(cond) = cond_opt {
-                let _ = self.analyze_expr(cond, &span, loop_vars, &HashMap::new());
-                self.emit_loads_for_expr(cond, &consumer, &span, loop_vars, &HashMap::new());
+                let empty_vars = HashMap::new();
+                let empty_var_deps = HashMap::new();
+                let _ = self.analyze_expr(cond, &span, loop_vars, &empty_vars);
+                let cond_deps = self.collect_expr_signal_deps(
+                    cond,
+                    &span,
+                    loop_vars,
+                    &empty_vars,
+                    &empty_var_deps,
+                    true,
+                );
+                let mut seen_keys = HashSet::new();
+                self.emit_dep_loads(&cond_deps, &consumer, &span, true, &mut seen_keys);
             }
 
             // Width & sign checks against LHS.
@@ -1443,6 +1484,7 @@ impl<'a> IrBuilder<'a> {
             }
         }
         let decls_rel = header_and_decls.len() - proc_decls_slice.len();
+        let mut var_deps: HashMap<String, BTreeSet<VarBitDep>> = HashMap::new();
         for (raw_d, d_rel) in split_top_level_with_offsets(proc_decls_slice, b';') {
             let t = raw_d.trim();
             if t.is_empty() {
@@ -1453,7 +1495,10 @@ impl<'a> IrBuilder<'a> {
             if let Some(after_v) = strip_kw_prefix_ci(t, "variable")
                 && let Some((lhs, rhs)) = split_top_level_colon(after_v.trim())
             {
-                let type_part = rhs.split(":=").next().unwrap_or(rhs).trim();
+                let (type_part, init_opt) = match rhs.split_once(":=") {
+                    Some((tp, init)) => (tp.trim(), Some(init.trim())),
+                    None => (rhs.trim(), None),
+                };
                 let ty = parse_vhdl_type_info(type_part, &self.env.constants, &self.env);
                 for raw_v in lhs.split(',') {
                     let vn = raw_v.trim();
@@ -1477,8 +1522,31 @@ impl<'a> IrBuilder<'a> {
                             kind: SymbolKind::Variable,
                             type_text: ty.type_text.clone(),
                             resolved_width: ty.width.max(1),
-                            span: vspan,
+                            span: vspan.clone(),
                         });
+                        if let Some(init_expr) = init_opt {
+                            let init_deps = self.collect_expr_signal_deps(
+                                init_expr,
+                                &vspan,
+                                loop_vars,
+                                &local_vars,
+                                &var_deps,
+                                false,
+                            );
+                            if !init_deps.is_empty() {
+                                let w = ty.width.max(1);
+                                let direct_copy = is_direct_copy_expr(init_expr);
+                                let entry = var_deps.entry(vl.clone()).or_default();
+                                for dep in init_deps {
+                                    entry.insert(VarBitDep {
+                                        dst_lo: 0,
+                                        dst_hi: w - 1,
+                                        direct_copy,
+                                        dep,
+                                    });
+                                }
+                            }
+                        }
                         local_vars.insert(vl, ty.clone());
                     }
                 }
@@ -1521,6 +1589,7 @@ impl<'a> IrBuilder<'a> {
         let proc_base_hier = format!("{}.p_{proc_idx}", self.ent.name);
 
         // Emit drivers, loads, references, and semantic checks via structured AST walk!
+        let empty_ctrl = BTreeSet::new();
         self.walk_proc_stmts(
             &stmts,
             is_seq,
@@ -1530,6 +1599,8 @@ impl<'a> IrBuilder<'a> {
             0,
             loop_vars,
             &local_vars,
+            &empty_ctrl,
+            &mut var_deps,
         );
 
         // Combinational process DFA: `InferredLatch` & `InferredComb`!
@@ -1656,6 +1727,8 @@ impl<'a> IrBuilder<'a> {
         loop_depth: usize,
         loop_vars: &HashSet<String>,
         local_vars: &HashMap<String, VhdlTypeInfo>,
+        ctrl_deps: &BTreeSet<SigBitDep>,
+        var_deps: &mut HashMap<String, BTreeSet<VarBitDep>>,
     ) {
         let mut uncond_written_in_block: HashMap<String, (u32, u32, SourceSpan)> = HashMap::new();
 
@@ -1674,10 +1747,39 @@ impl<'a> IrBuilder<'a> {
                     let rhs_info = self.analyze_expr(clean_rhs, span, loop_vars, local_vars);
 
                     if *is_var && local_vars.contains_key(&lhs_lower) {
-                        // Local process variable assignment: still record reads & width checks!
+                        // Local process variable assignment: record reads, propagate bit/field
+                        // signal dependencies (including combinational control dependencies),
+                        // and run width checks!
                         self.record_expr_reads(clean_rhs, span, loop_vars);
+                        let rhs_sig_deps = self.collect_expr_signal_deps(
+                            clean_rhs, span, loop_vars, local_vars, var_deps, false,
+                        );
                         if let Some(vty) = local_vars.get(&lhs_lower) {
-                            let (_, _, lw) = resolve_type_slice(lhs, vty, &self.env);
+                            let (vmsb, vlsb, lw) = resolve_vhdl_type_slice(lhs, vty, &self.env);
+                            let (vlo, vhi) = (vlsb.min(vmsb), vlsb.max(vmsb));
+                            let direct_copy = is_direct_copy_expr(clean_rhs);
+                            let entry = var_deps.entry(lhs_lower.clone()).or_default();
+                            if cond_depth == 0 && loop_depth == 0 {
+                                entry.retain(|vd| !(vd.dst_lo >= vlo && vd.dst_hi <= vhi));
+                            }
+                            for dep in rhs_sig_deps {
+                                entry.insert(VarBitDep {
+                                    dst_lo: vlo,
+                                    dst_hi: vhi,
+                                    direct_copy,
+                                    dep,
+                                });
+                            }
+                            if !is_seq {
+                                for cdep in ctrl_deps {
+                                    entry.insert(VarBitDep {
+                                        dst_lo: vlo,
+                                        dst_hi: vhi,
+                                        direct_copy: false,
+                                        dep: cdep.clone(),
+                                    });
+                                }
+                            }
                             if let Some(lw) = lw
                                 && !rhs_info.is_polymorphic_agg
                                 && !rhs_info.is_tristate_lit
@@ -1723,14 +1825,28 @@ impl<'a> IrBuilder<'a> {
                     self.stmt_seq += 1;
                     let base_consumer = format!("{proc_base_hier}@{}", self.stmt_seq);
 
-                    // Emit loads for all signals read in RHS.
-                    let rhs_read_sigs = self.emit_loads_for_expr(
-                        clean_rhs,
+                    // Emit loads for all signals read in RHS (expanding process-local variables)
+                    // AND enclosing combinational control dependencies (`if`/`elsif`/`else`/`case`).
+                    let rhs_deps = self.collect_expr_signal_deps(
+                        clean_rhs, span, loop_vars, local_vars, var_deps, true,
+                    );
+                    let mut seen_load_keys = HashSet::new();
+                    let rhs_read_sigs = self.emit_dep_loads(
+                        &rhs_deps,
                         &base_consumer,
                         span,
-                        loop_vars,
-                        local_vars,
+                        false,
+                        &mut seen_load_keys,
                     );
+                    if !is_seq && !ctrl_deps.is_empty() {
+                        self.emit_dep_loads(
+                            ctrl_deps,
+                            &base_consumer,
+                            span,
+                            true,
+                            &mut seen_load_keys,
+                        );
+                    }
 
                     if let Some(entry) = target_entry {
                         let (drv_msb, drv_lsb, lhs_w) =
@@ -1863,10 +1979,19 @@ impl<'a> IrBuilder<'a> {
                     else_stmts,
                     ..
                 } => {
+                    let base_vars = var_deps.clone();
+                    let mut merged_vars = base_vars.clone();
+                    let mut accum_ctrl = ctrl_deps.clone();
                     for (cond, body, bspan) in branches {
                         let _ = self.analyze_expr(cond, bspan, loop_vars, local_vars);
                         self.record_expr_reads(cond, bspan, loop_vars);
-                        // Also add combinational condition loads on drivers inside this branch!
+                        if !is_seq {
+                            let cond_deps = self.collect_expr_signal_deps(
+                                cond, bspan, loop_vars, local_vars, &base_vars, false,
+                            );
+                            accum_ctrl.extend(cond_deps);
+                        }
+                        let mut branch_vars = base_vars.clone();
                         self.walk_proc_stmts(
                             body,
                             is_seq,
@@ -1876,9 +2001,13 @@ impl<'a> IrBuilder<'a> {
                             loop_depth,
                             loop_vars,
                             local_vars,
+                            &accum_ctrl,
+                            &mut branch_vars,
                         );
+                        merge_var_deps(&mut merged_vars, branch_vars);
                     }
                     if let Some(ebody) = else_stmts {
+                        let mut else_vars = base_vars;
                         self.walk_proc_stmts(
                             ebody,
                             is_seq,
@@ -1888,8 +2017,12 @@ impl<'a> IrBuilder<'a> {
                             loop_depth,
                             loop_vars,
                             local_vars,
+                            &accum_ctrl,
+                            &mut else_vars,
                         );
+                        merge_var_deps(&mut merged_vars, else_vars);
                     }
+                    *var_deps = merged_vars;
                 }
                 ProcStmt::Case {
                     expr,
@@ -1911,7 +2044,18 @@ impl<'a> IrBuilder<'a> {
                         span,
                     );
 
+                    let base_vars = var_deps.clone();
+                    let mut merged_vars = base_vars.clone();
+                    let mut case_ctrl = ctrl_deps.clone();
+                    if !is_seq {
+                        let sel_deps = self.collect_expr_signal_deps(
+                            expr, span, loop_vars, local_vars, &base_vars, false,
+                        );
+                        case_ctrl.extend(sel_deps);
+                    }
+
                     for (_, body, _) in arms {
+                        let mut arm_vars = base_vars.clone();
                         self.walk_proc_stmts(
                             body,
                             is_seq,
@@ -1921,8 +2065,12 @@ impl<'a> IrBuilder<'a> {
                             loop_depth,
                             loop_vars,
                             local_vars,
+                            &case_ctrl,
+                            &mut arm_vars,
                         );
+                        merge_var_deps(&mut merged_vars, arm_vars);
                     }
+                    *var_deps = merged_vars;
                 }
                 ProcStmt::Loop { loop_var, body, .. } => {
                     let mut inner_loops = loop_vars.clone();
@@ -1938,6 +2086,8 @@ impl<'a> IrBuilder<'a> {
                         loop_depth + 1,
                         &inner_loops,
                         local_vars,
+                        ctrl_deps,
+                        var_deps,
                     );
                 }
                 ProcStmt::Return { expr, span } => {
@@ -2106,15 +2256,17 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    fn emit_loads_for_expr(
+    fn collect_expr_signal_deps(
         &mut self,
         expr: &str,
-        consumer: &str,
         span: &SourceSpan,
         loop_vars: &HashSet<String>,
         local_vars: &HashMap<String, VhdlTypeInfo>,
-    ) -> HashSet<String> {
-        let mut seen_sigs = HashSet::new();
+        var_deps: &HashMap<String, BTreeSet<VarBitDep>>,
+        record_refs: bool,
+    ) -> BTreeSet<SigBitDep> {
+        let mut deps = BTreeSet::new();
+        let mut seen_refs = HashSet::new();
         let bytes = expr.as_bytes();
         let mut i = 0usize;
         let mut in_quote = false;
@@ -2151,47 +2303,42 @@ impl<'a> IrBuilder<'a> {
                 }
                 let ident = &expr[start..i];
                 let il = ident.to_ascii_lowercase();
-                if is_vhdl_keyword(&il) || loop_vars.contains(&il) || local_vars.contains_key(&il) {
+                if is_vhdl_keyword(&il) || loop_vars.contains(&il) {
+                    continue;
+                }
+                if let Some(vty) = local_vars.get(&il) {
+                    if let Some(vdeps) = var_deps.get(&il) {
+                        let acc_end = extract_ident_access_end(expr, i);
+                        let (rmsb, rlsb, _) =
+                            resolve_vhdl_type_slice(&expr[start..acc_end], vty, &self.env);
+                        let (rlo, rhi) = (rlsb.min(rmsb), rlsb.max(rmsb));
+                        for vd in vdeps {
+                            if vd.dst_lo <= rhi && rlo <= vd.dst_hi {
+                                if vd.direct_copy
+                                    && vd.dep.msb >= vd.dep.lsb
+                                    && (vd.dep.msb - vd.dep.lsb) == (vd.dst_hi - vd.dst_lo)
+                                    && rlo >= vd.dst_lo
+                                    && rhi <= vd.dst_hi
+                                {
+                                    deps.insert(SigBitDep {
+                                        sig_lower: vd.dep.sig_lower.clone(),
+                                        msb: vd.dep.lsb + (rhi - vd.dst_lo),
+                                        lsb: vd.dep.lsb + (rlo - vd.dst_lo),
+                                    });
+                                } else {
+                                    deps.insert(vd.dep.clone());
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 if let Some(entry) = self.signals.get(&il).cloned() {
-                    // Check for record member access `sig.field` (maps to exact disjoint packed field bits!)
-                    // OR vector/array index `sig(slice)` (maps to exact bit/slot range!).
-                    let rest = expr[i..].trim_start();
-                    let (msb, lsb) = if let Some(after_dot) = rest.strip_prefix('.')
-                        && let Some((fname, _)) = take_ident(after_dot.trim_start())
-                        && let Some(rec_name) = &entry.ty.record_name
-                        && let Some(rec_info) = self.env.records.get(rec_name)
-                        && let Some(&(flsb, fmsb)) =
-                            rec_info.field_bits.get(&fname.to_ascii_lowercase())
-                    {
-                        (fmsb, flsb)
-                    } else if rest.starts_with('(')
-                        && let Some(close) = find_matching_paren(rest, 0)
-                    {
-                        let inner = rest[1..close].trim();
-                        if let Some((a, b)) = parse_vhdl_range(inner, &self.env.constants) {
-                            (a.max(0) as u32, b.max(0) as u32)
-                        } else if let Some(bit) = eval_vhdl_int_expr(inner, &self.env.constants) {
-                            let b = bit.max(0) as u32;
-                            (b, b)
-                        } else {
-                            (entry.ty.width.saturating_sub(1), 0)
-                        }
-                    } else {
-                        (entry.ty.width.saturating_sub(1), 0)
-                    };
-
+                    let acc_end = extract_ident_access_end(expr, i);
+                    let (msb, lsb, _) =
+                        resolve_vhdl_type_slice(&expr[start..acc_end], &entry.ty, &self.env);
                     self.read_signals.insert(il.clone());
-                    let load_key = format!("{il}:{msb}:{lsb}");
-                    if seen_sigs.insert(load_key) {
-                        self.loads.push(BitLoadEdge {
-                            source_net: entry.canonical_name.clone(),
-                            msb,
-                            lsb,
-                            consumer: consumer.to_string(),
-                            span: span.clone(),
-                        });
+                    if record_refs && seen_refs.insert(format!("{il}:{msb}:{lsb}")) {
                         self.references.push(SymbolRef {
                             target_name: entry.canonical_name,
                             target_symbol_id: Some(entry.symbol_id),
@@ -2199,12 +2346,82 @@ impl<'a> IrBuilder<'a> {
                             span: span.clone(),
                         });
                     }
+                    deps.insert(SigBitDep {
+                        sig_lower: il,
+                        msb,
+                        lsb,
+                    });
                 }
             } else {
                 i += 1;
             }
         }
-        seen_sigs
+        deps
+    }
+
+    fn emit_dep_loads(
+        &mut self,
+        deps: &BTreeSet<SigBitDep>,
+        consumer: &str,
+        span: &SourceSpan,
+        is_control: bool,
+        seen_load_keys: &mut HashSet<String>,
+    ) -> HashSet<String> {
+        const MAX_CTRL_BIT_EXPAND: u32 = 8;
+        let mut sigs = HashSet::new();
+        for dep in deps {
+            let Some(entry) = self.signals.get(&dep.sig_lower).cloned() else {
+                continue;
+            };
+            self.read_signals.insert(dep.sig_lower.clone());
+            sigs.insert(dep.sig_lower.clone());
+            let (lo, hi) = (dep.lsb.min(dep.msb), dep.lsb.max(dep.msb));
+            let w = hi - lo + 1;
+            if is_control && w > 1 && w <= MAX_CTRL_BIT_EXPAND {
+                // Expand small multi-bit control selectors (`if sel = "01"`, `case state`) into
+                // 1-bit loads so every selector bit connects to every driven target bit (never
+                // collapsing into lane-wise vector pairing when selector width == target width).
+                for b in lo..=hi {
+                    let key = format!("{}:{b}:{b}", dep.sig_lower);
+                    if seen_load_keys.insert(key) {
+                        self.loads.push(BitLoadEdge {
+                            source_net: entry.canonical_name.clone(),
+                            msb: b,
+                            lsb: b,
+                            consumer: consumer.to_string(),
+                            span: span.clone(),
+                        });
+                    }
+                }
+            } else {
+                let key = format!("{}:{}:{}", dep.sig_lower, dep.msb, dep.lsb);
+                if seen_load_keys.insert(key) {
+                    self.loads.push(BitLoadEdge {
+                        source_net: entry.canonical_name,
+                        msb: dep.msb,
+                        lsb: dep.lsb,
+                        consumer: consumer.to_string(),
+                        span: span.clone(),
+                    });
+                }
+            }
+        }
+        sigs
+    }
+
+    fn emit_loads_for_expr(
+        &mut self,
+        expr: &str,
+        consumer: &str,
+        span: &SourceSpan,
+        loop_vars: &HashSet<String>,
+        local_vars: &HashMap<String, VhdlTypeInfo>,
+    ) -> HashSet<String> {
+        let empty_var_deps = HashMap::new();
+        let deps =
+            self.collect_expr_signal_deps(expr, span, loop_vars, local_vars, &empty_var_deps, true);
+        let mut seen_load_keys = HashSet::new();
+        self.emit_dep_loads(&deps, consumer, span, false, &mut seen_load_keys)
     }
 
     /// Recursively evaluates VHDL expression width, signedness, and Group-A semantic diagnostics
@@ -4174,17 +4391,95 @@ fn normalize_gen_cond(expr: &str) -> String {
     out.trim().to_string()
 }
 
+fn merge_var_deps(
+    dst: &mut HashMap<String, BTreeSet<VarBitDep>>,
+    src: HashMap<String, BTreeSet<VarBitDep>>,
+) {
+    for (k, v) in src {
+        dst.entry(k).or_default().extend(v);
+    }
+}
+
+/// Peeks past an identifier's chained `.field` / `(slice)` suffixes (without advancing the main
+/// expression scanner, so signals inside dynamic index expressions like `vec(idx)` are still visited).
+fn extract_ident_access_end(expr: &str, ident_end: usize) -> usize {
+    let bytes = expr.as_bytes();
+    let mut pos = ident_end;
+    loop {
+        let mut p = pos;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < bytes.len() && bytes[p] == b'(' {
+            if let Some(close) = find_matching_paren(expr, p) {
+                pos = close + 1;
+                continue;
+            }
+            break;
+        }
+        if p < bytes.len() && bytes[p] == b'.' {
+            let mut q = p + 1;
+            while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                q += 1;
+            }
+            let fstart = q;
+            while q < bytes.len() && is_ident_byte(bytes[q]) {
+                q += 1;
+            }
+            if q > fstart {
+                pos = q;
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    pos
+}
+
+/// Returns `true` when `expr` is a direct signal/variable/slice reference (optionally wrapped in
+/// balanced parens or a VHDL bit-preserving type conversion), without arithmetic/concat/logic ops.
+fn is_direct_copy_expr(expr: &str) -> bool {
+    let mut t = strip_outer_parens(expr.trim());
+    while let Some(open) = t.find('(')
+        && find_matching_paren(t, open) == Some(t.len() - 1)
+    {
+        let head = t[..open].trim().to_ascii_lowercase();
+        if matches!(
+            head.as_str(),
+            "std_logic_vector" | "std_ulogic_vector" | "unsigned" | "signed"
+        ) {
+            t = strip_outer_parens(t[open + 1..t.len() - 1].trim());
+        } else {
+            break;
+        }
+    }
+    let Some((_, rest)) = take_ident(t) else {
+        return false;
+    };
+    let ident_len = t.len() - rest.len();
+    extract_ident_access_end(t, ident_len) == t.len()
+}
+
 fn resolve_target_slice(
     lhs: &str,
     entry: &SignalEntry,
+    env: &VhdlWorkspaceEnv,
+) -> (u32, u32, Option<u32>) {
+    resolve_vhdl_type_slice(lhs, &entry.ty, env)
+}
+
+fn resolve_vhdl_type_slice(
+    lhs: &str,
+    ty: &VhdlTypeInfo,
     env: &VhdlWorkspaceEnv,
 ) -> (u32, u32, Option<u32>) {
     // Handle array-of-records `arr(idx).field` and `arr(idx)`: allocate each array slot `k` a
     // dedicated `rec_stride`-bit window `[k*rec_stride .. (k+1)*rec_stride - 1]` so disjoint slots
     // AND disjoint fields within the same slot (e.g. `iodev_rsp(IODEV_BOOTROM).data`/`.ack`/`.err`)
     // never collide in intra-module or hierarchical `DesignGraph` multi-driver / comb-loop checks!
-    if let Some((_, _, elem_w)) = entry.ty.array_bounds
-        && let Some(rec_name) = &entry.ty.record_name
+    if let Some((_, _, elem_w)) = ty.array_bounds
+        && let Some(rec_name) = &ty.record_name
         && let Some(rec_info) = env.records.get(rec_name)
     {
         let rec_stride = rec_info
@@ -4225,7 +4520,7 @@ fn resolve_target_slice(
     // Handle plain record field target `rec.field`: map to the field's exact non-overlapping packed
     // bit range inside `rec` while using the field's real VHDL width for width checks!
     if let Some((_, field_part)) = lhs.split_once('.')
-        && let Some(rec_name) = &entry.ty.record_name
+        && let Some(rec_name) = &ty.record_name
         && let Some(rec_info) = env.records.get(rec_name)
     {
         let fname = field_part
@@ -4242,7 +4537,7 @@ fn resolve_target_slice(
             return (fty.width.saturating_sub(1), 0, field_w);
         }
     }
-    resolve_type_slice(lhs, &entry.ty, env)
+    resolve_type_slice(lhs, ty, env)
 }
 
 fn resolve_type_slice(

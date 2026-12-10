@@ -9,7 +9,7 @@ use crate::discovery::discover_formal_toolchain;
 use crate::fsm::extract_fsms;
 use crate::refute::plan_static_refutation;
 use crate::runner::{SandboxDir, SubprocessOutcome, run_isolated_command};
-use crate::synth::{build_formal_harness, build_vhdl_formal_source, synthesize_properties};
+use crate::synth::{build_formal_harness, instrument_vhdl_formal_source, synthesize_properties};
 use crate::vcd::{analyze_vcd, write_btor2_witness_vcd};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -193,6 +193,9 @@ impl FormalEngine {
             }
         };
 
+        let mut instrumented_properties: Vec<SynthesizedProperty> = properties.clone();
+        let mut omitted_reasons: BTreeMap<String, String> = BTreeMap::new();
+
         if is_vhdl_target {
             // Stage VHDL package sources + DUT `.vhd` and run Yosys with `-m ghdl`!
             let mut vhdl_files = Vec::new();
@@ -221,14 +224,63 @@ impl FormalEngine {
                 }
                 vhdl_files.push(fname);
             }
-            let instrumented_vhdl = build_vhdl_formal_source(
+            let vhdl_inst = instrument_vhdl_formal_source(
                 &req.module_name,
                 &req.source_text,
                 req.module_ir.as_ref(),
                 req.constraints.as_ref(),
                 &properties,
             );
-            if let Err(err) = sandbox.write_file("dut.vhd", &instrumented_vhdl) {
+            omitted_reasons = vhdl_inst.omitted_reasons;
+            let prop_by_id: BTreeMap<&str, &SynthesizedProperty> =
+                properties.iter().map(|p| (p.id.as_str(), p)).collect();
+            instrumented_properties = vhdl_inst
+                .instrumented_ids
+                .iter()
+                .filter_map(|id| prop_by_id.get(id.as_str()).map(|p| (*p).clone()))
+                .collect();
+
+            if !omitted_reasons.is_empty() {
+                notes.push(format!(
+                    "Excluded {} uninstrumented VHDL formal propert{} from solver verdict mapping (reported as unsupported).",
+                    omitted_reasons.len(),
+                    if omitted_reasons.len() == 1 { "y" } else { "ies" }
+                ));
+            }
+
+            // If zero VHDL properties were actually instrumented, do NOT invoke the solver on a
+            // vacuous 0-assertion model; return every omitted property explicitly as Unsupported.
+            if instrumented_properties.is_empty() {
+                let results = properties
+                    .iter()
+                    .map(|p| PropertyResult {
+                        property: p.clone(),
+                        verdict: FormalVerdict::Unsupported,
+                        detail: omitted_reasons.get(&p.id).cloned().unwrap_or_else(|| {
+                            "Property was not instrumented for VHDL formal verification and was excluded from solver verdicts."
+                                .to_string()
+                        }),
+                        counterexample: None,
+                    })
+                    .collect();
+                return FormalRunReport {
+                    module_name: req.module_name.clone(),
+                    source_file: req.source_file.clone(),
+                    status: FormalRunStatus::Completed,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    max_depth: self.config.max_depth,
+                    toolchain,
+                    synthesized_properties: properties,
+                    results,
+                    fsms,
+                    refutations,
+                    findings: Vec::new(),
+                    vcd_artifacts: Vec::new(),
+                    notes,
+                };
+            }
+
+            if let Err(err) = sandbox.write_file("dut.vhd", &vhdl_inst.source) {
                 notes.push(format!("Failed to write VHDL DUT: {err}"));
                 return self.error_report(
                     req,
@@ -262,7 +314,8 @@ impl FormalEngine {
                 req.module_name,
                 req.module_name,
             );
-            let manifest = serde_json::to_string_pretty(&properties).unwrap_or_default();
+            let manifest =
+                serde_json::to_string_pretty(&instrumented_properties).unwrap_or_default();
             if let Err(err) = sandbox
                 .write_file("run.ys", &ys)
                 .and_then(|_| sandbox.write_file("properties.json", &manifest))
@@ -446,6 +499,8 @@ impl FormalEngine {
                         toolchain,
                         sandbox.path(),
                         properties,
+                        &instrumented_properties,
+                        &omitted_reasons,
                         fsms,
                         refutations,
                         &solver_refute_map,
@@ -563,6 +618,8 @@ impl FormalEngine {
                 toolchain,
                 sandbox.path(),
                 properties,
+                &instrumented_properties,
+                &omitted_reasons,
                 fsms,
                 refutations,
                 &solver_refute_map,
@@ -582,6 +639,8 @@ impl FormalEngine {
         toolchain: crate::config::FormalToolchainReport,
         sandbox_dir: &Path,
         properties: Vec<SynthesizedProperty>,
+        instrumented_properties: &[SynthesizedProperty],
+        omitted_reasons: &BTreeMap<String, String>,
         fsms: Vec<crate::fsm::FsmDescriptor>,
         mut refutations: Vec<FormalRefutation>,
         solver_refute_map: &BTreeMap<String, usize>,
@@ -590,7 +649,7 @@ impl FormalEngine {
         exit_code: Option<i32>,
         mut notes: Vec<String>,
     ) -> FormalRunReport {
-        let mut parsed = parse_solver_verdicts(stdout, stderr, &properties, exit_code);
+        let mut parsed = parse_solver_verdicts(stdout, stderr, instrumented_properties, exit_code);
         let mut vcd_artifacts: Vec<VcdCounterexampleSummary> = Vec::new();
         let run_seq = FORMAL_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
 
@@ -639,13 +698,23 @@ impl FormalEngine {
         let mut findings: Vec<RuleFinding> = Vec::new();
 
         for prop in &properties {
-            // Never assume an omitted property was proved — require affirmative solver evidence.
-            let entry = parsed.remove(&prop.id).unwrap_or(ParsedPropOutcome {
-                verdict: FormalVerdict::UnknownTimeout,
-                detail: "Solver did not report an affirmative verdict for this property (kept inconclusive)."
-                    .to_string(),
-                vcd_file: None,
-            });
+            // Uninstrumented properties are explicitly reported as Unsupported and never inherit
+            // solver verdicts from other properties.
+            let entry = if let Some(reason) = omitted_reasons.get(&prop.id) {
+                ParsedPropOutcome {
+                    verdict: FormalVerdict::Unsupported,
+                    detail: reason.clone(),
+                    vcd_file: None,
+                }
+            } else {
+                // Never assume an omitted property was proved — require affirmative solver evidence.
+                parsed.remove(&prop.id).unwrap_or(ParsedPropOutcome {
+                    verdict: FormalVerdict::UnknownTimeout,
+                    detail: "Solver did not report an affirmative verdict for this property (kept inconclusive)."
+                        .to_string(),
+                    vcd_file: None,
+                })
+            };
 
             let mut cex = None;
             if entry.verdict == FormalVerdict::Falsified {
@@ -897,6 +966,7 @@ fn parse_solver_verdicts(
                 "falsified" | "sat" | "fail" | "failed" | "unreachable" => FormalVerdict::Falsified,
                 "timeout" | "unknown" | "unknown_timeout" => FormalVerdict::UnknownTimeout,
                 "oom" | "resource_limit" => FormalVerdict::ResourceLimit,
+                "unsupported" => FormalVerdict::Unsupported,
                 _ => FormalVerdict::Error,
             };
             map.insert(

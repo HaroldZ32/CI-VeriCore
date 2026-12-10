@@ -740,3 +740,120 @@ exit $has_err
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vhdl_procedural_control_dependencies_and_local_variables_preserve_comb_paths_and_feedthroughs() {
+    let src = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity ctrl_and_var is
+    port (
+        sel   : in  std_logic;
+        sel2  : in  std_logic_vector(1 downto 0);
+        a     : in  std_logic;
+        bvec  : in  std_logic_vector(1 downto 0);
+        y_if  : out std_logic;
+        y_cs  : out std_logic_vector(1 downto 0);
+        y_var : out std_logic;
+        y_cv  : out std_logic;
+        y_swp : out std_logic_vector(1 downto 0)
+    );
+end entity ctrl_and_var;
+
+architecture rtl of ctrl_and_var is
+begin
+    p_if : process (sel)
+    begin
+        if sel = '1' then
+            y_if <= '0';
+        else
+            y_if <= '1';
+        end if;
+    end process p_if;
+
+    p_case : process (sel2)
+    begin
+        case sel2 is
+            when "01"   => y_cs <= "10";
+            when others => y_cs <= "00";
+        end case;
+    end process p_case;
+
+    p_var : process (a, sel, bvec)
+        variable tmp1 : std_logic;
+        variable tmp2 : std_logic;
+        variable cvar : std_logic;
+        variable vswp : std_logic_vector(1 downto 0);
+    begin
+        tmp1 := a;
+        tmp2 := tmp1;
+        y_var <= tmp2;
+
+        if sel = '1' then
+            cvar := '0';
+        else
+            cvar := '1';
+        end if;
+        y_cv <= cvar;
+
+        vswp(0) := bvec(1);
+        vswp(1) := bvec(0);
+        y_swp(0) <= vswp(0);
+        y_swp(1) <= vswp(1);
+    end process p_var;
+end architecture rtl;
+"#;
+    let (entities, diags) =
+        extract_vhdl_sources(&[("ctrl_and_var.vhd".to_string(), src.to_string())]);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(entities.len(), 1);
+    let fts = &entities[0].ilm.feedthroughs;
+
+    // 1. Control dependency through `if sel = '1' then y_if <= '0'; else y_if <= '1';`
+    assert!(
+        fts.iter()
+            .any(|f| f.in_port == "sel" && f.out_port == "y_if"),
+        "expected sel -> y_if feedthrough from procedural if/else condition; got {fts:?}"
+    );
+    // 2. Multi-bit `case sel2` control dependency must reach ALL bits of `y_cs` (cross-bit too!)
+    assert!(
+        fts.iter().any(|f| f.in_port == "sel2"
+            && f.out_port == "y_cs"
+            && f.in_lsb <= 1
+            && f.in_msb >= 1
+            && f.out_lsb == 0),
+        "expected cross-bit sel2[1] -> y_cs[0] feedthrough from case selector; got {fts:?}"
+    );
+    // 3. Process-local variable chain `tmp1 := a; tmp2 := tmp1; y_var <= tmp2;`
+    assert!(
+        fts.iter()
+            .any(|f| f.in_port == "a" && f.out_port == "y_var"),
+        "expected a -> y_var feedthrough through chained local variables; got {fts:?}"
+    );
+    // 4. Control dependency flowing through a local variable `if sel then cvar := '0' ...; y_cv <= cvar;`
+    assert!(
+        fts.iter()
+            .any(|f| f.in_port == "sel" && f.out_port == "y_cv"),
+        "expected sel -> y_cv feedthrough combining control dep and local variable; got {fts:?}"
+    );
+    // 5. Bit-sliced local variable swap preserves exact cross-bit permutation (`bvec[1] -> y_swp[0]`, `bvec[0] -> y_swp[1]`)
+    assert!(
+        fts.iter().any(|f| f.in_port == "bvec"
+            && f.in_msb == 1
+            && f.in_lsb == 1
+            && f.out_port == "y_swp"
+            && f.out_msb == 0
+            && f.out_lsb == 0),
+        "expected exact bvec[1] -> y_swp[0] permutation through local variable; got {fts:?}"
+    );
+    assert!(
+        fts.iter().any(|f| f.in_port == "bvec"
+            && f.in_msb == 0
+            && f.in_lsb == 0
+            && f.out_port == "y_swp"
+            && f.out_msb == 1
+            && f.out_lsb == 1),
+        "expected exact bvec[0] -> y_swp[1] permutation through local variable; got {fts:?}"
+    );
+}
