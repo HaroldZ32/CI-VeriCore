@@ -89,6 +89,15 @@ pub fn cluster_findings(
     graph: &DesignGraph,
     findings: &[RuleFinding],
 ) -> (Vec<RootCauseCluster>, BTreeMap<usize, String>) {
+    // Build O(1) net -> hierarchies index once to avoid O(|findings| * |node_spans|) scans.
+    let mut net_to_hiers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (gh, gn) in graph.node_spans.keys() {
+        net_to_hiers
+            .entry(gn.as_str())
+            .or_default()
+            .push(gh.as_str());
+    }
+
     // Build forward reachability index `(hier_mod, net) -> Vec<(to_hier, to_net)>` from graph edges.
     let mut fwd: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
     for edge in &graph.edges {
@@ -107,6 +116,14 @@ pub fn cluster_findings(
     // Deterministic ordering: prefer upstream undriven/bbox/const sources first.
     root_candidates.sort_by_key(|&idx| (rule_priority(&findings[idx].rule_id), idx));
 
+    // Precompute node keys once only for findings that can legally be derived by RCA.
+    let derivable_cands: Vec<(usize, Vec<(String, String)>)> = findings
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_any_derivable_target(&f.rule_id))
+        .map(|(idx, f)| (idx, finding_node_keys(f, graph, &net_to_hiers)))
+        .collect();
+
     let mut assigned_to_cluster: HashSet<usize> = HashSet::new();
     let mut clusters: Vec<RootCauseCluster> = Vec::new();
     let mut finding_to_cluster: BTreeMap<usize, String> = BTreeMap::new();
@@ -116,30 +133,34 @@ pub fn cluster_findings(
             continue;
         }
         let root_f = &findings[root_idx];
-        let seed_keys = finding_node_keys(root_f, graph);
-        let reachable = bfs_forward(&fwd, &seed_keys, 6);
-
         let mut derived = Vec::new();
         let mut affected_mods: BTreeSet<String> = BTreeSet::new();
-        affected_mods.insert(extract_module_prefix(root_f.hier_path.as_str()));
+        let root_mod_prefix = extract_module_prefix(root_f.hier_path.as_str());
+        affected_mods.insert(root_mod_prefix.clone());
 
-        for (cand_idx, cand_f) in findings.iter().enumerate() {
-            if cand_idx == root_idx || assigned_to_cluster.contains(&cand_idx) {
-                continue;
-            }
-            if !is_derivable_from(&root_f.rule_id, &cand_f.rule_id) {
-                continue;
-            }
-            let cand_keys = finding_node_keys(cand_f, graph);
-            let same_signal_hit = root_f.signal.is_some()
-                && root_f.signal == cand_f.signal
-                && extract_module_prefix(root_f.hier_path.as_str())
-                    == extract_module_prefix(cand_f.hier_path.as_str());
-            let graph_hit = cand_keys.iter().any(|k| reachable.contains(k));
+        if has_derivable_children(&root_f.rule_id) && !derivable_cands.is_empty() {
+            let seed_keys = finding_node_keys(root_f, graph, &net_to_hiers);
+            let reachable = bfs_forward(&fwd, &seed_keys, 6);
 
-            if same_signal_hit || graph_hit {
-                derived.push(cand_idx);
-                affected_mods.insert(extract_module_prefix(cand_f.hier_path.as_str()));
+            for (cand_idx, cand_keys) in &derivable_cands {
+                let cand_idx = *cand_idx;
+                if cand_idx == root_idx || assigned_to_cluster.contains(&cand_idx) {
+                    continue;
+                }
+                let cand_f = &findings[cand_idx];
+                if !is_derivable_from(&root_f.rule_id, &cand_f.rule_id) {
+                    continue;
+                }
+                let cand_mod_prefix = extract_module_prefix(cand_f.hier_path.as_str());
+                let same_signal_hit = root_f.signal.is_some()
+                    && root_f.signal == cand_f.signal
+                    && root_mod_prefix == cand_mod_prefix;
+                let graph_hit = cand_keys.iter().any(|k| reachable.contains(k));
+
+                if same_signal_hit || graph_hit {
+                    derived.push(cand_idx);
+                    affected_mods.insert(cand_mod_prefix);
+                }
             }
         }
 
@@ -172,7 +193,14 @@ pub fn cluster_findings(
 /// Extracts a bounded Cone-of-Influence subgraph around `req.hier_path` from `graph`.
 #[must_use]
 pub fn extract_cone_of_influence(graph: &DesignGraph, req: &ConeRequest) -> ConeGraph {
-    let (seed_hier, seed_net) = split_hier_and_net(&req.hier_path, graph);
+    let mut net_to_hiers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (gh, gn) in graph.node_spans.keys() {
+        net_to_hiers
+            .entry(gn.as_str())
+            .or_default()
+            .push(gh.as_str());
+    }
+    let (seed_hier, seed_net) = split_hier_and_net(&req.hier_path, graph, &net_to_hiers);
     let max_depth = req.max_depth.clamp(1, 16);
     let max_nodes = req.max_nodes.clamp(4, 200);
 
@@ -351,6 +379,27 @@ fn rule_priority(rule_id: &str) -> u8 {
     }
 }
 
+fn has_derivable_children(root_rule: &str) -> bool {
+    matches!(
+        root_rule,
+        "VC-L2-UNDRIVEN-SIGNAL"
+            | "VC-L2-UNDRIVEN-PORT"
+            | "VC-L3-UNRESOLVED-BBOX"
+            | "VC-L3-CONST-FLOP"
+    )
+}
+
+fn is_any_derivable_target(rule_id: &str) -> bool {
+    matches!(
+        rule_id,
+        "VC-L3-UNDRIVEN-IN-TERM"
+            | "VC-L2-UNDRIVEN-PORT"
+            | "VC-L2-UNDRIVEN-SIGNAL"
+            | "VC-L3-CONST-FLOP"
+            | "VC-L3-UNLOADED-OUT-TERM"
+    )
+}
+
 fn is_derivable_from(root_rule: &str, cand_rule: &str) -> bool {
     match root_rule {
         "VC-L2-UNDRIVEN-SIGNAL" | "VC-L2-UNDRIVEN-PORT" | "VC-L3-UNRESOLVED-BBOX" => matches!(
@@ -366,26 +415,37 @@ fn is_derivable_from(root_rule: &str, cand_rule: &str) -> bool {
     }
 }
 
-fn finding_node_keys(f: &RuleFinding, graph: &DesignGraph) -> Vec<(String, String)> {
+fn finding_node_keys(
+    f: &RuleFinding,
+    graph: &DesignGraph,
+    net_to_hiers: &HashMap<&str, Vec<&str>>,
+) -> Vec<(String, String)> {
     let mut keys = Vec::new();
-    let (h, n) = split_hier_and_net(f.hier_path.as_str(), graph);
+    let (h, n) = split_hier_and_net(f.hier_path.as_str(), graph, net_to_hiers);
     if !n.is_empty() {
-        keys.push((h.clone(), n));
+        keys.push((h, n));
     }
     if let Some(sig) = &f.signal {
         // Also match expanded hierarchical instances ending in the finding's module name.
         let mod_name = extract_module_prefix(f.hier_path.as_str());
         keys.push((mod_name.clone(), sig.clone()));
-        for (gh, gn) in graph.node_spans.keys() {
-            if gn == sig && (gh == &mod_name || gh.ends_with(&format!(".{mod_name}"))) {
-                keys.push((gh.clone(), gn.clone()));
+        if let Some(hiers) = net_to_hiers.get(sig.as_str()) {
+            let suffix = format!(".{mod_name}");
+            for &gh in hiers {
+                if gh == mod_name || gh.ends_with(&suffix) {
+                    keys.push((gh.to_string(), sig.clone()));
+                }
             }
         }
     }
     keys
 }
 
-fn split_hier_and_net(hier_path: &str, graph: &DesignGraph) -> (String, String) {
+fn split_hier_and_net(
+    hier_path: &str,
+    graph: &DesignGraph,
+    net_to_hiers: &HashMap<&str, Vec<&str>>,
+) -> (String, String) {
     let trimmed = hier_path.trim();
     if let Some((prefix, net)) = trimmed.rsplit_once('.') {
         if graph
@@ -395,9 +455,12 @@ fn split_hier_and_net(hier_path: &str, graph: &DesignGraph) -> (String, String) 
             return (prefix.to_string(), net.to_string());
         }
         // Fallback: match by suffix if `hier_path` omitted top instance prefix.
-        for (gh, gn) in graph.node_spans.keys() {
-            if gn == net && (gh == prefix || gh.ends_with(&format!(".{prefix}"))) {
-                return (gh.clone(), gn.clone());
+        if let Some(hiers) = net_to_hiers.get(net) {
+            let suffix = format!(".{prefix}");
+            for &gh in hiers {
+                if gh == prefix || gh.ends_with(&suffix) {
+                    return (gh.to_string(), net.to_string());
+                }
             }
         }
         return (prefix.to_string(), net.to_string());

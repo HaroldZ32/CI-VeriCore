@@ -1,6 +1,6 @@
 //! Clock and reset structural hygiene analyzer across module hierarchy and `.lib` cells.
 
-use crate::comb_loop::{InstNode, extract_conn_signals};
+use crate::comb_loop::{InstNode, clean_module_name, extract_conn_signals};
 use crate::model::{
     ClkAsDataIssue, FlopNoResetIssue, GatedClkNonIcgIssue, GraphIssues, MixedRstPolarityIssue,
     RippleClkIssue, RstAsDataIssue, RstCombGlitchIssue,
@@ -20,10 +20,21 @@ pub(crate) fn analyze_clock_reset_hygiene(
     sources: &BTreeMap<String, String>,
     issues: &mut GraphIssues,
 ) {
+    let mut seen_unconstrained_mods: HashSet<&str> = HashSet::new();
     for inst in instances {
+        let has_hier_constraint = constraints.is_some_and(|cs| {
+            let prefix = format!("{}.", inst.hier);
+            cs.case_analyses.keys().any(|k| k.starts_with(&prefix))
+                || cs.clocks.iter().any(|c| c.name.starts_with(&prefix))
+                || cs.resets.iter().any(|r| r.name.starts_with(&prefix))
+        });
+        if !has_hier_constraint && !seen_unconstrained_mods.insert(inst.module_name.as_str()) {
+            continue;
+        }
         let Some(ir) = irs.get(&inst.module_name) else {
             continue;
         };
+        let clean_mod = clean_module_name(&inst.module_name);
         let src_text = sources
             .get(&ir.source_file)
             .map(String::as_str)
@@ -101,7 +112,8 @@ pub(crate) fn analyze_clock_reset_hygiene(
         );
 
         for child in &ir.instances {
-            let child_lib = lib_db.and_then(|db| db.get_cell(&child.module_name));
+            let clean_child_mod = clean_module_name(&child.module_name);
+            let child_lib = lib_db.and_then(|db| db.get_cell(&clean_child_mod));
             let child_ilm = ilms.get(&child.module_name);
 
             // Detect `.lib` sequential flop without reset pin.
@@ -115,7 +127,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
                 if !has_rst_pin {
                     issues.flops_without_reset.push(FlopNoResetIssue {
                         hier_path: format!("{}.{}", inst.hier, child.instance_name),
-                        module_name: inst.module_name.clone(),
+                        module_name: clean_mod.clone(),
                         target_net: child.instance_name.clone(),
                         span: child.span.clone(),
                     });
@@ -194,7 +206,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
                     .unwrap_or_else(|| ir.span.clone());
                 issues.mixed_rst_polarities.push(MixedRstPolarityIssue {
                     hier_path: format!("{}.{rst_net}", inst.hier),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     reset_net: rst_net.clone(),
                     span,
                 });
@@ -251,7 +263,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
             {
                 issues.ripple_clks.push(RippleClkIssue {
                     hier_path: format!("{}.{}", inst.hier, drv.target_net),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     clock_net: drv.target_net.clone(),
                     driver_hier: drv.driver_hier.clone(),
                     span: drv.span.clone(),
@@ -268,7 +280,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
             {
                 issues.gated_clk_non_icg.push(GatedClkNonIcgIssue {
                     hier_path: format!("{}.{}", inst.hier, drv.target_net),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     gated_net: drv.target_net.clone(),
                     span: drv.span.clone(),
                 });
@@ -283,7 +295,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
             {
                 issues.rst_comb_glitches.push(RstCombGlitchIssue {
                     hier_path: format!("{}.{}", inst.hier, drv.target_net),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     reset_net: drv.target_net.clone(),
                     span: drv.span.clone(),
                 });
@@ -304,7 +316,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
                 {
                     issues.clk_as_data.push(ClkAsDataIssue {
                         hier_path: format!("{}.{}", inst.hier, drv.target_net),
-                        module_name: inst.module_name.clone(),
+                        module_name: clean_mod.clone(),
                         clock_net: load.source_net.clone(),
                         target_net: drv.target_net.clone(),
                         span: drv.span.clone(),
@@ -320,7 +332,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
                 {
                     issues.rst_as_data.push(RstAsDataIssue {
                         hier_path: format!("{}.{}", inst.hier, drv.target_net),
-                        module_name: inst.module_name.clone(),
+                        module_name: clean_mod.clone(),
                         reset_net: load.source_net.clone(),
                         target_net: drv.target_net.clone(),
                         span: drv.span.clone(),
@@ -346,7 +358,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
                     .unwrap_or_else(|| ir.span.clone());
                 issues.ripple_clks.push(RippleClkIssue {
                     hier_path: format!("{}.{net}", inst.hier),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     clock_net: net,
                     driver_hier: drv_hier,
                     span,
@@ -458,7 +470,7 @@ fn scan_always_blocks_for_clk_rst(
                             let line_no = (i + 1) as u32;
                             issues.flops_without_reset.push(FlopNoResetIssue {
                                 hier_path: format!("{}.{target}", inst.hier),
-                                module_name: inst.module_name.clone(),
+                                module_name: clean_module_name(&inst.module_name),
                                 target_net: target,
                                 span: vericore_ir::SourceSpan::clamped(
                                     &ir.source_file,

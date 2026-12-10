@@ -752,15 +752,28 @@ impl VeriCoreServer {
             max_logic_depth: self.policy.max_logic_depth,
             ..GraphBuildOptions::default()
         };
-        let graph = DesignGraph::build(
-            &self.index.irs,
-            &self.index.ilms,
-            self.lib_db.as_ref(),
-            self.constraints.as_ref(),
-            &sources_by_file,
-            &self.config.top_modules,
-            &graph_opts,
-        );
+        let graph = if let Some(db) = self.db.as_mut() {
+            let (graph_irs, graph_ilms) = db.specialized_graph_inputs(&self.index.irs, 256);
+            DesignGraph::build(
+                &graph_irs,
+                &graph_ilms,
+                self.lib_db.as_ref(),
+                self.constraints.as_ref(),
+                &sources_by_file,
+                &self.config.top_modules,
+                &graph_opts,
+            )
+        } else {
+            DesignGraph::build(
+                &self.index.irs,
+                &self.index.ilms,
+                self.lib_db.as_ref(),
+                self.constraints.as_ref(),
+                &sources_by_file,
+                &self.config.top_modules,
+                &graph_opts,
+            )
+        };
         all_findings.extend(engine.evaluate_design_l3(&graph, &sources_by_file));
 
         all_findings.sort_by(|a, b| {

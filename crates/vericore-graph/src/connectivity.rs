@@ -1,7 +1,7 @@
 //! Hierarchical connectivity, cross-boundary multi-driver, undriven/unloaded terminal,
 //! unresolved blackbox, `.lib` `dont_use`, and constant-flop checks.
 
-use crate::comb_loop::{InstNode, extract_conn_signals};
+use crate::comb_loop::{InstNode, clean_module_name, extract_conn_signals};
 use crate::model::{
     ConstFlopIssue, DontUseCellIssue, GraphIssues, HierMultiDrivenIssue, UndrivenInTermIssue,
     UnloadedOutTermIssue, UnresolvedBboxIssue,
@@ -31,10 +31,19 @@ pub(crate) fn analyze_connectivity(
     sources: &BTreeMap<String, String>,
     issues: &mut GraphIssues,
 ) {
+    let mut seen_unconstrained_mods: HashSet<&str> = HashSet::new();
     for inst in instances {
+        let has_hier_constraint = constraints.is_some_and(|cs| {
+            let prefix = format!("{}.", inst.hier);
+            cs.case_analyses.keys().any(|k| k.starts_with(&prefix))
+        });
+        if !has_hier_constraint && !seen_unconstrained_mods.insert(inst.module_name.as_str()) {
+            continue;
+        }
         let Some(ir) = irs.get(&inst.module_name) else {
             continue;
         };
+        let clean_mod = clean_module_name(&inst.module_name);
 
         let mut input_ports: HashSet<&str> = HashSet::new();
         let mut output_ports: HashSet<&str> = HashSet::new();
@@ -104,13 +113,14 @@ pub(crate) fn analyze_connectivity(
         let mut child_outputs_to_check: Vec<(&str, &str, &str, String, SourceSpan)> = Vec::new();
 
         for child in &ir.instances {
-            let child_lib_cell = lib_db.and_then(|db| db.get_cell(&child.module_name));
+            let clean_child_mod = clean_module_name(&child.module_name);
+            let child_lib_cell = lib_db.and_then(|db| db.get_cell(&clean_child_mod));
             if let Some(cell) = child_lib_cell
                 && cell.dont_use
             {
                 issues.dont_use_cells.push(DontUseCellIssue {
                     hier_path: format!("{}.{}", inst.hier, child.instance_name),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     instance_name: child.instance_name.clone(),
                     cell_name: cell.name.clone(),
                     span: child.span.clone(),
@@ -120,14 +130,14 @@ pub(crate) fn analyze_connectivity(
             let is_known_rtl = irs.contains_key(&child.module_name);
             let is_known_ilm = ilms.contains_key(&child.module_name);
             let is_known_lib = child_lib_cell.is_some();
-            let is_declared_bbox = constraints.is_some_and(|c| c.is_blackbox(&child.module_name));
+            let is_declared_bbox = constraints.is_some_and(|c| c.is_blackbox(&clean_child_mod));
 
             if !is_known_rtl && !is_known_ilm && !is_known_lib && !is_declared_bbox {
                 issues.unresolved_bboxes.push(UnresolvedBboxIssue {
                     hier_path: format!("{}.{}", inst.hier, child.instance_name),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     instance_name: child.instance_name.clone(),
-                    child_module: child.module_name.clone(),
+                    child_module: clean_child_mod,
                     span: child.span.clone(),
                 });
                 // Treat all connected signals on an unresolved bbox conservatively as both
@@ -293,12 +303,8 @@ pub(crate) fn analyze_connectivity(
                         continue;
                     }
                     // At least one must be an instance output (contains `.` not starting with module_name).
-                    let i_is_child = !non_tri[i]
-                        .source_desc
-                        .starts_with(&format!("{}.", ir.module_name));
-                    let j_is_child = !non_tri[j]
-                        .source_desc
-                        .starts_with(&format!("{}.", ir.module_name));
+                    let i_is_child = !non_tri[i].source_desc.starts_with(&format!("{clean_mod}."));
+                    let j_is_child = !non_tri[j].source_desc.starts_with(&format!("{clean_mod}."));
                     if (i_is_child || j_is_child)
                         && ranges_overlap(
                             non_tri[i].msb,
@@ -314,7 +320,7 @@ pub(crate) fn analyze_connectivity(
             if has_overlap {
                 issues.hier_multi_driven.push(HierMultiDrivenIssue {
                     hier_path: format!("{}.{net}", inst.hier),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     net: net.clone(),
                     drivers: distinct_sources,
                     span: non_tri[0].span.clone(),
@@ -331,9 +337,9 @@ pub(crate) fn analyze_connectivity(
             if !is_driven {
                 issues.undriven_in_terms.push(UndrivenInTermIssue {
                     hier_path: format!("{}.{inst_name}.{port_name}", inst.hier),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     instance_name: inst_name.to_string(),
-                    child_module: child_mod.to_string(),
+                    child_module: clean_module_name(child_mod),
                     port_name: port_name.to_string(),
                     net: sig,
                     span,
@@ -349,9 +355,9 @@ pub(crate) fn analyze_connectivity(
             if !is_loaded {
                 issues.unloaded_out_terms.push(UnloadedOutTermIssue {
                     hier_path: format!("{}.{inst_name}.{port_name}", inst.hier),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     instance_name: inst_name.to_string(),
-                    child_module: child_mod.to_string(),
+                    child_module: clean_module_name(child_mod),
                     port_name: port_name.to_string(),
                     net: sig,
                     span,
@@ -442,7 +448,7 @@ fn check_const_flops(
         if all_const && let Some(cval) = observed_const {
             issues.const_flops.push(ConstFlopIssue {
                 hier_path: format!("{}.{target}", inst.hier),
-                module_name: inst.module_name.clone(),
+                module_name: clean_module_name(&inst.module_name),
                 target_net: target.to_string(),
                 const_value: cval,
                 span: drvs[0].span.clone(),

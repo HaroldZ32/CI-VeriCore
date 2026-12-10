@@ -2,8 +2,8 @@
 //! Tarjan SCC combinational loop detection, and combinational logic depth estimation.
 
 use crate::model::{CombLoopIssue, EdgeKind, GraphBuildOptions, GraphEdge, LogicDepthIssue};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use vericore_ir::{LintIlm, ModuleIr, PortDirection, SourceSpan};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use vericore_ir::{BitLoadEdge, LintIlm, ModuleIr, PortDirection, SourceSpan};
 use vericore_sgdc::ConstraintSet;
 
 /// Instance node expanded during bounded hierarchical traversal.
@@ -13,11 +13,75 @@ pub(crate) struct InstNode {
     pub(crate) module_name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct BitKey {
-    hier: String,
-    net: String,
-    bit: u32,
+/// Strips internal `$p_<hash>` parameter-specialization suffix for user-facing module names.
+#[must_use]
+pub(crate) fn clean_module_name(m: &str) -> String {
+    m.split("$p_").next().unwrap_or(m).to_string()
+}
+
+/// Compact integer-indexed bit-level directed graph (`u32` vertex IDs, zero per-edge `String` clones).
+struct BitGraph {
+    sig_ids: HashMap<(String, String), u32>,
+    sigs: Vec<(String, String)>,
+    bit_ids: HashMap<(u32, u32), u32>,
+    bits: Vec<(u32, u32)>,
+    adj: Vec<Vec<u32>>,
+}
+
+impl BitGraph {
+    fn new() -> Self {
+        Self {
+            sig_ids: HashMap::new(),
+            sigs: Vec::new(),
+            bit_ids: HashMap::new(),
+            bits: Vec::new(),
+            adj: Vec::new(),
+        }
+    }
+
+    fn intern_sig(&mut self, hier: &str, net: &str) -> u32 {
+        let key = (hier.to_string(), net.to_string());
+        if let Some(&id) = self.sig_ids.get(&key) {
+            return id;
+        }
+        let id = self.sigs.len() as u32;
+        self.sigs.push(key.clone());
+        self.sig_ids.insert(key, id);
+        id
+    }
+
+    fn intern_bit(&mut self, sig_id: u32, bit: u32) -> u32 {
+        let key = (sig_id, bit);
+        if let Some(&vid) = self.bit_ids.get(&key) {
+            return vid;
+        }
+        let vid = self.bits.len() as u32;
+        self.bits.push(key);
+        self.adj.push(Vec::new());
+        self.bit_ids.insert(key, vid);
+        vid
+    }
+
+    fn add_edge(&mut self, u: u32, v: u32) {
+        self.adj[u as usize].push(v);
+    }
+
+    fn finalize(&mut self) {
+        for nbrs in &mut self.adj {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bits.len()
+    }
+
+    fn node_sig(&self, vid: u32) -> (&str, &str, u32) {
+        let (sig_id, bit) = self.bits[vid as usize];
+        let (ref h, ref n) = self.sigs[sig_id as usize];
+        (h.as_str(), n.as_str(), bit)
+    }
 }
 
 /// Analyzes bit-level combinational edges across all elaborated hierarchy instances, detects true
@@ -34,12 +98,12 @@ pub(crate) fn analyze_comb_loops_and_depth(
     word_edges: &mut Vec<GraphEdge>,
     node_spans: &mut BTreeMap<(String, String), SourceSpan>,
 ) -> (Vec<CombLoopIssue>, Vec<LogicDepthIssue>) {
-    let mut adj: BTreeMap<BitKey, BTreeSet<BitKey>> = BTreeMap::new();
+    let mut graph = BitGraph::new();
     let mut bit_spans: HashMap<(String, String), SourceSpan> = HashMap::new();
     let mut hier_to_module: HashMap<String, String> = HashMap::new();
 
     for inst in instances {
-        hier_to_module.insert(inst.hier.clone(), inst.module_name.clone());
+        hier_to_module.insert(inst.hier.clone(), clean_module_name(&inst.module_name));
     }
 
     // 1. Add intra-module combinational edges & cross-module port bindings + child feedthroughs.
@@ -52,17 +116,45 @@ pub(crate) fn analyze_comb_loops_and_depth(
             .map(|s| s.lines().collect())
             .unwrap_or_default();
 
-        // Map line -> loads for exact driver/load pairing within the same assignment statement.
-        let mut loads_by_line: HashMap<(u32, &str), Vec<&vericore_ir::BitLoadEdge>> =
-            HashMap::new();
+        // Group loads by `consumer` sorted by `start_line` to match single- and multi-line assigns.
+        let mut loads_by_consumer: HashMap<&str, Vec<&BitLoadEdge>> = HashMap::new();
         for load in &ir.loads {
-            loads_by_line
-                .entry((load.span.start_line, load.consumer.as_str()))
+            loads_by_consumer
+                .entry(load.consumer.as_str())
                 .or_default()
                 .push(load);
         }
+        for list in loads_by_consumer.values_mut() {
+            list.sort_by_key(|l| l.span.start_line);
+        }
 
-        // Track port widths for accurate bit range clamping.
+        // Track earliest non-self-referencing procedural initialization line per `(consumer, target)`
+        // so blocking `for`-loop accumulators (`acc = 0; for (...) acc = acc | x[j];`) in
+        // `always @(*)` do not trigger false 1-node combinational feedback loops.
+        let mut proc_inits: HashMap<(&str, &str), u32> = HashMap::new();
+        for drv in &ir.drivers {
+            if drv.is_sequential || drv.driver_hier.ends_with(".assign") {
+                continue;
+            }
+            let stmt_loads = slice_loads_for_range(
+                loads_by_consumer
+                    .get(drv.driver_hier.as_str())
+                    .map_or(&[], Vec::as_slice),
+                drv.span.start_line,
+                drv.span.end_line,
+            );
+            let reads_self = stmt_loads.iter().any(|l| l.source_net == drv.target_net);
+            if !reads_self {
+                let entry = proc_inits
+                    .entry((drv.driver_hier.as_str(), drv.target_net.as_str()))
+                    .or_insert(drv.span.start_line);
+                if drv.span.start_line < *entry {
+                    *entry = drv.span.start_line;
+                }
+            }
+        }
+
+        // Track port & net widths for accurate bit range clamping.
         let mut width_map: HashMap<&str, u32> = HashMap::new();
         for p in &ir.ilm.ports {
             width_map.insert(p.name.as_str(), p.width.max(1));
@@ -108,12 +200,27 @@ pub(crate) fn analyze_comb_loops_and_depth(
             let pruned_idents =
                 pruned_rhs_idents_from_case_analysis(line_text, &inst.hier, constraints);
 
-            let line_loads = loads_by_line
-                .get(&(drv.span.start_line, drv.driver_hier.as_str()))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let stmt_loads = slice_loads_for_range(
+                loads_by_consumer
+                    .get(drv.driver_hier.as_str())
+                    .map_or(&[], Vec::as_slice),
+                drv.span.start_line,
+                drv.span.end_line,
+            );
 
-            for load in line_loads {
+            let is_procedural = !drv.driver_hier.ends_with(".assign");
+            let has_prior_proc_init = is_procedural
+                && proc_inits
+                    .get(&(drv.driver_hier.as_str(), drv.target_net.as_str()))
+                    .is_some_and(|&init_line| init_line < drv.span.start_line);
+
+            let dst_sig = if !drv.is_sequential {
+                Some(graph.intern_sig(&inst.hier, &drv.target_net))
+            } else {
+                None
+            };
+
+            for load in stmt_loads {
                 if pruned_idents.contains(&load.source_net) {
                     continue;
                 }
@@ -140,15 +247,17 @@ pub(crate) fn analyze_comb_loops_and_depth(
                     label: drv.driver_hier.clone(),
                 });
 
-                if !drv.is_sequential {
+                if let Some(dst_sig_id) = dst_sig {
+                    if has_prior_proc_init && load.source_net == drv.target_net {
+                        continue;
+                    }
+                    let src_sig_id = graph.intern_sig(&inst.hier, &load.source_net);
                     add_bit_edges(
-                        &mut adj,
-                        &inst.hier,
-                        &load.source_net,
+                        &mut graph,
+                        src_sig_id,
                         load.msb,
                         load.lsb,
-                        &inst.hier,
-                        &drv.target_net,
+                        dst_sig_id,
                         drv.msb,
                         drv.lsb,
                         opts.max_bit_expand,
@@ -178,6 +287,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                 };
                 let expr_signals = extract_conn_signals(conn);
                 let p_msb = pwidth.saturating_sub(1);
+                let child_sig_id = graph.intern_sig(&child_hier, &conn.port_name);
 
                 for (sig, s_msb, s_lsb) in expr_signals {
                     if is_case_constant(constraints, &inst.hier, &sig).is_some() {
@@ -196,6 +306,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                     node_spans
                         .entry((child_hier.clone(), conn.port_name.clone()))
                         .or_insert_with(|| conn.span.clone());
+                    let parent_sig_id = graph.intern_sig(&inst.hier, &sig);
 
                     match dir {
                         PortDirection::Input => {
@@ -213,13 +324,11 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 label: format!("{}.{}", child.instance_name, conn.port_name),
                             });
                             add_bit_edges(
-                                &mut adj,
-                                &inst.hier,
-                                &sig,
+                                &mut graph,
+                                parent_sig_id,
                                 eff_msb,
                                 eff_lsb,
-                                &child_hier,
-                                &conn.port_name,
+                                child_sig_id,
                                 p_msb,
                                 0,
                                 opts.max_bit_expand,
@@ -240,13 +349,11 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 label: format!("{}.{}", child.instance_name, conn.port_name),
                             });
                             add_bit_edges(
-                                &mut adj,
-                                &child_hier,
-                                &conn.port_name,
+                                &mut graph,
+                                child_sig_id,
                                 p_msb,
                                 0,
-                                &inst.hier,
-                                &sig,
+                                parent_sig_id,
                                 eff_msb,
                                 eff_lsb,
                                 opts.max_bit_expand,
@@ -254,25 +361,21 @@ pub(crate) fn analyze_comb_loops_and_depth(
                         }
                         PortDirection::Inout => {
                             add_bit_edges(
-                                &mut adj,
-                                &inst.hier,
-                                &sig,
+                                &mut graph,
+                                parent_sig_id,
                                 eff_msb,
                                 eff_lsb,
-                                &child_hier,
-                                &conn.port_name,
+                                child_sig_id,
                                 p_msb,
                                 0,
                                 opts.max_bit_expand,
                             );
                             add_bit_edges(
-                                &mut adj,
-                                &child_hier,
-                                &conn.port_name,
+                                &mut graph,
+                                child_sig_id,
                                 p_msb,
                                 0,
-                                &inst.hier,
-                                &sig,
+                                parent_sig_id,
                                 eff_msb,
                                 eff_lsb,
                                 opts.max_bit_expand,
@@ -287,6 +390,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
             // stitch its `feedthroughs` directly so cross-boundary loops through stdcells/abstracts
             // are detected identically to RTL children!
             if !child_has_ir {
+                let clean_child_mod = clean_module_name(&child.module_name);
                 for ft in &child_ilm.feedthroughs {
                     word_edges.push(GraphEdge {
                         from_hier: child_hier.clone(),
@@ -299,16 +403,16 @@ pub(crate) fn analyze_comb_loops_and_depth(
                         to_lsb: ft.out_lsb,
                         kind: EdgeKind::PortFeedthrough,
                         span: child.span.clone(),
-                        label: format!("{} ({} -> {})", child.module_name, ft.in_port, ft.out_port),
+                        label: format!("{clean_child_mod} ({} -> {})", ft.in_port, ft.out_port),
                     });
+                    let in_sig_id = graph.intern_sig(&child_hier, &ft.in_port);
+                    let out_sig_id = graph.intern_sig(&child_hier, &ft.out_port);
                     add_bit_edges(
-                        &mut adj,
-                        &child_hier,
-                        &ft.in_port,
+                        &mut graph,
+                        in_sig_id,
                         ft.in_msb,
                         ft.in_lsb,
-                        &child_hier,
-                        &ft.out_port,
+                        out_sig_id,
                         ft.out_msb,
                         ft.out_lsb,
                         opts.max_bit_expand,
@@ -318,74 +422,79 @@ pub(crate) fn analyze_comb_loops_and_depth(
         }
     }
 
-    // 2. Run Tarjan's SCC over `adj` to find all true bit-level combinational loops.
-    let sccs = tarjan_scc(&adj);
+    graph.finalize();
+
+    // 2. Run Tarjan's SCC over compact integer graph to find all true bit-level combinational loops.
+    let sccs = tarjan_scc(&graph);
     let mut loop_issues = Vec::new();
     let mut reported_loop_sigs: HashSet<(String, String)> = HashSet::new();
-    let mut loop_bit_nodes: HashSet<BitKey> = HashSet::new();
+    let mut is_loop_vid: Vec<bool> = vec![false; graph.len()];
 
     for scc in sccs {
         let is_cycle = if scc.len() > 1 {
             true
         } else if scc.len() == 1 {
-            adj.get(&scc[0]).is_some_and(|n| n.contains(&scc[0]))
+            let v = scc[0];
+            graph.adj[v as usize].binary_search(&v).is_ok()
         } else {
             false
         };
         if !is_cycle {
             continue;
         }
-        for k in &scc {
-            loop_bit_nodes.insert(k.clone());
+        for &vid in &scc {
+            is_loop_vid[vid as usize] = true;
         }
 
-        // Canonicalize cycle anchor to the lexicographically smallest node so multi-bit buses
-        // collapse into one clean finding instead of 32 duplicate per-bit alerts.
+        // Canonicalize cycle anchor to the lexicographically smallest `(hier, net, bit)` node so
+        // multi-bit buses collapse into one deterministic finding.
         let mut sorted_scc = scc;
-        sorted_scc.sort();
-        let anchor = &sorted_scc[0];
-        if !reported_loop_sigs.insert((anchor.hier.clone(), anchor.net.clone())) {
+        sorted_scc.sort_by(|&a, &b| graph.node_sig(a).cmp(&graph.node_sig(b)));
+        let (anchor_h, anchor_n, _) = graph.node_sig(sorted_scc[0]);
+        let anchor_hier = anchor_h.to_string();
+        let anchor_net = anchor_n.to_string();
+        if !reported_loop_sigs.insert((anchor_hier.clone(), anchor_net.clone())) {
             continue;
         }
 
         let mut cycle_names: Vec<String> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
-        for node in &sorted_scc {
-            let label = format!("{}.{}[{}]", node.hier, node.net, node.bit);
+        for &vid in &sorted_scc {
+            let (h, n, b) = graph.node_sig(vid);
+            let label = format!("{h}.{n}[{b}]");
             if seen_names.insert(label.clone()) && cycle_names.len() < 16 {
                 cycle_names.push(label);
             }
         }
 
         let module_name = hier_to_module
-            .get(&anchor.hier)
+            .get(&anchor_hier)
             .cloned()
             .unwrap_or_else(|| {
-                anchor
-                    .hier
+                anchor_hier
                     .rsplit('.')
                     .next()
-                    .unwrap_or(&anchor.hier)
+                    .unwrap_or(&anchor_hier)
                     .to_string()
             });
         let span = bit_spans
-            .get(&(anchor.hier.clone(), anchor.net.clone()))
+            .get(&(anchor_hier.clone(), anchor_net.clone()))
             .cloned()
             .unwrap_or_else(|| SourceSpan::synthetic("<graph>"));
 
         loop_issues.push(CombLoopIssue {
-            hier_path: format!("{}.{}", anchor.hier, anchor.net),
+            hier_path: format!("{anchor_hier}.{anchor_net}"),
             module_name,
-            signal: anchor.net.clone(),
+            signal: anchor_net,
             cycle_nodes: cycle_names,
             span,
         });
     }
 
-    // 3. Estimate longest acyclic combinational depth per net using memoized DFS (skipping cycles).
+    // 3. Estimate longest acyclic combinational depth per net using Kahn's topological order.
     let depth_issues = compute_logic_depth(
-        &adj,
-        &loop_bit_nodes,
+        &graph,
+        &is_loop_vid,
         &hier_to_module,
         &bit_spans,
         opts.max_logic_depth,
@@ -394,15 +503,24 @@ pub(crate) fn analyze_comb_loops_and_depth(
     (loop_issues, depth_issues)
 }
 
+fn slice_loads_for_range<'a>(
+    sorted_loads: &'a [&'a BitLoadEdge],
+    start_line: u32,
+    end_line: u32,
+) -> &'a [&'a BitLoadEdge] {
+    let eff_end = end_line.max(start_line);
+    let lo = sorted_loads.partition_point(|l| l.span.start_line < start_line);
+    let hi = sorted_loads[lo..].partition_point(|l| l.span.start_line <= eff_end) + lo;
+    &sorted_loads[lo..hi]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_bit_edges(
-    adj: &mut BTreeMap<BitKey, BTreeSet<BitKey>>,
-    from_hier: &str,
-    from_net: &str,
+    graph: &mut BitGraph,
+    src_sig: u32,
     from_msb: u32,
     from_lsb: u32,
-    to_hier: &str,
-    to_net: &str,
+    dst_sig: u32,
     to_msb: u32,
     to_lsb: u32,
     max_expand: u32,
@@ -421,78 +539,38 @@ fn add_bit_edges(
     let t_w = t_hi - t_lo + 1;
 
     if f_w > max_expand || t_w > max_expand {
-        let src = BitKey {
-            hier: from_hier.to_string(),
-            net: from_net.to_string(),
-            bit: 0,
-        };
-        let dst = BitKey {
-            hier: to_hier.to_string(),
-            net: to_net.to_string(),
-            bit: 0,
-        };
-        adj.entry(src).or_default().insert(dst);
+        let u = graph.intern_bit(src_sig, 0);
+        let v = graph.intern_bit(dst_sig, 0);
+        graph.add_edge(u, v);
         return;
     }
 
     if f_w == t_w {
         // Bit-lane accurate 1:1 wiring (crucial so `assign v[1] = v[0]` is NOT a false loop!).
         for offset in 0..f_w {
-            let src = BitKey {
-                hier: from_hier.to_string(),
-                net: from_net.to_string(),
-                bit: f_lo + offset,
-            };
-            let dst = BitKey {
-                hier: to_hier.to_string(),
-                net: to_net.to_string(),
-                bit: t_lo + offset,
-            };
-            adj.entry(src).or_default().insert(dst);
+            let u = graph.intern_bit(src_sig, f_lo + offset);
+            let v = graph.intern_bit(dst_sig, t_lo + offset);
+            graph.add_edge(u, v);
         }
     } else if f_w == 1 {
-        let src = BitKey {
-            hier: from_hier.to_string(),
-            net: from_net.to_string(),
-            bit: f_lo,
-        };
+        let u = graph.intern_bit(src_sig, f_lo);
         for tb in t_lo..=t_hi {
-            adj.entry(src.clone()).or_default().insert(BitKey {
-                hier: to_hier.to_string(),
-                net: to_net.to_string(),
-                bit: tb,
-            });
+            let v = graph.intern_bit(dst_sig, tb);
+            graph.add_edge(u, v);
         }
     } else if t_w == 1 {
-        let dst = BitKey {
-            hier: to_hier.to_string(),
-            net: to_net.to_string(),
-            bit: t_lo,
-        };
+        let v = graph.intern_bit(dst_sig, t_lo);
         for fb in f_lo..=f_hi {
-            adj.entry(BitKey {
-                hier: from_hier.to_string(),
-                net: from_net.to_string(),
-                bit: fb,
-            })
-            .or_default()
-            .insert(dst.clone());
+            let u = graph.intern_bit(src_sig, fb);
+            graph.add_edge(u, v);
         }
     } else {
-        // Different non-unit widths: align overlapping lower bits and link MSB carry conservatively.
+        // Different non-unit widths: align overlapping lower bits.
         let common = f_w.min(t_w);
         for offset in 0..common {
-            adj.entry(BitKey {
-                hier: from_hier.to_string(),
-                net: from_net.to_string(),
-                bit: f_lo + offset,
-            })
-            .or_default()
-            .insert(BitKey {
-                hier: to_hier.to_string(),
-                net: to_net.to_string(),
-                bit: t_lo + offset,
-            });
+            let u = graph.intern_bit(src_sig, f_lo + offset);
+            let v = graph.intern_bit(dst_sig, t_lo + offset);
+            graph.add_edge(u, v);
         }
     }
 }
@@ -644,45 +722,16 @@ fn parse_simple_slice(expr: &str, sig: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Iterative Tarjan's Strongly Connected Components algorithm (stack-safe on deep netlists).
-fn tarjan_scc(adj: &BTreeMap<BitKey, BTreeSet<BitKey>>) -> Vec<Vec<BitKey>> {
-    // Assign compact integer IDs to all vertices.
-    let mut nodes: Vec<BitKey> = Vec::new();
-    let mut id_map: HashMap<BitKey, usize> = HashMap::new();
-    let mut intern = |k: &BitKey| -> usize {
-        if let Some(&id) = id_map.get(k) {
-            id
-        } else {
-            let id = nodes.len();
-            nodes.push(k.clone());
-            id_map.insert(k.clone(), id);
-            id
-        }
-    };
-
-    for (u, nbrs) in adj {
-        intern(u);
-        for v in nbrs {
-            intern(v);
-        }
-    }
-
-    let n = nodes.len();
-    let mut g: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (u, nbrs) in adj {
-        let uid = id_map[u];
-        for v in nbrs {
-            g[uid].push(id_map[v]);
-        }
-    }
-
+/// Iterative Tarjan's Strongly Connected Components algorithm over compact `u32` vertices.
+fn tarjan_scc(graph: &BitGraph) -> Vec<Vec<u32>> {
+    let n = graph.len();
     let mut index_counter: usize = 0;
     let mut index: Vec<usize> = vec![usize::MAX; n];
     let mut lowlink: Vec<usize> = vec![0; n];
     let mut on_stack: Vec<bool> = vec![false; n];
-    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut tarjan_stack: Vec<u32> = Vec::new();
     let mut call_stack: Vec<(usize, usize)> = Vec::new();
-    let mut sccs: Vec<Vec<BitKey>> = Vec::new();
+    let mut sccs: Vec<Vec<u32>> = Vec::new();
 
     for start in 0..n {
         if index[start] != usize::MAX {
@@ -691,20 +740,20 @@ fn tarjan_scc(adj: &BTreeMap<BitKey, BTreeSet<BitKey>>) -> Vec<Vec<BitKey>> {
         index[start] = index_counter;
         lowlink[start] = index_counter;
         index_counter += 1;
-        tarjan_stack.push(start);
+        tarjan_stack.push(start as u32);
         on_stack[start] = true;
         call_stack.push((start, 0));
 
         while let Some((v, next_i)) = call_stack.last_mut() {
             let v_val = *v;
-            if *next_i < g[v_val].len() {
-                let w = g[v_val][*next_i];
+            if *next_i < graph.adj[v_val].len() {
+                let w = graph.adj[v_val][*next_i] as usize;
                 *next_i += 1;
                 if index[w] == usize::MAX {
                     index[w] = index_counter;
                     lowlink[w] = index_counter;
                     index_counter += 1;
-                    tarjan_stack.push(w);
+                    tarjan_stack.push(w as u32);
                     on_stack[w] = true;
                     call_stack.push((w, 0));
                 } else if on_stack[w] {
@@ -718,9 +767,9 @@ fn tarjan_scc(adj: &BTreeMap<BitKey, BTreeSet<BitKey>>) -> Vec<Vec<BitKey>> {
                 if lowlink[v_val] == index[v_val] {
                     let mut comp = Vec::new();
                     while let Some(w) = tarjan_stack.pop() {
-                        on_stack[w] = false;
-                        comp.push(nodes[w].clone());
-                        if w == v_val {
+                        on_stack[w as usize] = false;
+                        comp.push(w);
+                        if w as usize == v_val {
                             break;
                         }
                     }
@@ -734,8 +783,8 @@ fn tarjan_scc(adj: &BTreeMap<BitKey, BTreeSet<BitKey>>) -> Vec<Vec<BitKey>> {
 }
 
 fn compute_logic_depth(
-    adj: &BTreeMap<BitKey, BTreeSet<BitKey>>,
-    loop_nodes: &HashSet<BitKey>,
+    graph: &BitGraph,
+    is_loop_vid: &[bool],
     hier_to_module: &HashMap<String, String>,
     bit_spans: &HashMap<(String, String), SourceSpan>,
     budget: u32,
@@ -744,66 +793,57 @@ fn compute_logic_depth(
         return Vec::new();
     }
 
-    // Build reverse adjacency over non-loop edges to compute longest path ending at each node.
-    let mut rev: HashMap<&BitKey, Vec<&BitKey>> = HashMap::new();
-    let mut all_nodes: BTreeSet<&BitKey> = BTreeSet::new();
-    for (u, nbrs) in adj {
-        if loop_nodes.contains(u) {
+    let n = graph.len();
+    let mut indeg: Vec<u32> = vec![0; n];
+    for (u, nbrs) in graph.adj.iter().enumerate() {
+        if is_loop_vid[u] {
             continue;
         }
-        all_nodes.insert(u);
-        for v in nbrs {
-            if loop_nodes.contains(v) || u == v {
+        for &v_u32 in nbrs {
+            let v = v_u32 as usize;
+            if is_loop_vid[v] || u == v {
                 continue;
             }
-            all_nodes.insert(v);
-            rev.entry(v).or_default().push(u);
+            indeg[v] = indeg[v].saturating_add(1);
         }
     }
 
-    // Iterative topological longest-path (Kahn's order over DAG vertices).
-    let mut indeg: HashMap<&BitKey, usize> = HashMap::new();
-    for &u in &all_nodes {
-        indeg.insert(u, rev.get(u).map_or(0, Vec::len));
+    let mut queue: Vec<usize> = Vec::new();
+    for (u, &d) in indeg.iter().enumerate() {
+        if !is_loop_vid[u] && d == 0 {
+            queue.push(u);
+        }
     }
-    let mut queue: Vec<&BitKey> = indeg
-        .iter()
-        .filter(|&(_, &d)| d == 0)
-        .map(|(&k, _)| k)
-        .collect();
-    let mut depth: HashMap<&BitKey, u32> = HashMap::new();
+    let mut depth: Vec<u32> = vec![0; n];
 
     let mut head = 0usize;
     while head < queue.len() {
         let u = queue[head];
         head += 1;
-        let du = depth.get(u).copied().unwrap_or(0);
-        if let Some(nbrs) = adj.get(u) {
-            for v in nbrs {
-                if loop_nodes.contains(v) || u == v {
-                    continue;
-                }
-                let cand = du.saturating_add(1);
-                let entry = depth.entry(v).or_insert(0);
-                if cand > *entry {
-                    *entry = cand;
-                }
-                if let Some(d) = indeg.get_mut(v) {
-                    *d = d.saturating_sub(1);
-                    if *d == 0 {
-                        queue.push(v);
-                    }
-                }
+        let du = depth[u];
+        for &v_u32 in &graph.adj[u] {
+            let v = v_u32 as usize;
+            if is_loop_vid[v] || u == v {
+                continue;
+            }
+            let cand = du.saturating_add(1);
+            if cand > depth[v] {
+                depth[v] = cand;
+            }
+            indeg[v] = indeg[v].saturating_sub(1);
+            if indeg[v] == 0 {
+                queue.push(v);
             }
         }
     }
 
     // Collapse per `(hier, net)` keeping maximum depth.
     let mut max_per_net: BTreeMap<(String, String), u32> = BTreeMap::new();
-    for (node, d) in depth {
+    for (vid, &d) in depth.iter().enumerate() {
         if d > budget {
+            let (h, net, _) = graph.node_sig(vid as u32);
             let entry = max_per_net
-                .entry((node.hier.clone(), node.net.clone()))
+                .entry((h.to_string(), net.to_string()))
                 .or_insert(0);
             if d > *entry {
                 *entry = d;
