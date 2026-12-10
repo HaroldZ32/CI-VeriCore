@@ -128,25 +128,24 @@ pub(crate) fn analyze_comb_loops_and_depth(
             list.sort_by_key(|l| l.span.start_line);
         }
 
-        // Track earliest non-self-referencing procedural initialization line per `(consumer, target)`
+        // Track earliest non-self-referencing procedural initialization line per `(block_hier, target)`
         // so blocking `for`-loop accumulators (`acc = 0; for (...) acc = acc | x[j];`) in
         // `always @(*)` do not trigger false 1-node combinational feedback loops.
         let mut proc_inits: HashMap<(&str, &str), u32> = HashMap::new();
         for drv in &ir.drivers {
-            if drv.is_sequential || drv.driver_hier.ends_with(".assign") {
+            let base_hier = drv
+                .driver_hier
+                .split('@')
+                .next()
+                .unwrap_or(&drv.driver_hier);
+            if drv.is_sequential || base_hier.ends_with(".assign") {
                 continue;
             }
-            let stmt_loads = slice_loads_for_range(
-                loads_by_consumer
-                    .get(drv.driver_hier.as_str())
-                    .map_or(&[], Vec::as_slice),
-                drv.span.start_line,
-                drv.span.end_line,
-            );
+            let stmt_loads = loads_for_driver(&loads_by_consumer, drv);
             let reads_self = stmt_loads.iter().any(|l| l.source_net == drv.target_net);
             if !reads_self {
                 let entry = proc_inits
-                    .entry((drv.driver_hier.as_str(), drv.target_net.as_str()))
+                    .entry((base_hier, drv.target_net.as_str()))
                     .or_insert(drv.span.start_line);
                 if drv.span.start_line < *entry {
                     *entry = drv.span.start_line;
@@ -200,18 +199,17 @@ pub(crate) fn analyze_comb_loops_and_depth(
             let pruned_idents =
                 pruned_rhs_idents_from_case_analysis(line_text, &inst.hier, constraints);
 
-            let stmt_loads = slice_loads_for_range(
-                loads_by_consumer
-                    .get(drv.driver_hier.as_str())
-                    .map_or(&[], Vec::as_slice),
-                drv.span.start_line,
-                drv.span.end_line,
-            );
+            let stmt_loads = loads_for_driver(&loads_by_consumer, drv);
 
-            let is_procedural = !drv.driver_hier.ends_with(".assign");
+            let base_hier = drv
+                .driver_hier
+                .split('@')
+                .next()
+                .unwrap_or(&drv.driver_hier);
+            let is_procedural = !base_hier.ends_with(".assign");
             let has_prior_proc_init = is_procedural
                 && proc_inits
-                    .get(&(drv.driver_hier.as_str(), drv.target_net.as_str()))
+                    .get(&(base_hier, drv.target_net.as_str()))
                     .is_some_and(|&init_line| init_line < drv.span.start_line);
 
             let dst_sig = if !drv.is_sequential {
@@ -501,6 +499,21 @@ pub(crate) fn analyze_comb_loops_and_depth(
     );
 
     (loop_issues, depth_issues)
+}
+
+fn loads_for_driver<'a>(
+    loads_by_consumer: &'a HashMap<&'a str, Vec<&'a BitLoadEdge>>,
+    drv: &vericore_ir::BitDriverEdge,
+) -> &'a [&'a BitLoadEdge] {
+    let all = loads_by_consumer
+        .get(drv.driver_hier.as_str())
+        .map_or(&[][..], Vec::as_slice);
+    // Unique `@<seq>` statement IDs emitted by Slang bridge map 1:1 to exact statement RHS loads
+    // (avoiding quadratic cross-products across unrolled `generate for` loops sharing one line).
+    if drv.driver_hier.contains('@') {
+        return all;
+    }
+    slice_loads_for_range(all, drv.span.start_line, drv.span.end_line)
 }
 
 fn slice_loads_for_range<'a>(

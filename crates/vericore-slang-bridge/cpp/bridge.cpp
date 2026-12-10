@@ -168,13 +168,17 @@ FfiSourceSpan makeSpan(const slang::SourceManager& sm, slang::SourceLocation loc
 
 FfiSourceSpan makeRangeSpan(const slang::SourceManager& sm, slang::SourceRange range,
                             std::string_view fallbackFile = "") {
+    if (!range.start().valid()) {
+        return makeSpan(sm, range.end(), fallbackFile);
+    }
     FfiSourceSpan startSpan = makeSpan(sm, range.start(), fallbackFile);
     if (!range.end().valid()) {
         return startSpan;
     }
     FfiSourceSpan endSpan = makeSpan(sm, range.end(), fallbackFile);
-    if (endSpan.end_line > startSpan.start_line ||
-        (endSpan.end_line == startSpan.start_line && endSpan.end_col >= startSpan.start_col)) {
+    if (endSpan.file == startSpan.file &&
+        (endSpan.end_line > startSpan.start_line ||
+         (endSpan.end_line == startSpan.start_line && endSpan.end_col >= startSpan.start_col))) {
         startSpan.end_line = endSpan.end_line;
         startSpan.end_col = endSpan.end_col;
     }
@@ -1243,7 +1247,8 @@ class TopModuleExtractor final
             return;
         }
         const auto& assign = expr.as<slang::ast::AssignmentExpression>();
-        const std::string hier = std::string(moduleName_) + ".assign";
+        const std::string hier =
+            std::string(moduleName_) + ".assign@" + std::to_string(++assignSeq_);
         processAssignment(assign, hier, false);
     }
 
@@ -1252,7 +1257,8 @@ class TopModuleExtractor final
                            proc.procedureKind == slang::ast::ProceduralBlockKind::Always;
         const std::string procHier =
             std::string(moduleName_) + "." +
-            std::string(slang::ast::SemanticFacts::getProcedureKindStr(proc.procedureKind));
+            std::string(slang::ast::SemanticFacts::getProcedureKindStr(proc.procedureKind)) + "#" +
+            std::to_string(++blockSeq_);
 
         const bool prevSeq = currentSequential_;
         const std::string prevHier = currentProcHier_;
@@ -1273,8 +1279,9 @@ class TopModuleExtractor final
         if (assign.bad()) {
             return;
         }
-        const std::string& hier =
+        const std::string base =
             currentProcHier_.empty() ? std::string(moduleName_) : currentProcHier_;
+        const std::string hier = base + "@" + std::to_string(++assignSeq_);
         processAssignment(assign, hier, currentSequential_);
     }
 
@@ -1460,7 +1467,8 @@ class TopModuleExtractor final
     void processNetInitializer(const slang::ast::NetSymbol& net, uint32_t width,
                                const slang::ast::Expression& init) {
         const std::string targetName(net.name);
-        const std::string hier = std::string(moduleName_) + ".assign";
+        const std::string hier =
+            std::string(moduleName_) + ".assign@" + std::to_string(++assignSeq_);
         const auto span = makeRangeSpan(*sm_, init.sourceRange, targetFile_);
         const uint32_t outMsb = width > 0 ? width - 1 : 0;
         const uint32_t outLsb = 0;
@@ -1668,6 +1676,8 @@ class TopModuleExtractor final
     int conditionalDepth_ = 0;
     bool currentSequential_ = false;
     std::string currentProcHier_;
+    uint64_t blockSeq_ = 0;
+    uint64_t assignSeq_ = 0;
 };
 
 uint64_t computeParamHash(const rust::Vec<FfiKeyValue>& overrides) {

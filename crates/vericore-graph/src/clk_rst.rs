@@ -213,8 +213,15 @@ pub(crate) fn analyze_clock_reset_hygiene(
             }
         }
 
+        let mut loads_by_consumer: HashMap<&str, Vec<&vericore_ir::BitLoadEdge>> = HashMap::new();
         let mut loads_by_line: HashMap<u32, Vec<&vericore_ir::BitLoadEdge>> = HashMap::new();
         for load in &ir.loads {
+            if load.consumer.contains('@') {
+                loads_by_consumer
+                    .entry(load.consumer.as_str())
+                    .or_default()
+                    .push(load);
+            }
             loads_by_line
                 .entry(load.span.start_line)
                 .or_default()
@@ -245,10 +252,17 @@ pub(crate) fn analyze_clock_reset_hygiene(
                 .get(drv.span.start_line.saturating_sub(1) as usize)
                 .copied()
                 .unwrap_or("");
-            let line_loads = loads_by_line
-                .get(&drv.span.start_line)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let line_loads = if drv.driver_hier.contains('@') {
+                loads_by_consumer
+                    .get(drv.driver_hier.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                loads_by_line
+                    .get(&drv.span.start_line)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
 
             let is_declared_clk = constraints.is_some_and(|c| {
                 c.is_declared_clock(&format!("{}.{}", inst.hier, drv.target_net))

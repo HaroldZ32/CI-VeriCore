@@ -514,3 +514,41 @@ endmodule
         g.issues.comb_loops
     );
 }
+
+#[test]
+fn wide_generate_for_binary_tree_stays_linear_and_fast() {
+    use std::time::Instant;
+
+    let sv = r#"
+module wide_tree (
+    input  logic [2:0] in_v [511:0],
+    output logic [2:0] out_v
+);
+    logic [2:0] lvl1 [255:0];
+    logic [2:0] lvl2 [127:0];
+    genvar i;
+    generate
+        for (i = 0; i < 256; i = i + 1) begin : g_l1
+            assign lvl1[i] = (in_v[2*i] > in_v[2*i+1]) ? in_v[2*i] : in_v[2*i+1];
+        end
+        for (i = 0; i < 128; i = i + 1) begin : g_l2
+            assign lvl2[i] = (lvl1[2*i] > lvl1[2*i+1]) ? lvl1[2*i] : lvl1[2*i+1];
+        end
+    endgenerate
+    assign out_v = lvl2[0];
+endmodule
+"#;
+    let t0 = Instant::now();
+    let g = build_graph_from_modules(&[("wide_tree", sv)], None, None, &["wide_tree".to_string()]);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        g.edges.len() < 4000,
+        "expected linear graph edge count (<4000), got {} (quadratic cross-product regression?)",
+        g.edges.len()
+    );
+    assert!(
+        elapsed_ms < 500.0,
+        "wide generate-for tree took {elapsed_ms:.1} ms (expected <500ms)"
+    );
+    assert!(g.issues.comb_loops.is_empty());
+}
