@@ -118,7 +118,7 @@ fn multi_hierarchy_soc_smoke_with_liberty_sgdc_case_analysis_and_blackbox() {
             .as_array()
             .unwrap()
             .len(),
-        60
+        68
     );
     assert!(
         fs::read_to_string(&md_out)

@@ -360,6 +360,7 @@ dependencies = [
  "serde",
  "serde_json",
  "vericore-db",
+ "vericore-formal",
  "vericore-graph",
  "vericore-ir",
  "vericore-libdb",
@@ -387,6 +388,16 @@ dependencies = [
 [[package]]
 name = "vericore-formal"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vericore-graph",
+ "vericore-ir",
+ "vericore-rules",
+ "vericore-sgdc",
+ "vericore-slang-bridge",
+]
 
 [[package]]
 name = "vericore-graph"
@@ -451,6 +462,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "vericore-db",
+ "vericore-formal",
  "vericore-graph",
  "vericore-ir",
  "vericore-libdb",

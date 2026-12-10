@@ -1288,7 +1288,7 @@ endmodule
     assert_ne!(fp_a.span.start_line, fp_b.span.start_line);
     assert_eq!(fp_a.ast_fingerprint, fp_b.ast_fingerprint);
 
-    // 3. Sanity-check catalog has exactly 60 unique rules (40 M1 L1/L2 + 20 M2 L2/L3).
+    // 3. Sanity-check catalog has exactly 68 unique rules (40 M1 L1/L2 + 20 M2 L2/L3 + 8 M3 L4).
     let ids: HashSet<&str> = ALL_RULES.iter().map(|r| r.id).collect();
-    assert_eq!(ids.len(), 60);
+    assert_eq!(ids.len(), 68);
 }

@@ -1348,6 +1348,9 @@ class TopModuleExtractor final
             visitDefault(var);
             return;
         }
+        if (subroutineDepth_ > 0) {
+            return;
+        }
         const auto ti = extractTypeInfo(var.getType());
 
         const auto span = makeSpan(*sm_, var.location, targetFile_);
@@ -1392,7 +1395,9 @@ class TopModuleExtractor final
             recordSymbol(sub.name, kind, sub.getReturnType().toString(), 0,
                          makeSpan(*sm_, sub.location, targetFile_));
         }
+        ++subroutineDepth_;
         visitDefault(sub);
+        --subroutineDepth_;
     }
 
     void handle(const slang::ast::WildcardImportSymbol& imp) {
@@ -1433,6 +1438,10 @@ class TopModuleExtractor final
     }
 
     void handle(const slang::ast::ProceduralBlockSymbol& proc) {
+        if (proc.procedureKind == slang::ast::ProceduralBlockKind::Initial ||
+            proc.procedureKind == slang::ast::ProceduralBlockKind::Final) {
+            return;
+        }
         const bool isSeq = isSequentialProcedure(proc);
         const std::string procHier =
             std::string(moduleName_) + "." +
@@ -1455,7 +1464,7 @@ class TopModuleExtractor final
     }
 
     void handle(const slang::ast::AssignmentExpression& assign) {
-        if (assign.bad()) {
+        if (assign.bad() || subroutineDepth_ > 0) {
             return;
         }
         const std::string base =
@@ -1969,6 +1978,7 @@ class TopModuleExtractor final
     std::unordered_map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> nonConstDrivers_;
     int conditionalDepth_ = 0;
     int loopDepth_ = 0;
+    int subroutineDepth_ = 0;
     bool currentSequential_ = false;
     std::string currentProcHier_;
     uint64_t blockSeq_ = 0;

@@ -107,6 +107,8 @@ pub struct PolicyConfig {
     pub enable_l2: bool,
     #[serde(default = "default_true")]
     pub enable_l3: bool,
+    #[serde(default = "default_true")]
+    pub enable_l4: bool,
     #[serde(default = "default_max_logic_depth")]
     pub max_logic_depth: u32,
     #[serde(default)]
@@ -125,6 +127,7 @@ impl Default for PolicyConfig {
             enable_l1: true,
             enable_l2: true,
             enable_l3: true,
+            enable_l4: true,
             max_logic_depth: default_max_logic_depth(),
             allow_unresolved_blackbox: false,
             blackboxes: Vec::new(),
@@ -164,6 +167,7 @@ impl PolicyConfig {
             RuleTier::L1 => self.enable_l1,
             RuleTier::L2 => self.enable_l2,
             RuleTier::L3 => self.enable_l3,
+            RuleTier::L4 => self.enable_l4,
         }
     }
 

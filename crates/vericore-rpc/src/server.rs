@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use vericore_db::{DbConfig, EditTier, VeriCoreDb, parse_filelist};
+use vericore_formal::{
+    FormalConfig, FormalJobManager, FormalModuleRequest, StaticFindingCandidate,
+    discover_formal_toolchain,
+};
 use vericore_graph::{DesignGraph, GraphBuildOptions};
 use vericore_ir::{DiagSeverity, SourceSpan, SymbolKind};
 use vericore_libdb::LibDb;
@@ -43,6 +47,8 @@ pub struct ServerConfig {
     pub policy_path: Option<PathBuf>,
     pub waiver_path: Option<PathBuf>,
     pub formatter: FormatterConfig,
+    pub formal: FormalConfig,
+    pub formal_on_save: bool,
 }
 
 /// Stateful single-project LSP 3.17 + `vericore/*` server sharing one hot [`VeriCoreDb`].
@@ -63,6 +69,7 @@ pub struct VeriCoreServer {
     evaluated_findings: Vec<EvaluatedFinding>,
     finding_file_keys: Vec<String>,
     last_audit: WaiverAuditReport,
+    formal_jobs: FormalJobManager,
     revision: u64,
     shutdown_requested: bool,
 }
@@ -121,6 +128,7 @@ impl VeriCoreServer {
                 usages: Vec::new(),
                 stale_waivers: Vec::new(),
             },
+            formal_jobs: FormalJobManager::default(),
             revision: 0,
             shutdown_requested: false,
         }
@@ -148,7 +156,8 @@ impl VeriCoreServer {
                     && let Some(p) = uri_to_path(root_uri)
                 {
                     self.config.root_dir = Some(p.clone());
-                    self.config.formatter.workspace_root = Some(p);
+                    self.config.formatter.workspace_root = Some(p.clone());
+                    self.config.formal.workspace_root = Some(p);
                 }
                 let result = json!({
                     "capabilities": {
@@ -180,6 +189,7 @@ impl VeriCoreServer {
                                 "vericore/analysis/getDiagnostics",
                                 "vericore/analysis/getRootCauseClusters",
                                 "vericore/analysis/getConeOfInfluence",
+                                "vericore/analysis/runFormal",
                                 "vericore/analysis/exportSarif",
                                 "vericore/waiver/list",
                                 "vericore/waiver/add",
@@ -280,6 +290,7 @@ impl VeriCoreServer {
             "vericore/analysis/getConeOfInfluence" => {
                 (reply_opt(id, self.on_get_cone_of_influence(&params)), false)
             }
+            "vericore/analysis/runFormal" => (reply_opt(id, self.on_run_formal(&params)), false),
             "vericore/analysis/exportSarif" => {
                 (reply_opt(id, self.on_export_sarif(&params)), false)
             }
@@ -420,7 +431,8 @@ impl VeriCoreServer {
         if let Some(root) = params.get("root_dir").and_then(Value::as_str) {
             let p = PathBuf::from(root);
             self.config.root_dir = Some(p.clone());
-            self.config.formatter.workspace_root = Some(p);
+            self.config.formatter.workspace_root = Some(p.clone());
+            self.config.formal.workspace_root = Some(p);
         }
         if let Some(cache) = params.get("cache_dir").and_then(Value::as_str) {
             self.config.cache_dir = Some(PathBuf::from(cache));
@@ -506,6 +518,27 @@ impl VeriCoreServer {
         }
         if let Some(fmt_bin) = params.get("formatter_bin").and_then(Value::as_str) {
             self.config.formatter.explicit_bin = Some(PathBuf::from(fmt_bin));
+        }
+        if let Some(yosys_bin) = params.get("yosys_bin").and_then(Value::as_str) {
+            self.config.formal.explicit_yosys = Some(PathBuf::from(yosys_bin));
+        }
+        if let Some(solver_bin) = params.get("formal_solver_bin").and_then(Value::as_str) {
+            self.config.formal.explicit_solver = Some(PathBuf::from(solver_bin));
+        }
+        if let Some(depth) = params.get("formal_max_depth").and_then(Value::as_u64) {
+            self.config.formal.max_depth = depth as u32;
+        }
+        if let Some(timeout) = params.get("formal_timeout_sec").and_then(Value::as_u64) {
+            self.config.formal.timeout_sec = timeout;
+        }
+        if let Some(mem_mb) = params.get("formal_max_mem_mb").and_then(Value::as_u64) {
+            self.config.formal.max_mem_mb = mem_mb;
+        }
+        if let Some(art_dir) = params.get("formal_artifact_dir").and_then(Value::as_str) {
+            self.config.formal.artifact_dir = Some(PathBuf::from(art_dir));
+        }
+        if let Some(on_save) = params.get("formal_on_save").and_then(Value::as_bool) {
+            self.config.formal_on_save = on_save;
         }
 
         Ok(json!({ "ok": true }))
@@ -667,7 +700,11 @@ impl VeriCoreServer {
             .or_else(|| fs::read_to_string(&path).ok());
         if let Some(src) = text {
             self.open_buffers.insert(path.clone(), src.clone());
-            return self.apply_incremental_buffer(&path, &src, true);
+            let notifs = self.apply_incremental_buffer(&path, &src, true);
+            if self.config.formal_on_save {
+                self.trigger_background_formal_for_file(&path);
+            }
+            return notifs;
         }
         Vec::new()
     }
@@ -1201,13 +1238,7 @@ impl VeriCoreServer {
 
     fn toolchain_status_json(&self) -> Value {
         let fmt_status = discover_formatter(&self.config.formatter);
-        let formal_status = ToolchainStatus {
-            tool: "formal_worker".to_string(),
-            available: false,
-            source: ToolchainSource::Missing,
-            resolved_path: None,
-            note: "Optional Tier-3 formal worker not configured (planned in M3).".to_string(),
-        };
+        let formal_report = discover_formal_toolchain(&self.config.formal);
         let vhdl_status = ToolchainStatus {
             tool: "vhdl_worker".to_string(),
             available: false,
@@ -1216,7 +1247,8 @@ impl VeriCoreServer {
             note: "Optional VHDL subprocess worker not configured (planned in M4).".to_string(),
         };
         json!({
-            "tools": [fmt_status, formal_status, vhdl_status],
+            "tools": [fmt_status, formal_report.worker_summary, vhdl_status],
+            "formal_detail": formal_report,
         })
     }
 
@@ -1325,6 +1357,157 @@ impl VeriCoreServer {
             },
         );
         serde_json::to_value(cone).map_err(|e| (-32000, e.to_string()))
+    }
+
+    fn build_formal_request_for_module(
+        &mut self,
+        mod_name: &str,
+        refute_comb_loops: bool,
+    ) -> Result<FormalModuleRequest, (i32, String)> {
+        let Some(db) = self.db.as_mut() else {
+            return Err((-32000, "workspace index not built yet".to_string()));
+        };
+        let Some(mod_path) = db.dag().module_to_file.get(mod_name).cloned() else {
+            return Err((-32001, format!("unknown module '{mod_name}'")));
+        };
+        let source_text = self
+            .open_buffers
+            .get(&mod_path)
+            .cloned()
+            .or_else(|| db.file_content(&mod_path).map(ToString::to_string))
+            .or_else(|| fs::read_to_string(&mod_path).ok())
+            .ok_or_else(|| {
+                (
+                    -32000,
+                    format!("unable to read source for module '{mod_name}'"),
+                )
+            })?;
+        let module_ir = db.ensure_ir(mod_name).ok().flatten().cloned();
+        let child_stubs = db.child_module_stubs(mod_name);
+        let mut package_sources = Vec::new();
+        for (pkg_name, pkg_path) in db.package_files() {
+            if let Some(txt) = self
+                .open_buffers
+                .get(pkg_path)
+                .cloned()
+                .or_else(|| db.file_content(pkg_path).map(ToString::to_string))
+                .or_else(|| fs::read_to_string(pkg_path).ok())
+            {
+                package_sources.push((pkg_name.clone(), txt));
+            }
+        }
+
+        let mut static_candidates_to_refute = Vec::new();
+        if refute_comb_loops {
+            let prefix = format!("{mod_name}.");
+            for ef in &self.evaluated_findings {
+                if ef.finding.rule_id == "VC-L3-COMB-LOOP"
+                    && (ef.finding.hier_path.as_str() == mod_name
+                        || ef.finding.hier_path.as_str().starts_with(&prefix)
+                        || ef.finding.span.file == mod_path.to_string_lossy())
+                {
+                    static_candidates_to_refute.push(StaticFindingCandidate {
+                        rule_id: ef.finding.rule_id.clone(),
+                        hier_path: ef.finding.hier_path.as_str().to_string(),
+                        signal: ef.finding.signal.clone(),
+                        span: ef.finding.span.clone(),
+                        detail: ef.finding.message.clone(),
+                    });
+                }
+            }
+        }
+
+        Ok(FormalModuleRequest {
+            module_name: mod_name.to_string(),
+            source_file: mod_path.to_string_lossy().into_owned(),
+            source_text,
+            module_ir,
+            child_stubs,
+            package_sources,
+            constraints: self.constraints.clone(),
+            static_candidates_to_refute,
+        })
+    }
+
+    fn trigger_background_formal_for_file(&mut self, path: &Path) {
+        let modules: Vec<String> = if let Some(db) = &self.db {
+            let target = db.resolve_path(path).unwrap_or_else(|| path.to_path_buf());
+            db.dag()
+                .module_to_file
+                .iter()
+                .filter(|(_, p)| **p == target)
+                .map(|(m, _)| m.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for m in modules {
+            if let Ok(req) = self.build_formal_request_for_module(&m, false) {
+                let _ = self.formal_jobs.submit(self.config.formal.clone(), req);
+            }
+        }
+    }
+
+    fn on_run_formal(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        // Mode 1: Query an existing background formal job by `job_id`.
+        if let Some(job_id) = params.get("job_id").and_then(Value::as_str) {
+            let Some(snap) = self.formal_jobs.get(job_id) else {
+                return Err((-32001, format!("unknown formal job_id '{job_id}'")));
+            };
+            return serde_json::to_value(snap).map_err(|e| (-32000, e.to_string()));
+        }
+
+        // Mode 2: List all tracked background formal jobs.
+        if params
+            .get("list_jobs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let jobs = self.formal_jobs.list();
+            return Ok(json!({
+                "total": jobs.len(),
+                "jobs": jobs,
+            }));
+        }
+
+        // Mode 3: Dispatch (async by default, or sync with `wait: true`) a module formal run.
+        let mod_name = params
+            .get("module")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'module' or 'job_id'".to_string()))?;
+
+        let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
+        let refute_comb_loops = params
+            .get("refute_comb_loops")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let mut cfg = self.config.formal.clone();
+        if let Some(depth) = params.get("max_depth").and_then(Value::as_u64) {
+            cfg.max_depth = depth as u32;
+        }
+        if let Some(timeout) = params.get("timeout_sec").and_then(Value::as_u64) {
+            cfg.timeout_sec = timeout;
+        }
+        if let Some(mem) = params.get("max_mem_mb").and_then(Value::as_u64) {
+            cfg.max_mem_mb = mem;
+        }
+        if let Some(dir) = params.get("artifact_dir").and_then(Value::as_str) {
+            cfg.artifact_dir = Some(PathBuf::from(dir));
+        }
+        if cfg.artifact_dir.is_none()
+            && let Some(cache) = &self.config.cache_dir
+        {
+            cfg.artifact_dir = Some(cache.join("formal_vcd"));
+        }
+
+        let req = self.build_formal_request_for_module(mod_name, refute_comb_loops)?;
+        let snap = if wait {
+            self.formal_jobs.run_sync(cfg, req)
+        } else {
+            self.formal_jobs.submit(cfg, req)
+        };
+        serde_json::to_value(snap).map_err(|e| (-32000, e.to_string()))
     }
 
     fn on_get_diagnostics(&self, params: &Value) -> Result<Value, (i32, String)> {

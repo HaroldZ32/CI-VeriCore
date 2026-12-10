@@ -21,6 +21,7 @@ pub(crate) fn parse_lib_str(source_name: &str, content: &str) -> Result<LibLibra
         cells: BTreeMap::new(),
     };
     let mut found_library = false;
+    let mut top_bus_types: BTreeMap<String, BusTypeDef> = BTreeMap::new();
 
     while let Some(tok) = lex.next_token() {
         let Token::Ident(kw) = tok else {
@@ -36,6 +37,32 @@ pub(crate) fn parse_lib_str(source_name: &str, content: &str) -> Result<LibLibra
                 }
                 parse_library_body(&mut lex, &lib_name, &mut library);
             }
+        } else if kw.eq_ignore_ascii_case("type") {
+            let args = consume_group_args(&mut lex);
+            if expect_lbrace(&mut lex)
+                && let Some(type_name) = args.first()
+            {
+                let def = parse_bus_type_body(&mut lex);
+                top_bus_types.insert(type_name.clone(), def);
+            }
+        } else if kw.eq_ignore_ascii_case("cell") {
+            // Standalone per-cell `.lib` fragment (e.g., Google GF180MCU `cells/*/*.lib`).
+            let args = consume_group_args(&mut lex);
+            if expect_lbrace(&mut lex) {
+                found_library = true;
+                if library.name.is_empty() {
+                    library.name = std::path::Path::new(source_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(source_name)
+                        .to_string();
+                }
+                let cell_name = args.first().cloned().unwrap_or_default();
+                let cell = parse_cell_body(&mut lex, &cell_name, &library.name, &top_bus_types);
+                if !cell.name.is_empty() {
+                    library.cells.insert(cell.name.clone(), cell);
+                }
+            }
         } else {
             skip_statement_or_group(&mut lex);
         }
@@ -44,7 +71,7 @@ pub(crate) fn parse_lib_str(source_name: &str, content: &str) -> Result<LibLibra
     if !found_library {
         return Err(LibError::Parse {
             source_name: source_name.to_string(),
-            message: "no 'library (...)' group found".to_string(),
+            message: "no 'library (...)' or top-level 'cell (...)' group found".to_string(),
         });
     }
 

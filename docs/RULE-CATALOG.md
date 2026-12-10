@@ -1,4 +1,4 @@
-# CI-VeriCore 内置规则目录（60 条 L1 / L2 / L3 核心规则）
+# CI-VeriCore 内置规则目录（68 条 L1 / L2 / L3 / L4 核心规则）
 
 本目录与 `./target/release/vericore-cli rule-list --format markdown` 输出完全一致。所有规则均支持在 `.vericore.toml` 中按 `Rule ID` 单独启停或覆写严重度，并可通过 `ref_tags` 自动参与 `vericore-cli baseline-diff` 差分映射。
 
@@ -9,10 +9,11 @@
 - **L1（Fast Syntax & Style，10 条）**：单文件词法/语法/可综合风格检查，Tier 0 击键即刻响应（< 20 ms）。
 - **L2（Semantic, DFA & X-Prop，35 条）**：单模块沙盒展开 + Slang 前端/数据流分析 + 过程块与 X 态传播一致性检查，Tier 1 毫秒级增量更新。
 - **L3（Cross-Hierarchy Graph, `.libdb` & Clock/Reset，15 条）**：跨模块位级连通图、Liberty `.lib` 单元属性与 SGDC 约束驱动的深度网表与时钟复位结构检查。
+- **L4（Tier-3 Auto-Formal Functional Lint，8 条）**：进程隔离、资源熔断的异步模块级自动形式化功能验证（`lint_functional_rtl` 核心子集：动态数组/总线越界、动态除零/算术溢出、`unique`/`priority`/`full_case`/`parallel_case`、三态总线竞争、不可达死分支、FSM 不可达与死锁状态，并支持输出 Surfer/GTKWave 可加载的 VCD 反例波形）。
 
 ---
 
-## 全部 60 条规则完整列表
+## 全部 68 条规则完整列表
 
 | Rule ID | Tier | Default Severity | Quick Fix | Reference Tags | Description |
 | :--- | :---: | :---: | :---: | :--- | :--- |
@@ -76,3 +77,11 @@
 | `VC-L2-TWO-STATE-PORT` | L2 | Info | No | TwoStatePort, XOptimism | Module boundary port uses a 2-state type (bit/int/byte) that silently swallows X/Z values. |
 | `VC-L2-X-COMPARISON` | L2 | Warning | No | W467, XComparison | Logical equality ('==' / '!=') against an explicit 'x'/'z' literal always evaluates to X. |
 | `VC-L2-SENSITIVITY-LIST` | L2 | Warning | No | W122, W456 | Explicit combinational sensitivity list 'always @(...)' omits a signal read in the block body. |
+| `VC-L4-DYNAMIC-OOB` | L4 | Error | No | ArrayIndex, W263, FormalOOB | Bounded formal check found a reachable out-of-bounds dynamic array or vector index. |
+| `VC-L4-DIV-BY-ZERO` | L4 | Error | No | DivByZero, FormalDivByZero | Bounded formal check found a reachable dynamic division or modulo by zero. |
+| `VC-L4-ARITH-OVERFLOW` | L4 | Warning | No | ArithOverflow, W164a, FormalOverflow | Bounded formal check found a reachable arithmetic overflow truncating the result. |
+| `VC-L4-CASE-FULL-PARALLEL` | L4 | Error | No | W71, W336, FullCase, ParallelCase | Formal verification falsified unique/priority/full_case/parallel_case coverage or mutual exclusion. |
+| `VC-L4-TRISTATE-CONTENTION` | L4 | Error | No | BusContention, W415, TriState | Formal check found multiple tri-state bus drivers enabled simultaneously causing contention. |
+| `VC-L4-DEAD-BRANCH` | L4 | Warning | No | DeadCode, W528, UnreachableBranch | Bounded formal reachability proved conditional branch is unreachable dead code. |
+| `VC-L4-FSM-UNREACHABLE` | L4 | Warning | No | FSMUnreachable, STARC05-2.11.3.1 | FSM state is unreachable from reset state under formal reachability analysis. |
+| `VC-L4-FSM-DEADLOCK` | L4 | Error | No | FSMDeadlock, STARC05-2.11.3.2 | FSM state has no reachable exit transition and forms a deadlock/trap state. |
