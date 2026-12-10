@@ -2908,6 +2908,8 @@ fn compute_direct_comb_feedthroughs(
     drivers: &[BitDriverEdge],
     loads: &[BitLoadEdge],
 ) -> Vec<BitFeedthrough> {
+    const MAX_FT_BITS: u32 = 64;
+
     let mut loads_by_consumer: HashMap<&str, Vec<&BitLoadEdge>> = HashMap::new();
     for l in loads {
         loads_by_consumer
@@ -2915,7 +2917,11 @@ fn compute_direct_comb_feedthroughs(
             .or_default()
             .push(l);
     }
-    let mut comb_adj: HashMap<String, BTreeSet<String>> = HashMap::new();
+
+    // Build bit-level combinational adjacency `(net_lower, bit) -> BTreeSet<(net_lower, bit)>`
+    // so bit permutations (`y(0) <= a(1); y(1) <= a(0);`) and disjoint slices preserve exact
+    // bit-to-bit dependencies instead of collapsing into false lane-wise full-port feedthroughs.
+    let mut bit_adj: HashMap<(String, u32), BTreeSet<(String, u32)>> = HashMap::new();
     for drv in drivers {
         if drv.is_sequential {
             continue;
@@ -2924,12 +2930,65 @@ fn compute_direct_comb_feedthroughs(
             .driver_hier
             .strip_suffix("!init")
             .unwrap_or(&drv.driver_hier);
-        if let Some(ls) = loads_by_consumer.get(clean) {
-            let dst_l = drv.target_net.to_ascii_lowercase();
-            for l in ls {
-                let src_l = l.source_net.to_ascii_lowercase();
-                if src_l != dst_l {
-                    comb_adj.entry(src_l).or_default().insert(dst_l.clone());
+        let Some(ls) = loads_by_consumer.get(clean) else {
+            continue;
+        };
+        let dst_l = drv.target_net.to_ascii_lowercase();
+        let (d_lo, d_hi) = (
+            drv.lsb.min(drv.msb),
+            drv.lsb
+                .max(drv.msb)
+                .min(drv.lsb.min(drv.msb) + MAX_FT_BITS - 1),
+        );
+        let d_w = d_hi - d_lo + 1;
+
+        for l in ls {
+            let src_l = l.source_net.to_ascii_lowercase();
+            let (s_lo, s_hi) = (
+                l.lsb.min(l.msb),
+                l.lsb.max(l.msb).min(l.lsb.min(l.msb) + MAX_FT_BITS - 1),
+            );
+            let s_w = s_hi - s_lo + 1;
+
+            if s_w == d_w {
+                for k in 0..s_w {
+                    let sb = s_lo + k;
+                    let db = d_lo + k;
+                    if src_l != dst_l || sb != db {
+                        bit_adj
+                            .entry((src_l.clone(), sb))
+                            .or_default()
+                            .insert((dst_l.clone(), db));
+                    }
+                }
+            } else if s_w == 1 {
+                for db in d_lo..=d_hi {
+                    if src_l != dst_l || s_lo != db {
+                        bit_adj
+                            .entry((src_l.clone(), s_lo))
+                            .or_default()
+                            .insert((dst_l.clone(), db));
+                    }
+                }
+            } else if d_w == 1 {
+                for sb in s_lo..=s_hi {
+                    if src_l != dst_l || sb != d_lo {
+                        bit_adj
+                            .entry((src_l.clone(), sb))
+                            .or_default()
+                            .insert((dst_l.clone(), d_lo));
+                    }
+                }
+            } else {
+                for sb in s_lo..=s_hi {
+                    for db in d_lo..=d_hi {
+                        if src_l != dst_l || sb != db {
+                            bit_adj
+                                .entry((src_l.clone(), sb))
+                                .or_default()
+                                .insert((dst_l.clone(), db));
+                        }
+                    }
                 }
             }
         }
@@ -2941,41 +3000,161 @@ fn compute_direct_comb_feedthroughs(
         .map(|p| (p.name.to_ascii_lowercase(), p))
         .collect();
 
-    let mut out = Vec::new();
+    // Reachability per `(in_port, out_port)` -> list of `(b_in, b_out)` pairs.
+    let mut pairs_by_ports: BTreeMap<(String, String), BTreeSet<(u32, u32)>> = BTreeMap::new();
+
     for in_p in ports {
         if !matches!(in_p.direction, PortDirection::Input | PortDirection::Inout) {
             continue;
         }
-        let start = in_p.name.to_ascii_lowercase();
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
-        visited.insert(start.clone());
-        queue.push_back(start);
+        let in_l = in_p.name.to_ascii_lowercase();
+        let in_w = in_p.width.clamp(1, MAX_FT_BITS);
 
-        while let Some(u) = queue.pop_front() {
-            if let Some(nbrs) = comb_adj.get(&u) {
-                for v in nbrs {
-                    if visited.insert(v.clone()) {
-                        if let Some(out_p) = out_ports.get(v)
-                            && out_p.name != in_p.name
-                        {
-                            let ft = BitFeedthrough {
-                                in_port: in_p.name.clone(),
-                                in_msb: in_p.width.max(1) - 1,
-                                in_lsb: 0,
-                                out_port: out_p.name.clone(),
-                                out_msb: out_p.width.max(1) - 1,
-                                out_lsb: 0,
-                            };
-                            if !out.contains(&ft) {
-                                out.push(ft);
+        for b_in in 0..in_w {
+            let start = (in_l.clone(), b_in);
+            if !bit_adj.contains_key(&start) {
+                continue;
+            }
+            let mut visited: HashSet<(String, u32)> = HashSet::new();
+            let mut queue: VecDeque<(String, u32)> = VecDeque::new();
+            visited.insert(start.clone());
+            queue.push_back(start);
+
+            while let Some(u) = queue.pop_front() {
+                if let Some(nbrs) = bit_adj.get(&u) {
+                    for v in nbrs {
+                        if visited.insert(v.clone()) {
+                            if let Some(out_p) = out_ports.get(&v.0)
+                                && out_p.name != in_p.name
+                            {
+                                pairs_by_ports
+                                    .entry((in_p.name.clone(), out_p.name.clone()))
+                                    .or_default()
+                                    .insert((b_in, v.1));
                             }
+                            queue.push_back(v.clone());
                         }
-                        queue.push_back(v.clone());
                     }
                 }
             }
         }
+    }
+
+    let mut out = Vec::new();
+    for ((in_port, out_port), bit_pairs) in pairs_by_ports {
+        out.extend(coalesce_vhdl_bit_feedthroughs(
+            &in_port, &out_port, &bit_pairs,
+        ));
+    }
+    out
+}
+
+/// Coalesces `(b_in, b_out)` pairs into minimal [`BitFeedthrough`] slices without introducing
+/// false lane-wise dependencies for bit permutations (`y(0)<=a(1); y(1)<=a(0);`) or many-to-many
+/// fan-in (which keeps single-bit output slices so `comb_loop::add_bit_edges` preserves all edges).
+fn coalesce_vhdl_bit_feedthroughs(
+    in_port: &str,
+    out_port: &str,
+    pairs: &BTreeSet<(u32, u32)>,
+) -> Vec<BitFeedthrough> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut inputs_per_out: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(b_in, b_out) in pairs {
+        inputs_per_out.entry(b_out).or_default().push(b_in);
+    }
+
+    // Fast path: 1-to-1 per output bit (e.g. `y <= a;` or shifted/permuted slices).
+    // Only coalesce consecutive diagonal runs (`b_out == last.out_msb + 1 && b_in == last.in_msb + 1`).
+    if inputs_per_out.values().all(|v| v.len() == 1) {
+        let mut runs: Vec<BitFeedthrough> = Vec::new();
+        for (&b_out, ins) in &inputs_per_out {
+            let b_in = ins[0];
+            if let Some(last) = runs.last_mut()
+                && b_out == last.out_msb + 1
+                && b_in == last.in_msb + 1
+            {
+                last.in_msb = b_in;
+                last.out_msb = b_out;
+                continue;
+            }
+            runs.push(BitFeedthrough {
+                in_port: in_port.to_string(),
+                in_msb: b_in,
+                in_lsb: b_in,
+                out_port: out_port.to_string(),
+                out_msb: b_out,
+                out_lsb: b_out,
+            });
+        }
+        return runs;
+    }
+
+    // General path: group outputs sharing the exact same contiguous input slice `[in_lo..=in_hi]`.
+    let mut out_groups: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+    for (b_out, mut ins) in inputs_per_out {
+        ins.sort_unstable();
+        ins.dedup();
+        let mut start = ins[0];
+        let mut prev = ins[0];
+        for &b in ins.iter().skip(1) {
+            if b == prev + 1 {
+                prev = b;
+            } else {
+                out_groups.entry((start, prev)).or_default().push(b_out);
+                start = b;
+                prev = b;
+            }
+        }
+        out_groups.entry((start, prev)).or_default().push(b_out);
+    }
+
+    let mut out = Vec::new();
+    for ((in_lo, in_hi), mut outs) in out_groups {
+        outs.sort_unstable();
+        outs.dedup();
+        if in_hi > in_lo {
+            // Multi-bit fan-in: emit 1-bit output slices (`out_msb == out_lsb`) so `add_bit_edges`
+            // preserves all cross-bit dependencies.
+            for b_out in outs {
+                out.push(BitFeedthrough {
+                    in_port: in_port.to_string(),
+                    in_msb: in_hi,
+                    in_lsb: in_lo,
+                    out_port: out_port.to_string(),
+                    out_msb: b_out,
+                    out_lsb: b_out,
+                });
+            }
+            continue;
+        }
+        let mut o_start = outs[0];
+        let mut o_prev = outs[0];
+        for &o in outs.iter().skip(1) {
+            if o == o_prev + 1 {
+                o_prev = o;
+            } else {
+                out.push(BitFeedthrough {
+                    in_port: in_port.to_string(),
+                    in_msb: in_hi,
+                    in_lsb: in_lo,
+                    out_port: out_port.to_string(),
+                    out_msb: o_prev,
+                    out_lsb: o_start,
+                });
+                o_start = o;
+                o_prev = o;
+            }
+        }
+        out.push(BitFeedthrough {
+            in_port: in_port.to_string(),
+            in_msb: in_hi,
+            in_lsb: in_lo,
+            out_port: out_port.to_string(),
+            out_msb: o_prev,
+            out_lsb: o_start,
+        });
     }
     out
 }

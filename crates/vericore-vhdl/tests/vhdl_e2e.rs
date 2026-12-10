@@ -333,3 +333,155 @@ end architecture rtl;
         entities[0].ilm.feedthroughs
     );
 }
+
+#[test]
+fn vhdl_bit_permutation_feedthrough_preserves_exact_cross_bit_mapping() {
+    let src = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity swap_bits is
+    port (
+        a : in  std_logic_vector(1 downto 0);
+        y : out std_logic_vector(1 downto 0)
+    );
+end entity swap_bits;
+
+architecture rtl of swap_bits is
+begin
+    y(0) <= a(1);
+    y(1) <= a(0);
+end architecture rtl;
+"#;
+    let (entities, diags) = extract_vhdl_sources(&[("swap_bits.vhd".to_string(), src.to_string())]);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(entities.len(), 1);
+    let fts = &entities[0].ilm.feedthroughs;
+    assert_eq!(
+        fts.len(),
+        2,
+        "bit permutation must emit two exact 1-bit feedthrough slices (never a lane-wise 2-bit slice), got {fts:?}"
+    );
+    assert!(
+        fts.iter().any(|f| f.in_port == "a"
+            && f.in_msb == 1
+            && f.in_lsb == 1
+            && f.out_port == "y"
+            && f.out_msb == 0
+            && f.out_lsb == 0),
+        "missing a[1] -> y[0] feedthrough in {fts:?}"
+    );
+    assert!(
+        fts.iter().any(|f| f.in_port == "a"
+            && f.in_msb == 0
+            && f.in_lsb == 0
+            && f.out_port == "y"
+            && f.out_msb == 1
+            && f.out_lsb == 1),
+        "missing a[0] -> y[1] feedthrough in {fts:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_worker_and_ghdl_stage_unsaved_in_memory_vhdl_over_disk_file() {
+    let dir = temp_dir("stage_in_mem");
+    let vhd = dir.join("edited.vhd");
+
+    // Disk holds the OLD version containing marker `OLD_DISK_PORT`.
+    let old_disk = r#"
+entity edited is
+    port (OLD_DISK_PORT : in std_logic);
+end entity edited;
+"#;
+    fs::write(&vhd, old_disk).unwrap();
+
+    // Caller supplies an UNSAVED in-memory edit containing `NEW_MEM_PORT`.
+    let new_mem = r#"
+entity edited is
+    port (NEW_MEM_PORT : in std_logic);
+end entity edited;
+"#;
+
+    // 1. Mock `ghdl` verifies the staged input file contains `NEW_MEM_PORT` (not `OLD_DISK_PORT`),
+    //    and prints a diagnostic referencing the staged file path — which must be remapped back to `vhd`.
+    let fake_ghdl = write_exec_script(
+        &dir,
+        "ghdl",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "GHDL 4.1.0"; exit 0; fi
+target=""
+for a in "$@"; do
+  case "$a" in
+    *.vhd|*.vhdl) target="$a" ;;
+  esac
+done
+if grep -q "NEW_MEM_PORT" "$target"; then
+  echo "$target:3:5:warning: saw in-memory buffer" >&2
+  exit 0
+else
+  echo "$target:1:1:error: read stale disk file instead of staged buffer" >&2
+  exit 1
+fi
+"#,
+    );
+    let ghdl_res = analyze_vhdl_files(
+        &[(vhd.clone(), new_mem.to_string())],
+        &VhdlConfig {
+            explicit_worker: Some(dir.join("absent_worker")),
+            explicit_ghdl: Some(fake_ghdl),
+            ..VhdlConfig::default()
+        },
+    );
+    assert_eq!(ghdl_res.backend_used, "ghdl_and_builtin");
+    assert!(
+        ghdl_res.diagnostics.iter().any(|d| {
+            d.source == "ghdl"
+                && d.message.contains("saw in-memory buffer")
+                && d.span.file == vhd.to_string_lossy()
+        }),
+        "ghdl must analyze staged in-memory buffer and remap diagnostic path back to original file; got {:?}",
+        ghdl_res.diagnostics
+    );
+
+    // 2. Mock external JSON worker also reads the staged file, emits a diagnostic referencing the
+    //    staged path, and asserts it sees `NEW_MEM_PORT`.
+    let fake_worker = write_exec_script(
+        &dir,
+        "vericore-vhdl-worker",
+        r#"#!/bin/sh
+out=""
+target=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--out" ]; then out="$2"; shift 2; else target="$1"; shift; fi
+done
+if grep -q "NEW_MEM_PORT" "$target"; then
+  printf '{"entities":[],"diagnostics":[{"code":"WorkerCheck","severity":"Warning","message":"worker saw in-memory buffer","span":{"file":"%s","start_line":3,"start_col":5,"end_line":3,"end_col":16},"hier_path":"edited","source":"rust_hdl"}]}\n' "$target" > "$out"
+  exit 0
+else
+  echo "worker read stale disk file" >&2
+  exit 1
+fi
+"#,
+    );
+    let worker_res = analyze_vhdl_files(
+        &[(vhd.clone(), new_mem.to_string())],
+        &VhdlConfig {
+            explicit_worker: Some(fake_worker),
+            explicit_ghdl: Some(dir.join("absent_ghdl")),
+            ..VhdlConfig::default()
+        },
+    );
+    assert_eq!(worker_res.backend_used, "external_worker");
+    assert!(
+        worker_res.diagnostics.iter().any(|d| {
+            d.code == "WorkerCheck"
+                && d.message.contains("worker saw in-memory buffer")
+                && d.span.file == vhd.to_string_lossy()
+        }),
+        "external worker must analyze staged in-memory buffer and remap diagnostic path; got {:?}",
+        worker_res.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

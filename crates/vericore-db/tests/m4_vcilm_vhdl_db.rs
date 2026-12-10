@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use vericore_db::{DbConfig, SourceLanguage, VeriCoreDb, classify_source_language, parse_filelist};
+use vericore_db::{
+    DbConfig, EditTier, SourceLanguage, VeriCoreDb, classify_source_language, parse_filelist,
+};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -82,6 +84,112 @@ fn filelist_classifies_verilog_sv_and_vhdl_sources_without_feeding_vhdl_to_slang
     assert!(db.get_ilm("helper").is_some());
     assert!(db.get_ir("helper").is_some());
     assert!(db.collect_diagnostics().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editing_vhdl_package_invalidates_vhdl_consumers_and_sv_parents() {
+    let dir = temp_dir("vhdl_pkg_inval");
+    let pkg_path = dir.join("defs_pkg.vhd");
+    let leaf_path = dir.join("vhdl_leaf.vhd");
+    let top_path = dir.join("sv_parent.sv");
+
+    let pkg_v1 = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+
+package defs_pkg is
+    constant DATA_W  : natural := 8;
+    constant INNER_W : natural := 4;
+end package defs_pkg;
+"#;
+    let leaf_src = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+use work.defs_pkg.all;
+
+entity vhdl_leaf is
+    port (
+        d_i : in  std_logic_vector(DATA_W-1 downto 0);
+        d_o : out std_logic_vector(DATA_W-1 downto 0)
+    );
+end entity vhdl_leaf;
+
+architecture rtl of vhdl_leaf is
+    signal scratch : std_logic_vector(INNER_W-1 downto 0);
+begin
+    scratch <= d_i(INNER_W-1 downto 0);
+    d_o     <= d_i;
+end architecture rtl;
+"#;
+    let top_src = r#"
+module sv_parent (
+    input  logic [7:0] din,
+    output logic [7:0] dout
+);
+    vhdl_leaf u_leaf (.d_i(din), .d_o(dout));
+endmodule
+"#;
+    fs::write(&pkg_path, pkg_v1).unwrap();
+    fs::write(&leaf_path, leaf_src).unwrap();
+    fs::write(&top_path, top_src).unwrap();
+
+    let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+        root_dir: dir.clone(),
+        cache_dir: dir.join(".cache"),
+        source_files: vec![top_path],
+        vhdl_files: vec![pkg_path.clone(), leaf_path],
+        ..DbConfig::default()
+    })
+    .expect("cold build mixed package + VHDL leaf + SV parent");
+
+    assert_eq!(db.get_ilm("vhdl_leaf").unwrap().ports[0].width, 8);
+
+    // 1. Edit package-only VHDL file changing `INNER_W` (internal net width only, ports unchanged):
+    //    consumer `vhdl_leaf` MUST be reported in `reelaborated_modules` (non-empty!) so LSP & findings refresh.
+    let pkg_v2 = pkg_v1.replace("INNER_W : natural := 4;", "INNER_W : natural := 6;");
+    let r_inner = db
+        .apply_file_edit(&pkg_path, &pkg_v2)
+        .expect("package internal-constant edit");
+    assert_eq!(r_inner.tier, EditTier::Tier1BodyOnly);
+    assert!(
+        r_inner
+            .reelaborated_modules
+            .iter()
+            .any(|m| m == "vhdl_leaf"),
+        "editing VHDL package must invalidate consumer vhdl_leaf, got {:?}",
+        r_inner.reelaborated_modules
+    );
+    let leaf_ir_v2 = db.get_ir("vhdl_leaf").expect("updated vhdl_leaf IR");
+    assert_eq!(
+        leaf_ir_v2
+            .nets
+            .iter()
+            .find(|n| n.name == "scratch")
+            .unwrap()
+            .width,
+        6
+    );
+
+    // 2. Edit package-only VHDL file changing `DATA_W` from 8 to 16 (port width changes!):
+    //    MUST trigger Tier2InterfaceChange AND re-elaborate BOTH `vhdl_leaf` AND SV parent `sv_parent`!
+    let pkg_v3 = pkg_v2.replace("DATA_W  : natural := 8;", "DATA_W  : natural := 16;");
+    let r_port = db
+        .apply_file_edit(&pkg_path, &pkg_v3)
+        .expect("package port-width edit");
+    assert_eq!(r_port.tier, EditTier::Tier2InterfaceChange);
+    assert!(
+        r_port.reelaborated_modules.iter().any(|m| m == "vhdl_leaf"),
+        "expected vhdl_leaf in reelaborated_modules, got {:?}",
+        r_port.reelaborated_modules
+    );
+    assert!(
+        r_port.reelaborated_modules.iter().any(|m| m == "sv_parent"),
+        "expected SV parent sv_parent to re-elaborate after VHDL package changed leaf port width, got {:?}",
+        r_port.reelaborated_modules
+    );
+    assert_eq!(db.get_ilm("vhdl_leaf").unwrap().ports[0].width, 16);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -238,11 +238,15 @@ pub(crate) fn analyze_connectivity(
                                     is_three_state: is_tri,
                                     span: conn.span.clone(),
                                 });
-                            // Propagate constant output from child `LintIlm.const_outputs`!
-                            if let Some(c) = child_ilm
-                                .const_outputs
-                                .iter()
-                                .find(|co| co.port_name == conn.port_name)
+                            // Propagate verified full-net constant output from child `LintIlm.const_outputs`!
+                            let sig_w = net_widths.get(sig.as_str()).copied().unwrap_or(pwidth);
+                            let covers_full_sig = lsb == 0 && msb + 1 >= sig_w;
+                            if covers_full_sig
+                                && let Some(c) = child_ilm.const_outputs.iter().find(|co| {
+                                    co.port_name == conn.port_name
+                                        && co.lsb.min(co.msb) == 0
+                                        && co.lsb.max(co.msb) + 1 >= pwidth
+                                })
                             {
                                 const_nets.insert(sig.clone(), c.const_value.clone());
                             }

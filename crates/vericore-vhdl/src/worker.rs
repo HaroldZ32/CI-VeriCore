@@ -186,6 +186,91 @@ fn merge_entities(
     by_lower.into_values().collect()
 }
 
+fn stage_vhdl_content(
+    sandbox_dir: &Path,
+    idx: usize,
+    orig_path: &Path,
+    content: &str,
+) -> Result<(PathBuf, String), String> {
+    // Always stage the supplied in-memory buffer into the isolated sandbox (even when `orig_path`
+    // exists on disk) so unsaved LSP/editor edits are never shadowed by stale disk contents.
+    let stem = orig_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unit".to_string());
+    let staged = sandbox_dir.join(format!("unit_{idx}_{stem}.vhd"));
+    fs::write(&staged, content)
+        .map_err(|e| format!("failed to stage VHDL file '{}': {e}", staged.display()))?;
+    Ok((staged, orig_path.to_string_lossy().into_owned()))
+}
+
+fn remap_staged_file(file: &mut String, staged_paths: &[(PathBuf, String)]) {
+    if file.is_empty() {
+        return;
+    }
+    let file_path = Path::new(file.as_str());
+    let file_canon = fs::canonicalize(file_path).ok();
+    for (staged, orig) in staged_paths {
+        if *file == staged.to_string_lossy()
+            || file_canon.is_some() && file_canon == fs::canonicalize(staged).ok()
+        {
+            *file = orig.clone();
+            return;
+        }
+    }
+}
+
+fn remap_entity_staged_paths(ent: &mut ExtractedVhdlEntity, staged_paths: &[(PathBuf, String)]) {
+    remap_staged_file(&mut ent.source_file, staged_paths);
+    for p in &mut ent.ilm.ports {
+        remap_staged_file(&mut p.span.file, staged_paths);
+    }
+    for p in &mut ent.stub.ports {
+        remap_staged_file(&mut p.span.file, staged_paths);
+    }
+    remap_staged_file(&mut ent.ir.source_file, staged_paths);
+    remap_staged_file(&mut ent.ir.span.file, staged_paths);
+    for p in &mut ent.ir.ilm.ports {
+        remap_staged_file(&mut p.span.file, staged_paths);
+    }
+    for n in &mut ent.ir.nets {
+        remap_staged_file(&mut n.span.file, staged_paths);
+    }
+    for s in &mut ent.ir.symbols {
+        remap_staged_file(&mut s.span.file, staged_paths);
+    }
+    for r in &mut ent.ir.references {
+        remap_staged_file(&mut r.span.file, staged_paths);
+    }
+    for d in &mut ent.ir.diagnostics {
+        remap_staged_file(&mut d.span.file, staged_paths);
+    }
+    for drv in &mut ent.ir.drivers {
+        remap_staged_file(&mut drv.span.file, staged_paths);
+    }
+    for ld in &mut ent.ir.loads {
+        remap_staged_file(&mut ld.span.file, staged_paths);
+    }
+    for inst in &mut ent.ir.instances {
+        remap_staged_file(&mut inst.span.file, staged_paths);
+        for c in &mut inst.connections {
+            remap_staged_file(&mut c.span.file, staged_paths);
+        }
+    }
+}
+
 fn run_external_json_worker(
     worker_bin: &Path,
     files: &[(PathBuf, String)],
@@ -194,15 +279,11 @@ fn run_external_json_worker(
     let sandbox = SandboxDir::create()?;
     let out_json = sandbox.path.join("vhdl_worker_out.json");
     let mut args = vec!["--out".to_string(), out_json.to_string_lossy().into_owned()];
+    let mut staged_paths: Vec<(PathBuf, String)> = Vec::with_capacity(files.len());
     for (idx, (orig_path, content)) in files.iter().enumerate() {
-        if orig_path.is_file() {
-            args.push(orig_path.to_string_lossy().into_owned());
-        } else {
-            let staged = sandbox.path.join(format!("unit_{idx}.vhd"));
-            fs::write(&staged, content)
-                .map_err(|e| format!("failed to stage VHDL file '{}': {e}", staged.display()))?;
-            args.push(staged.to_string_lossy().into_owned());
-        }
+        let (staged, orig_str) = stage_vhdl_content(&sandbox.path, idx, orig_path, content)?;
+        args.push(staged.to_string_lossy().into_owned());
+        staged_paths.push((staged, orig_str));
     }
 
     let (exit_code, stdout, stderr, timed_out) =
@@ -228,12 +309,19 @@ fn run_external_json_worker(
     } else {
         stdout
     };
-    serde_json::from_str::<ExternalWorkerPayload>(&raw).map_err(|e| {
+    let mut payload = serde_json::from_str::<ExternalWorkerPayload>(&raw).map_err(|e| {
         format!(
             "invalid JSON from VHDL worker '{}': {e}",
             worker_bin.display()
         )
-    })
+    })?;
+    for ent in &mut payload.entities {
+        remap_entity_staged_paths(ent, &staged_paths);
+    }
+    for d in &mut payload.diagnostics {
+        remap_staged_file(&mut d.span.file, &staged_paths);
+    }
+    Ok(payload)
 }
 
 fn detect_vhdl_work_library(files: &[(PathBuf, String)]) -> Option<String> {
@@ -394,14 +482,8 @@ fn run_ghdl_analyze(
     let mut staged_paths: Vec<(PathBuf, String)> = Vec::with_capacity(files.len());
     for idx in ordered_indices {
         let (orig_path, content) = &files[idx];
-        if orig_path.is_file() {
-            staged_paths.push((orig_path.clone(), orig_path.to_string_lossy().into_owned()));
-        } else {
-            let staged = sandbox.path.join(format!("unit_{idx}.vhd"));
-            fs::write(&staged, content)
-                .map_err(|e| format!("failed to stage VHDL file '{}': {e}", staged.display()))?;
-            staged_paths.push((staged, orig_path.to_string_lossy().into_owned()));
-        }
+        let (staged, orig_str) = stage_vhdl_content(&sandbox.path, idx, orig_path, content)?;
+        staged_paths.push((staged, orig_str));
     }
 
     let mut args = vec![
@@ -432,13 +514,9 @@ fn run_ghdl_analyze(
             exit_code
         ));
     }
-    // Remap staged sandbox paths back to caller-supplied paths if any were in-memory buffers.
+    // Remap staged sandbox paths back to caller-supplied paths so diagnostics point to original files.
     for d in &mut diags {
-        for (staged, orig) in &staged_paths {
-            if d.span.file == staged.to_string_lossy() {
-                d.span.file = orig.clone();
-            }
-        }
+        remap_staged_file(&mut d.span.file, &staged_paths);
     }
     Ok(diags)
 }

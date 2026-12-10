@@ -695,21 +695,44 @@ fn propagate_const_outputs(
             .then_with(|| a.hier.cmp(&b.hier))
     });
 
-    // `(inst.hier, out_port) -> ConstPortSlice` computed bottom-up.
-    let mut inst_const_outputs: HashMap<(String, String), ConstPortSlice> = HashMap::new();
+    // `(inst.hier, out_port) -> Vec<ConstPortSlice>` computed bottom-up, retaining exact slice offsets.
+    let mut inst_const_outputs: HashMap<(String, String), Vec<ConstPortSlice>> = HashMap::new();
 
     for inst in sorted_insts {
         let Some(ir) = irs.get(&inst.module_name) else {
             continue;
         };
 
-        // Track constant values of nets inside `inst`.
+        let mut net_widths: HashMap<&str, u32> = HashMap::new();
+        for p in &ir.ilm.ports {
+            net_widths.insert(p.name.as_str(), p.width.max(1));
+        }
+        for n in &ir.nets {
+            net_widths.entry(n.name.as_str()).or_insert(n.width.max(1));
+        }
+
+        // Track verified full-net constant values, per-slice constant assignments `(lo, hi, lit)`,
+        // and non-constant driven bit ranges `(lo, hi)` inside `inst`.
         let mut const_nets: HashMap<String, String> = HashMap::new();
-        let mut non_const_driven_nets: HashSet<String> = HashSet::new();
+        let mut const_slices: HashMap<String, Vec<(u32, u32, String)>> = HashMap::new();
+        let mut non_const_slices: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
 
         for co in &ir.ilm.const_outputs {
-            const_nets.insert(co.port_name.clone(), co.const_value.clone());
-            inst_const_outputs.insert((inst.hier.clone(), co.port_name.clone()), co.clone());
+            let w = net_widths.get(co.port_name.as_str()).copied().unwrap_or(1);
+            let lo = co.lsb.min(co.msb);
+            let hi = co.lsb.max(co.msb);
+            const_slices.entry(co.port_name.clone()).or_default().push((
+                lo,
+                hi,
+                co.const_value.clone(),
+            ));
+            if lo == 0 && hi + 1 >= w {
+                const_nets.insert(co.port_name.clone(), co.const_value.clone());
+            }
+            inst_const_outputs
+                .entry((inst.hier.clone(), co.port_name.clone()))
+                .or_default()
+                .push(co.clone());
         }
 
         if let Some(cs) = constraints {
@@ -718,7 +741,13 @@ fn propagate_const_outputs(
                     .case_value(&format!("{}.{}", inst.hier, p.name))
                     .or_else(|| cs.case_value(&p.name))
                 {
-                    const_nets.insert(p.name.clone(), format!("1'b{v}"));
+                    let w = p.width.max(1);
+                    let lit = format!("1'b{v}");
+                    const_nets.insert(p.name.clone(), lit.clone());
+                    const_slices
+                        .entry(p.name.clone())
+                        .or_default()
+                        .push((0, w - 1, lit));
                 }
             }
             for n in &ir.nets {
@@ -726,48 +755,118 @@ fn propagate_const_outputs(
                     .case_value(&format!("{}.{}", inst.hier, n.name))
                     .or_else(|| cs.case_value(&n.name))
                 {
-                    const_nets.insert(n.name.clone(), format!("1'b{v}"));
+                    let w = n.width.max(1);
+                    let lit = format!("1'b{v}");
+                    const_nets.insert(n.name.clone(), lit.clone());
+                    const_slices
+                        .entry(n.name.clone())
+                        .or_default()
+                        .push((0, w - 1, lit));
                 }
             }
         }
 
-        // Collect child output bindings driving nets in `inst`.
+        // Collect child output bindings driving nets/slices in `inst`.
         for child in &ir.instances {
             let child_hier = format!("{}.{}", inst.hier, child.instance_name);
             let child_ilm = ilms.get(&child.module_name);
             for conn in &child.connections {
-                let is_out = child_ilm.is_some_and(|c| {
+                let child_port = child_ilm.and_then(|c| {
                     c.ports
                         .iter()
-                        .any(|p| p.name == conn.port_name && p.direction == PortDirection::Output)
+                        .find(|p| p.name == conn.port_name && p.direction == PortDirection::Output)
                 });
-                if !is_out {
+                let Some(child_port) = child_port else {
                     continue;
-                }
+                };
+                let child_port_w = child_port.width.max(1);
+
                 let sigs = extract_conn_signals(conn);
                 if sigs.len() != 1 {
-                    for (s, _, _) in sigs {
-                        non_const_driven_nets.insert(s);
+                    for (s, s_msb, s_lsb) in sigs {
+                        let nw = net_widths.get(s.as_str()).copied().unwrap_or(1);
+                        let (lo, hi) = match (s_msb, s_lsb) {
+                            (Some(h), Some(l)) => (l.min(h), l.max(h)),
+                            _ => (0, nw - 1),
+                        };
+                        non_const_slices.entry(s).or_default().push((lo, hi));
                     }
                     continue;
                 }
-                let sig = &sigs[0].0;
-                let child_const = inst_const_outputs
+                let (sig, s_msb, s_lsb) = &sigs[0];
+                let nw = net_widths
+                    .get(sig.as_str())
+                    .copied()
+                    .unwrap_or(child_port_w);
+                let (dst_lo, dst_hi) = match (*s_msb, *s_lsb) {
+                    (Some(h), Some(l)) => (l.min(h), l.max(h)),
+                    _ => (0, nw - 1),
+                };
+
+                let child_consts: Vec<ConstPortSlice> = inst_const_outputs
                     .get(&(child_hier.clone(), conn.port_name.clone()))
-                    .map(|c| c.const_value.clone())
-                    .or_else(|| {
-                        child_ilm.and_then(|c| {
-                            c.const_outputs
-                                .iter()
-                                .find(|co| co.port_name == conn.port_name)
-                                .map(|co| co.const_value.clone())
-                        })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        child_ilm
+                            .map(|c| {
+                                c.const_outputs
+                                    .iter()
+                                    .filter(|co| co.port_name == conn.port_name)
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default()
                     });
-                if let Some(val) = child_const {
-                    const_nets.entry(sig.clone()).or_insert(val);
+
+                if child_consts.is_empty() {
+                    non_const_slices
+                        .entry(sig.clone())
+                        .or_default()
+                        .push((dst_lo, dst_hi));
                 } else {
-                    non_const_driven_nets.insert(sig.clone());
+                    let mut covered_child_bits: Vec<(u32, u32)> = Vec::new();
+                    for co in child_consts {
+                        let c_lo = co.lsb.min(co.msb);
+                        let c_hi = co.lsb.max(co.msb);
+                        let mapped_lo = dst_lo.saturating_add(c_lo);
+                        let mapped_hi = dst_lo.saturating_add(c_hi).min(dst_hi);
+                        if mapped_lo <= mapped_hi {
+                            const_slices.entry(sig.clone()).or_default().push((
+                                mapped_lo,
+                                mapped_hi,
+                                co.const_value,
+                            ));
+                            covered_child_bits.push((mapped_lo, mapped_hi));
+                        }
+                    }
+                    // Any bits inside `[dst_lo..=dst_hi]` not covered by `child_consts` are non-const.
+                    let dst_w = dst_hi - dst_lo + 1;
+                    if !ranges_cover_full(dst_lo, dst_hi, &covered_child_bits) && dst_w > 0 {
+                        // Mark uncovered bits conservatively.
+                        for b in dst_lo..=dst_hi {
+                            if !covered_child_bits.iter().any(|&(a, z)| b >= a && b <= z) {
+                                non_const_slices
+                                    .entry(sig.clone())
+                                    .or_default()
+                                    .push((b, b));
+                            }
+                        }
+                    }
                 }
+            }
+        }
+
+        // Promote verified, non-overlapping, full-coverage constant slice sets into `const_nets`
+        // (combining e.g. `y[3:0]=4'h0` + `y[7:4]=4'hf` -> `8'hf0`, while NEVER treating a partial
+        // slice as a whole-net constant!).
+        for (sig, slices) in &const_slices {
+            if const_nets.contains_key(sig) {
+                continue;
+            }
+            let nw = net_widths.get(sig.as_str()).copied().unwrap_or(1);
+            let has_non_const = non_const_slices.get(sig).is_some_and(|rs| !rs.is_empty());
+            if !has_non_const && let Some(combined) = combine_full_const_slices(slices, nw) {
+                const_nets.insert(sig.clone(), combined);
             }
         }
 
@@ -794,7 +893,7 @@ fn propagate_const_outputs(
         let is_vhdl = ir.source_file.to_ascii_lowercase().ends_with(".vhd")
             || ir.source_file.to_ascii_lowercase().ends_with(".vhdl");
 
-        // Fixed-point propagate through pure single-source identity wire pass-throughs
+        // Fixed-point propagate through pure full-width single-source identity wire pass-throughs
         // (`assign y = x;` / `y <= x;`), rejecting value-transforming expressions like `y = ~x;`.
         let mut changed = true;
         let mut rounds = 0usize;
@@ -802,10 +901,21 @@ fn propagate_const_outputs(
             changed = false;
             rounds += 1;
             for (&target, drvs) in &drivers_by_target {
-                if const_nets.contains_key(target) || non_const_driven_nets.contains(target) {
+                let target_w = net_widths.get(target).copied().unwrap_or(1);
+                let has_non_const = non_const_slices
+                    .get(target)
+                    .is_some_and(|rs| !rs.is_empty());
+                if const_nets.contains_key(target)
+                    || has_non_const
+                    || const_slices.contains_key(target)
+                {
                     continue;
                 }
-                if drvs.len() == 1 && !drvs[0].is_sequential {
+                if drvs.len() == 1
+                    && !drvs[0].is_sequential
+                    && drvs[0].lsb.min(drvs[0].msb) == 0
+                    && drvs[0].lsb.max(drvs[0].msb) + 1 >= target_w
+                {
                     let clean_hier = drvs[0]
                         .driver_hier
                         .strip_suffix("!init")
@@ -821,34 +931,84 @@ fn propagate_const_outputs(
                             is_vhdl,
                         )
                     {
-                        const_nets.insert(target.to_string(), val);
+                        const_nets.insert(target.to_string(), val.clone());
+                        const_slices.entry(target.to_string()).or_default().push((
+                            0,
+                            target_w - 1,
+                            val,
+                        ));
                         changed = true;
                     }
                 }
             }
         }
         for (&target, drvs) in &drivers_by_target {
-            if !const_nets.contains_key(target) && !drvs.is_empty() {
-                non_const_driven_nets.insert(target.to_string());
+            if !const_nets.contains_key(target) {
+                for drv in drvs {
+                    non_const_slices
+                        .entry(target.to_string())
+                        .or_default()
+                        .push((drv.lsb.min(drv.msb), drv.lsb.max(drv.msb)));
+                }
             }
         }
 
-        // Record constant output ports for `inst`.
+        // Record constant output port slices for `inst` (either verified full-width constant or
+        // verified disjoint constant slices retaining their exact `(msb, lsb)` offsets).
         for p in &ir.ilm.ports {
-            if p.direction == PortDirection::Output
-                && !non_const_driven_nets.contains(&p.name)
+            if p.direction != PortDirection::Output {
+                continue;
+            }
+            let width = p.width.max(1);
+            let nc_ranges = non_const_slices
+                .get(&p.name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            if nc_ranges.is_empty()
                 && let Some(val) = const_nets.get(&p.name)
             {
-                let width = p.width.max(1);
                 inst_const_outputs.insert(
                     (inst.hier.clone(), p.name.clone()),
-                    ConstPortSlice {
+                    vec![ConstPortSlice {
                         port_name: p.name.clone(),
                         msb: width - 1,
                         lsb: 0,
                         const_value: val.clone(),
-                    },
+                    }],
                 );
+                continue;
+            }
+
+            if let Some(slices) = const_slices.get(&p.name) {
+                let verified = filter_verified_const_slices(slices, nc_ranges);
+                if verified.is_empty() {
+                    continue;
+                }
+                if nc_ranges.is_empty()
+                    && let Some(combined) = combine_full_const_slices(&verified, width)
+                {
+                    inst_const_outputs.insert(
+                        (inst.hier.clone(), p.name.clone()),
+                        vec![ConstPortSlice {
+                            port_name: p.name.clone(),
+                            msb: width - 1,
+                            lsb: 0,
+                            const_value: combined,
+                        }],
+                    );
+                } else {
+                    let exported: Vec<ConstPortSlice> = verified
+                        .into_iter()
+                        .map(|(lo, hi, val)| ConstPortSlice {
+                            port_name: p.name.clone(),
+                            msb: hi.min(width - 1),
+                            lsb: lo.min(width - 1),
+                            const_value: val,
+                        })
+                        .collect();
+                    inst_const_outputs.insert((inst.hier.clone(), p.name.clone()), exported);
+                }
             }
         }
     }
@@ -856,12 +1016,129 @@ fn propagate_const_outputs(
     let mut out = Vec::new();
     for p in &top_ir.ilm.ports {
         if p.direction == PortDirection::Output
-            && let Some(co) = inst_const_outputs.get(&(top_module.to_string(), p.name.clone()))
+            && let Some(cos) = inst_const_outputs.get(&(top_module.to_string(), p.name.clone()))
         {
-            out.push(co.clone());
+            out.extend(cos.iter().cloned());
         }
     }
     out
+}
+
+fn ranges_cover_full(lo: u32, hi: u32, ranges: &[(u32, u32)]) -> bool {
+    if lo > hi {
+        return false;
+    }
+    let mut sorted: Vec<(u32, u32)> = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut cursor = lo;
+    for (a, b) in sorted {
+        if a > cursor {
+            return false;
+        }
+        if b >= hi {
+            return true;
+        }
+        if b + 1 > cursor {
+            cursor = b + 1;
+        }
+    }
+    false
+}
+
+/// Drops slices overlapping non-constant drivers or conflicting with another slice on the same bit.
+fn filter_verified_const_slices(
+    slices: &[(u32, u32, String)],
+    non_const_ranges: &[(u32, u32)],
+) -> Vec<(u32, u32, String)> {
+    let mut out = Vec::new();
+    for (i, (lo, hi, val)) in slices.iter().enumerate() {
+        if non_const_ranges.iter().any(|&(a, b)| *lo <= b && a <= *hi) {
+            continue;
+        }
+        let has_conflict = slices.iter().enumerate().any(|(j, (olo, ohi, oval))| {
+            i != j && *lo <= *ohi && *olo <= *hi && (*lo != *olo || *hi != *ohi || val != oval)
+        });
+        if has_conflict {
+            continue;
+        }
+        let item = (*lo, *hi, val.clone());
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out.sort_by_key(|(lo, hi, _)| (*lo, *hi));
+    out
+}
+
+/// Combines disjoint constant slices covering `[0..net_w-1]` into a single verified constant literal.
+/// Returns `None` if coverage is partial, slices conflict, or a multi-slice literal cannot be decoded.
+fn combine_full_const_slices(slices: &[(u32, u32, String)], net_w: u32) -> Option<String> {
+    let verified = filter_verified_const_slices(slices, &[]);
+    if verified.is_empty() {
+        return None;
+    }
+    let ranges: Vec<(u32, u32)> = verified.iter().map(|&(a, b, _)| (a, b)).collect();
+    if !ranges_cover_full(0, net_w.saturating_sub(1), &ranges) {
+        return None;
+    }
+    if verified.len() == 1 && verified[0].0 == 0 && verified[0].1 + 1 >= net_w {
+        return Some(verified[0].2.clone());
+    }
+    if net_w > 128 {
+        return None;
+    }
+    let mut acc: u128 = 0;
+    for (lo, hi, lit) in &verified {
+        let slice_w = hi - lo + 1;
+        let bits = parse_const_literal_u128(lit, slice_w)?;
+        let mask = if slice_w >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << slice_w) - 1
+        };
+        acc |= (bits & mask) << lo;
+    }
+    if net_w >= 4 && net_w % 4 == 0 {
+        let hex_digits = (net_w / 4) as usize;
+        Some(format!("{net_w}'h{acc:0hex_digits$x}"))
+    } else {
+        let bin_digits = net_w as usize;
+        Some(format!("{net_w}'b{acc:0bin_digits$b}"))
+    }
+}
+
+fn parse_const_literal_u128(lit: &str, expected_w: u32) -> Option<u128> {
+    let t = lit.trim().replace('_', "");
+    if t == "'0" {
+        return Some(0);
+    }
+    if t == "'1" {
+        return Some(if expected_w >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << expected_w) - 1
+        });
+    }
+    if let Ok(v) = t.parse::<u128>() {
+        return Some(v);
+    }
+    let tl = t.to_ascii_lowercase();
+    let (_, after_tick) = tl.split_once('\'')?;
+    let after_sign = after_tick.strip_prefix('s').unwrap_or(after_tick);
+    let (radix, digits) = if let Some(d) = after_sign.strip_prefix('h') {
+        (16, d)
+    } else if let Some(d) = after_sign.strip_prefix('b') {
+        (2, d)
+    } else if let Some(d) = after_sign.strip_prefix('o') {
+        (8, d)
+    } else {
+        let d = after_sign.strip_prefix('d')?;
+        (10, d)
+    };
+    if digits.is_empty() || digits.contains(['x', 'z', '?']) {
+        return None;
+    }
+    u128::from_str_radix(digits, radix).ok()
 }
 
 fn merge_const_outputs(dst: &mut Vec<ConstPortSlice>, added: Vec<ConstPortSlice>) {
@@ -1154,5 +1431,202 @@ mod tests {
             "n",
             false
         ));
+    }
+
+    #[test]
+    fn sliced_const_outputs_combine_full_bus_and_preserve_partial_offsets() {
+        let make_ir = |name: &str| -> ModuleIr {
+            ModuleIr {
+                module_name: name.to_string(),
+                param_hash: 0,
+                source_file: format!("{name}.sv"),
+                span: SourceSpan::synthetic(format!("{name}.sv")),
+                ilm: LintIlm::new(name, 0),
+                instances: Vec::new(),
+                nets: Vec::new(),
+                drivers: Vec::new(),
+                loads: Vec::new(),
+                symbols: Vec::new(),
+                references: Vec::new(),
+                diagnostics: Vec::new(),
+            }
+        };
+        let make_const_child = |name: &str, val: &str| -> (ModuleIr, LintIlm) {
+            let mut ir = make_ir(name);
+            ir.ilm.ports = vec![vericore_ir::PortSummary {
+                name: "y".to_string(),
+                direction: PortDirection::Output,
+                width: 4,
+                msb: 3,
+                lsb: 0,
+                is_signed: false,
+                logic_kind: vericore_ir::LogicValueKind::FourState,
+                type_text: "logic [3:0]".to_string(),
+                span: SourceSpan::synthetic(format!("{name}.sv")),
+            }];
+            ir.ilm.const_outputs = vec![ConstPortSlice {
+                port_name: "y".to_string(),
+                msb: 3,
+                lsb: 0,
+                const_value: val.to_string(),
+            }];
+            let ilm = ir.ilm.clone();
+            (ir, ilm)
+        };
+
+        let (lo_ir, lo_ilm) = make_const_child("tie_lo", "4'h0");
+        let (hi_ir, hi_ilm) = make_const_child("tie_hi", "4'hf");
+        let mut dyn_ir = make_ir("dyn_hi");
+        dyn_ir.ilm.ports = vec![vericore_ir::PortSummary {
+            name: "y".to_string(),
+            direction: PortDirection::Output,
+            width: 4,
+            msb: 3,
+            lsb: 0,
+            is_signed: false,
+            logic_kind: vericore_ir::LogicValueKind::FourState,
+            type_text: "logic [3:0]".to_string(),
+            span: SourceSpan::synthetic("dyn_hi.sv"),
+        }];
+        let dyn_ilm = dyn_ir.ilm.clone();
+
+        // Top has two 8-bit outputs:
+        // - `y_full`: `y_full[3:0]` from `tie_lo` (`4'h0`) + `y_full[7:4]` from `tie_hi` (`4'hf`) -> MUST export `8'hf0`!
+        // - `y_part`: `y_part[3:0]` from `tie_lo` (`4'h0`) + `y_part[7:4]` from `dyn_hi` -> MUST export ONLY `[3:0]=4'h0`!
+        let mut top_ir = make_ir("top_const");
+        top_ir.ilm.ports = vec![
+            vericore_ir::PortSummary {
+                name: "y_full".to_string(),
+                direction: PortDirection::Output,
+                width: 8,
+                msb: 7,
+                lsb: 0,
+                is_signed: false,
+                logic_kind: vericore_ir::LogicValueKind::FourState,
+                type_text: "logic [7:0]".to_string(),
+                span: SourceSpan::synthetic("top_const.sv"),
+            },
+            vericore_ir::PortSummary {
+                name: "y_part".to_string(),
+                direction: PortDirection::Output,
+                width: 8,
+                msb: 7,
+                lsb: 0,
+                is_signed: false,
+                logic_kind: vericore_ir::LogicValueKind::FourState,
+                type_text: "logic [7:0]".to_string(),
+                span: SourceSpan::synthetic("top_const.sv"),
+            },
+        ];
+        let top_stub = ModuleStub {
+            module_name: "top_const".to_string(),
+            parameters: Vec::new(),
+            ports: top_ir.ilm.ports.clone(),
+            raw_header_sv: None,
+        };
+        top_ir.instances = vec![
+            vericore_ir::ChildInstance {
+                instance_name: "u_lo".to_string(),
+                module_name: "tie_lo".to_string(),
+                param_overrides: Vec::new(),
+                connections: vec![vericore_ir::PortConnection {
+                    port_name: "y".to_string(),
+                    expr_text: "y_full[3:0]".to_string(),
+                    connected_signal: Some("y_full".to_string()),
+                    span: SourceSpan::synthetic("top_const.sv"),
+                }],
+                span: SourceSpan::synthetic("top_const.sv"),
+            },
+            vericore_ir::ChildInstance {
+                instance_name: "u_hi".to_string(),
+                module_name: "tie_hi".to_string(),
+                param_overrides: Vec::new(),
+                connections: vec![vericore_ir::PortConnection {
+                    port_name: "y".to_string(),
+                    expr_text: "y_full[7:4]".to_string(),
+                    connected_signal: Some("y_full".to_string()),
+                    span: SourceSpan::synthetic("top_const.sv"),
+                }],
+                span: SourceSpan::synthetic("top_const.sv"),
+            },
+            vericore_ir::ChildInstance {
+                instance_name: "u_plo".to_string(),
+                module_name: "tie_lo".to_string(),
+                param_overrides: Vec::new(),
+                connections: vec![vericore_ir::PortConnection {
+                    port_name: "y".to_string(),
+                    expr_text: "y_part[3:0]".to_string(),
+                    connected_signal: Some("y_part".to_string()),
+                    span: SourceSpan::synthetic("top_const.sv"),
+                }],
+                span: SourceSpan::synthetic("top_const.sv"),
+            },
+            vericore_ir::ChildInstance {
+                instance_name: "u_phi".to_string(),
+                module_name: "dyn_hi".to_string(),
+                param_overrides: Vec::new(),
+                connections: vec![vericore_ir::PortConnection {
+                    port_name: "y".to_string(),
+                    expr_text: "y_part[7:4]".to_string(),
+                    connected_signal: Some("y_part".to_string()),
+                    span: SourceSpan::synthetic("top_const.sv"),
+                }],
+                span: SourceSpan::synthetic("top_const.sv"),
+            },
+        ];
+
+        let mut irs = BTreeMap::new();
+        let mut ilms = BTreeMap::new();
+        ilms.insert("top_const".to_string(), top_ir.ilm.clone());
+        irs.insert("top_const".to_string(), top_ir);
+        irs.insert("tie_lo".to_string(), lo_ir);
+        ilms.insert("tie_lo".to_string(), lo_ilm);
+        irs.insert("tie_hi".to_string(), hi_ir);
+        ilms.insert("tie_hi".to_string(), hi_ilm);
+        irs.insert("dyn_hi".to_string(), dyn_ir);
+        ilms.insert("dyn_hi".to_string(), dyn_ilm);
+
+        let composed = compose_hierarchical_vcilm(
+            "top_const",
+            &irs,
+            &ilms,
+            top_stub,
+            None,
+            None,
+            &BTreeMap::new(),
+            &GraphBuildOptions::default(),
+            Vec::new(),
+        )
+        .expect("compose sliced const outputs");
+
+        let y_full: Vec<&ConstPortSlice> = composed
+            .ilm
+            .const_outputs
+            .iter()
+            .filter(|c| c.port_name == "y_full")
+            .collect();
+        assert_eq!(
+            y_full.len(),
+            1,
+            "expected combined full constant for y_full, got {y_full:?}"
+        );
+        assert_eq!(y_full[0].msb, 7);
+        assert_eq!(y_full[0].lsb, 0);
+        assert_eq!(y_full[0].const_value, "8'hf0");
+
+        let y_part: Vec<&ConstPortSlice> = composed
+            .ilm
+            .const_outputs
+            .iter()
+            .filter(|c| c.port_name == "y_part")
+            .collect();
+        assert_eq!(
+            y_part.len(),
+            1,
+            "expected single partial slice for y_part, got {y_part:?}"
+        );
+        assert_eq!(y_part[0].msb, 3);
+        assert_eq!(y_part[0].lsb, 0);
+        assert_eq!(y_part[0].const_value, "4'h0");
     }
 }

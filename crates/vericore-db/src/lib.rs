@@ -1338,16 +1338,34 @@ impl VeriCoreDb {
             .get(canonical)
             .cloned()
             .unwrap_or_default();
-        let prev_ilms: HashMap<String, LintIlm> = old_mods
+
+        // Snapshot ALL VHDL entities (not only those declared directly in `canonical`) so edits to
+        // package-only VHDL files detect every downstream entity whose interface, port widths,
+        // internal widths, symbols, or diagnostics changed!
+        let prev_vhdl_entities = self.vhdl_entities.clone();
+        let prev_all_ilms: HashMap<String, LintIlm> = prev_vhdl_entities
             .iter()
             .filter_map(|m| self.ilms.get(m).cloned().map(|ilm| (m.clone(), ilm)))
             .collect();
-        let mut old_parents: BTreeSet<String> = BTreeSet::new();
-        for m in &old_mods {
-            if let Some(ps) = self.dag.parents.get(m) {
-                old_parents.extend(ps.iter().cloned());
-            }
-        }
+        let prev_all_irs: HashMap<String, ModuleIr> = prev_vhdl_entities
+            .iter()
+            .filter_map(|m| self.irs.get(m).cloned().map(|ir| (m.clone(), ir)))
+            .collect();
+        let prev_all_parents: HashMap<String, BTreeSet<String>> = prev_vhdl_entities
+            .iter()
+            .map(|m| {
+                (
+                    m.clone(),
+                    self.dag.parents.get(m).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let mut pkg_names_in_file: BTreeSet<String> = self
+            .package_to_file
+            .iter()
+            .filter(|(_, p)| p.as_path() == canonical)
+            .map(|(k, _)| k.to_ascii_lowercase())
+            .collect();
 
         self.vhdl_file_hashes
             .insert(canonical.to_path_buf(), new_hash);
@@ -1358,6 +1376,13 @@ impl VeriCoreDb {
         self.inject_liberty_cells();
         self.rebuild_dag();
 
+        for (k, p) in &self.package_to_file {
+            if p.as_path() == canonical {
+                pkg_names_in_file.insert(k.to_ascii_lowercase());
+            }
+        }
+        let is_pkg_file = !pkg_names_in_file.is_empty();
+
         let new_mods: Vec<String> = self
             .dag
             .file_to_modules
@@ -1367,27 +1392,56 @@ impl VeriCoreDb {
 
         let mut any_hash_changed = old_mods != new_mods;
         let mut tier2_triggers: BTreeSet<String> = BTreeSet::new();
-        if any_hash_changed {
-            tier2_triggers.extend(old_parents);
-        }
+        let mut affected_vhdl: BTreeSet<String> = new_mods.iter().cloned().collect();
 
-        for m in &new_mods {
-            let changed = match (prev_ilms.get(m), self.ilms.get(m)) {
+        let all_vhdl_names: BTreeSet<String> = prev_vhdl_entities
+            .union(&self.vhdl_entities)
+            .cloned()
+            .collect();
+
+        for m in &all_vhdl_names {
+            let iface_changed = match (prev_all_ilms.get(m), self.ilms.get(m)) {
                 (Some(prev), Some(curr)) => {
                     prev.interface_hash != curr.interface_hash
                         || prev.summary_hash != curr.summary_hash
                 }
                 _ => true,
             };
-            if changed {
+            let ir_changed = prev_all_irs.get(m) != self.irs.get(m);
+
+            if iface_changed {
                 any_hash_changed = true;
+                if self.vhdl_entities.contains(m) {
+                    affected_vhdl.insert(m.clone());
+                }
+                if let Some(ps) = prev_all_parents.get(m) {
+                    tier2_triggers.extend(ps.iter().cloned());
+                }
                 if let Some(ps) = self.dag.parents.get(m) {
                     tier2_triggers.extend(ps.iter().cloned());
+                }
+            } else if ir_changed && self.vhdl_entities.contains(m) {
+                affected_vhdl.insert(m.clone());
+            }
+        }
+
+        // For package-only VHDL edits, also include every VHDL consumer whose source references any
+        // package defined in `canonical` so LSP symbol/hover spans stay synchronized even when
+        // only package comments/line positions shifted.
+        if is_pkg_file {
+            for m in &self.vhdl_entities {
+                if let Some(mfile) = self.dag.module_to_file.get(m)
+                    && let Some(src) = self.file_contents.get(mfile)
+                {
+                    let lower = src.to_ascii_lowercase();
+                    if pkg_names_in_file.iter().any(|pkg| lower.contains(pkg)) {
+                        affected_vhdl.insert(m.clone());
+                    }
                 }
             }
         }
 
-        let mut reelaborated = new_mods;
+        let mut reelaborated: Vec<String> = affected_vhdl.into_iter().collect();
         if any_hash_changed && !tier2_triggers.is_empty() {
             let parent_reelab = self.reelaborate_dirty_cone(tier2_triggers)?;
             for m in parent_reelab {
