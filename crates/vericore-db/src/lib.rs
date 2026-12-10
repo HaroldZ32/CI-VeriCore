@@ -15,7 +15,7 @@ pub use vericore_slang_bridge::BridgeMetrics;
 use cache::{ilm_cache_path, try_load_valid_ilm, write_ilm_record_atomic};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -156,6 +156,7 @@ pub struct VeriCoreDb {
     module_stubs: BTreeMap<String, StoredStub>,
     ilms: BTreeMap<String, LintIlm>,
     irs: BTreeMap<String, ModuleIr>,
+    specialized_irs: BTreeMap<(String, u64), ModuleIr>,
     cached_diagnostics: HashMap<String, Vec<Diagnostic>>,
 }
 
@@ -199,6 +200,7 @@ impl VeriCoreDb {
             module_stubs: BTreeMap::new(),
             ilms: BTreeMap::new(),
             irs: BTreeMap::new(),
+            specialized_irs: BTreeMap::new(),
             cached_diagnostics: HashMap::new(),
         };
 
@@ -678,6 +680,7 @@ impl VeriCoreDb {
 
         // Remove stale stubs for modules that disappeared from this file.
         for old_mod in &old_declared_modules {
+            self.specialized_irs.retain(|(m, _), _| m != old_mod);
             if !new_declared_modules.contains(old_mod) {
                 self.module_stubs.remove(old_mod);
                 self.ilms.remove(old_mod);
@@ -700,6 +703,7 @@ impl VeriCoreDb {
 
         // Package edits conservatively propagate as Tier2InterfaceChange across package dependents.
         if !old_declared_packages.is_empty() || !new_declared_packages.is_empty() {
+            self.specialized_irs.clear();
             let mut seed_pkgs: BTreeSet<String> = BTreeSet::new();
             seed_pkgs.extend(old_declared_packages);
             seed_pkgs.extend(new_declared_packages);
@@ -1105,9 +1109,16 @@ impl VeriCoreDb {
     fn compute_child_interface_hashes(&self, module_name: &str) -> (BTreeMap<String, u64>, bool) {
         let mut hashes = BTreeMap::new();
         let mut all_ready = true;
+        let parent_file = self.dag.module_to_file.get(module_name);
         if let Some(children) = self.dag.children.get(module_name) {
             for child in children {
                 if child == module_name {
+                    continue;
+                }
+                // Modules declared in the same source file are already covered by `source_content_hash`
+                // and elaborated directly without stubbing; excluding them avoids artificial same-file
+                // cycles that prevent 100% warm-cache hits on multi-module files.
+                if parent_file.is_some() && self.dag.module_to_file.get(child) == parent_file {
                     continue;
                 }
                 if !self.dag.modules.contains(child) {
@@ -1202,7 +1213,122 @@ impl VeriCoreDb {
         (needed_pkg_files, excluded_modules)
     }
 
+    /// Elaborates (or fetches from memo cache) a parameter-specialized [`ModuleIr`] for
+    /// `module_name` using `param_overrides` (`(param_name, sv_literal_value)` pairs).
+    ///
+    /// Returns `Ok(None)` if `module_name` is not an RTL module in this DB or if specialization
+    /// fails to resolve ports cleanly (allowing callers to safely fall back to the default IR).
+    pub fn elaborate_specialized(
+        &mut self,
+        module_name: &str,
+        param_overrides: &[(String, String)],
+    ) -> Result<Option<ModuleIr>, DbError> {
+        if param_overrides.is_empty() {
+            return self.ensure_ir(module_name).map(|o| o.cloned());
+        }
+        if !self.dag.module_to_file.contains_key(module_name)
+            || self.is_explicit_blackbox_module(module_name)
+        {
+            return Ok(None);
+        }
+        let param_hash = hash_param_overrides(param_overrides);
+        let cache_key = (module_name.to_string(), param_hash);
+        if let Some(cached) = self.specialized_irs.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
+
+        let borrowed: Vec<(&str, &str)> = param_overrides
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let Ok(ir) = self.elaborate_module_internal_with_params(module_name, &borrowed) else {
+            return Ok(None);
+        };
+        let default_had_ports = self
+            .ilms
+            .get(module_name)
+            .is_some_and(|ilm| !ilm.ports.is_empty());
+        if default_had_ports && ir.ilm.ports.is_empty() {
+            return Ok(None);
+        }
+        self.specialized_irs.insert(cache_key, ir.clone());
+        Ok(Some(ir))
+    }
+
+    /// Builds parameter-specialized `(graph_irs, graph_ilms)` maps for cross-module graph analysis.
+    ///
+    /// For any child instance carrying `param_overrides`, elaborates (and memoizes) the unique
+    /// specialized variant up to `max_specs` total specializations, rewriting that child's
+    /// `module_name` inside the returned `graph_irs` copy to `<orig>$p_<hash>` so parameterized
+    /// `generate if` blocks (e.g. bypass vs registered pipeline stages) match actual call sites.
+    pub fn specialized_graph_inputs(
+        &mut self,
+        base_irs: &BTreeMap<String, ModuleIr>,
+        max_specs: usize,
+    ) -> (BTreeMap<String, ModuleIr>, BTreeMap<String, LintIlm>) {
+        let mut graph_irs = base_irs.clone();
+        let mut graph_ilms = self.ilms.clone();
+        let mut queue: VecDeque<String> = base_irs.keys().cloned().collect();
+        let mut spec_count: usize = 0;
+
+        while let Some(mod_key) = queue.pop_front() {
+            let child_specs: Vec<_> = {
+                let Some(ir) = graph_irs.get(&mod_key) else {
+                    continue;
+                };
+                ir.instances
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        !c.param_overrides.is_empty() && base_irs.contains_key(&c.module_name)
+                    })
+                    .map(|(idx, c)| (idx, c.module_name.clone(), c.param_overrides.clone()))
+                    .collect()
+            };
+
+            let mut rewrites: Vec<(usize, String)> = Vec::new();
+            for (idx, child_mod, overrides) in child_specs {
+                let phash = hash_param_overrides(&overrides);
+                let spec_key = format!("{child_mod}$p_{phash:016x}");
+                if !graph_irs.contains_key(&spec_key) {
+                    if spec_count >= max_specs {
+                        continue;
+                    }
+                    if let Ok(Some(spec_ir)) = self.elaborate_specialized(&child_mod, &overrides) {
+                        graph_ilms.insert(spec_key.clone(), spec_ir.ilm.clone());
+                        graph_irs.insert(spec_key.clone(), spec_ir);
+                        queue.push_back(spec_key.clone());
+                        spec_count += 1;
+                    } else {
+                        continue;
+                    }
+                }
+                rewrites.push((idx, spec_key));
+            }
+
+            if !rewrites.is_empty()
+                && let Some(ir) = graph_irs.get_mut(&mod_key)
+            {
+                for (idx, spec_key) in rewrites {
+                    if let Some(child) = ir.instances.get_mut(idx) {
+                        child.module_name = spec_key;
+                    }
+                }
+            }
+        }
+
+        (graph_irs, graph_ilms)
+    }
+
     fn elaborate_module_internal(&mut self, module_name: &str) -> Result<ModuleIr, DbError> {
+        self.elaborate_module_internal_with_params(module_name, &[])
+    }
+
+    fn elaborate_module_internal_with_params(
+        &mut self,
+        module_name: &str,
+        param_overrides: &[(&str, &str)],
+    ) -> Result<ModuleIr, DbError> {
         let target_file = self
             .dag
             .module_to_file
@@ -1262,7 +1388,7 @@ impl VeriCoreDb {
             target_file: target_rec.path_str.as_str(),
             package_files: &package_file_strs,
             child_stubs: &stub_inputs,
-            param_overrides: &[],
+            param_overrides,
         })?;
         self.filter_blackbox_diagnostics(&mut ir);
         Ok(ir)
@@ -1312,6 +1438,7 @@ impl VeriCoreDb {
 
             self.persist_ilm_record(&mod_name, &file_path, &new_ilm, &ir.diagnostics)?;
             self.cached_diagnostics.remove(&mod_name);
+            self.specialized_irs.retain(|(m, _), _| m != &mod_name);
             self.ilms.insert(mod_name.clone(), new_ilm);
             self.irs.insert(mod_name.clone(), ir);
             reelaborated.push(mod_name.clone());
@@ -1338,6 +1465,22 @@ impl VeriCoreDb {
 }
 
 type ParsedFileTuple = (PathBuf, String, String, FileParseSummary);
+
+fn hash_param_overrides(overrides: &[(String, String)]) -> u64 {
+    let mut sorted: Vec<(&str, &str)> = overrides
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    sorted.sort_unstable();
+    let mut buf = Vec::new();
+    for (k, v) in sorted {
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(b'=');
+        buf.extend_from_slice(v.as_bytes());
+        buf.push(0);
+    }
+    fnv1a_64(&buf)
+}
 
 fn parallel_parse_files(
     unique_files: &[PathBuf],

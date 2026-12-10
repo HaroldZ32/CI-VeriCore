@@ -373,3 +373,97 @@ endmodule
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tier1_did_change_updates_l1_l2_fast_and_did_save_refreshes_l3() {
+    let dir = temp_dir("tier1_save");
+    let child_path = dir.join("leaf.sv");
+    let top_path = dir.join("top.sv");
+
+    fs::write(
+        &child_path,
+        r#"module leaf (
+    input  logic [7:0] a,
+    output logic [3:0] y
+);
+    assign y = a[3:0];
+endmodule
+"#,
+    )
+    .expect("write leaf");
+    fs::write(
+        &top_path,
+        r#"module top (
+    input  logic [7:0] din,
+    output logic [3:0] dout
+);
+    leaf u_leaf (.a(din), .y(dout));
+endmodule
+"#,
+    )
+    .expect("write top");
+
+    let mut srv = vericore_rpc::VeriCoreServer::new(ServerConfig {
+        root_dir: Some(dir.clone()),
+        cache_dir: Some(dir.join(".cache")),
+        source_files: vec![child_path.clone(), top_path.clone()],
+        ..ServerConfig::default()
+    });
+    let summary = srv.build_index().expect("build index");
+    assert_eq!(summary["total_modules"], 2);
+
+    // 1. Tier-1 body-only `didChange` (preserving `leaf` ILM feedthrough `a[3:0] -> y[3:0]`)
+    //    introduces both an internal L2 width truncation AND an internal L3 comb loop.
+    //    Fast Tier-1 `didChange` must immediately publish L2 truncation while deferring L3 rebuild.
+    let edited = r#"module leaf (
+    input  logic [7:0] a,
+    output logic [3:0] y
+);
+    logic [3:0] trunc_w;
+    logic loop_w;
+    assign trunc_w = 8'hAA;
+    assign loop_w = ~loop_w;
+    assign y = a[3:0];
+endmodule
+"#;
+    let leaf_uri = path_to_uri(&child_path);
+    let (pub_msgs, _) = srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": leaf_uri, "version": 2 },
+            "contentChanges": [{ "text": edited }]
+        }
+    }));
+    assert!(!pub_msgs.is_empty());
+    let diags = pub_msgs[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("diags");
+    assert!(
+        diags.iter().any(|d| d["code"] == "VC-L2-WIDTH-TRUNC"),
+        "Tier-1 didChange must immediately update L2 diagnostics: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d["code"] == "VC-L3-COMB-LOOP"),
+        "Tier-1 didChange must defer full L3 DesignGraph rebuild until didSave"
+    );
+
+    // 2. `didSave` refreshes full L3 `DesignGraph` so `VC-L3-COMB-LOOP` now appears!
+    let (save_msgs, _) = srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didSave",
+        "params": {
+            "textDocument": { "uri": leaf_uri },
+            "text": edited
+        }
+    }));
+    let save_diags = save_msgs[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("save diags");
+    assert!(
+        save_diags.iter().any(|d| d["code"] == "VC-L3-COMB-LOOP"),
+        "didSave must rebuild L3 DesignGraph and publish VC-L3-COMB-LOOP: {save_diags:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

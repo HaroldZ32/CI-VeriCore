@@ -31,12 +31,17 @@ impl ModuleDag {
         let mut unvisited: BTreeSet<String> = self.modules.clone();
 
         for module in &self.modules {
+            let mod_file = self.module_to_file.get(module);
             let count = self
                 .children
                 .get(module)
                 .map(|kids| {
                     kids.iter()
-                        .filter(|kid| *kid != module && self.modules.contains(*kid))
+                        .filter(|kid| {
+                            *kid != module
+                                && self.modules.contains(*kid)
+                                && (mod_file.is_none() || self.module_to_file.get(*kid) != mod_file)
+                        })
                         .count()
                 })
                 .unwrap_or(0);
@@ -68,9 +73,13 @@ impl ModuleDag {
                 }
                 emitted.push(next.clone());
 
+                let next_file = self.module_to_file.get(&next);
                 if let Some(parents) = self.parents.get(&next) {
                     for parent in parents {
-                        if !unvisited.contains(parent) || parent == &next {
+                        if !unvisited.contains(parent)
+                            || parent == &next
+                            || (next_file.is_some() && self.module_to_file.get(parent) == next_file)
+                        {
                             continue;
                         }
                         if let Some(rem) = remaining_children.get_mut(parent) {

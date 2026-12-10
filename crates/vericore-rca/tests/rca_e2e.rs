@@ -126,3 +126,59 @@ endmodule
     assert!(cone.edges.iter().any(|e| e.is_loop_edge));
     assert!(cone.nodes.iter().all(|n| n.span.is_valid()));
 }
+
+#[test]
+fn cluster_findings_scales_linearly_on_large_graph() {
+    use std::time::Instant;
+    use vericore_ir::{DiagSeverity, HierPath, SourceSpan};
+    use vericore_rules::{RuleFinding, RuleTier};
+
+    let mut graph = DesignGraph::default();
+    for i in 0..2000usize {
+        let h = format!("soc_top.u_blk_{}", i / 20);
+        let n = format!("net_{i}");
+        graph
+            .node_spans
+            .insert((h, n), SourceSpan::synthetic("a.v"));
+    }
+
+    let mut findings = Vec::with_capacity(2000);
+    for i in 0..1900usize {
+        findings.push(RuleFinding {
+            rule_id: "VC-L1-LINE-STYLE".to_string(),
+            rule_name: "Line style".to_string(),
+            tier: RuleTier::L1,
+            severity: DiagSeverity::Info,
+            message: "line too long".to_string(),
+            span: SourceSpan::synthetic("a.v"),
+            hier_path: HierPath::new(format!("soc_top.u_blk_{}", i / 20)),
+            signal: None,
+            ast_fingerprint: format!("fp_style_{i}"),
+            ref_tags: Vec::new(),
+            quick_fix: None,
+        });
+    }
+    for i in 0..100usize {
+        findings.push(RuleFinding {
+            rule_id: "VC-L2-UNDRIVEN-SIGNAL".to_string(),
+            rule_name: "Undriven".to_string(),
+            tier: RuleTier::L2,
+            severity: DiagSeverity::Warning,
+            message: format!("net_{i} undriven"),
+            span: SourceSpan::synthetic("a.v"),
+            hier_path: HierPath::new(format!("soc_top.u_blk_{}.net_{i}", i / 20)),
+            signal: Some(format!("net_{i}")),
+            ast_fingerprint: format!("fp_undrv_{i}"),
+            ref_tags: Vec::new(),
+            quick_fix: None,
+        });
+    }
+
+    let t0 = Instant::now();
+    let (_clusters, _map) = cluster_findings(&graph, &findings);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        elapsed_ms < 250.0,
+        "cluster_findings took {elapsed_ms:.2} ms on 2000 nodes/findings (expected <250ms)"
+    );
+}

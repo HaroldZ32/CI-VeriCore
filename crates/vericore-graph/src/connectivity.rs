@@ -1,7 +1,7 @@
 //! Hierarchical connectivity, cross-boundary multi-driver, undriven/unloaded terminal,
 //! unresolved blackbox, `.lib` `dont_use`, and constant-flop checks.
 
-use crate::comb_loop::{InstNode, extract_conn_signals};
+use crate::comb_loop::{InstNode, clean_module_name, extract_conn_signals};
 use crate::model::{
     ConstFlopIssue, DontUseCellIssue, GraphIssues, HierMultiDrivenIssue, UndrivenInTermIssue,
     UnloadedOutTermIssue, UnresolvedBboxIssue,
@@ -31,10 +31,19 @@ pub(crate) fn analyze_connectivity(
     sources: &BTreeMap<String, String>,
     issues: &mut GraphIssues,
 ) {
+    let mut seen_unconstrained_mods: HashSet<&str> = HashSet::new();
     for inst in instances {
+        let has_hier_constraint = constraints.is_some_and(|cs| {
+            let prefix = format!("{}.", inst.hier);
+            cs.case_analyses.keys().any(|k| k.starts_with(&prefix))
+        });
+        if !has_hier_constraint && !seen_unconstrained_mods.insert(inst.module_name.as_str()) {
+            continue;
+        }
         let Some(ir) = irs.get(&inst.module_name) else {
             continue;
         };
+        let clean_mod = clean_module_name(&inst.module_name);
 
         let mut input_ports: HashSet<&str> = HashSet::new();
         let mut output_ports: HashSet<&str> = HashSet::new();
@@ -84,11 +93,15 @@ pub(crate) fn analyze_connectivity(
         }
 
         for drv in &ir.drivers {
+            let clean_hier = drv
+                .driver_hier
+                .strip_suffix("!init")
+                .unwrap_or(&drv.driver_hier);
             drivers_by_net
                 .entry(drv.target_net.clone())
                 .or_default()
                 .push(DriverRecord {
-                    source_desc: drv.driver_hier.clone(),
+                    source_desc: clean_hier.to_string(),
                     msb: drv.msb,
                     lsb: drv.lsb,
                     is_three_state: false,
@@ -104,13 +117,14 @@ pub(crate) fn analyze_connectivity(
         let mut child_outputs_to_check: Vec<(&str, &str, &str, String, SourceSpan)> = Vec::new();
 
         for child in &ir.instances {
-            let child_lib_cell = lib_db.and_then(|db| db.get_cell(&child.module_name));
+            let clean_child_mod = clean_module_name(&child.module_name);
+            let child_lib_cell = lib_db.and_then(|db| db.get_cell(&clean_child_mod));
             if let Some(cell) = child_lib_cell
                 && cell.dont_use
             {
                 issues.dont_use_cells.push(DontUseCellIssue {
                     hier_path: format!("{}.{}", inst.hier, child.instance_name),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     instance_name: child.instance_name.clone(),
                     cell_name: cell.name.clone(),
                     span: child.span.clone(),
@@ -120,14 +134,14 @@ pub(crate) fn analyze_connectivity(
             let is_known_rtl = irs.contains_key(&child.module_name);
             let is_known_ilm = ilms.contains_key(&child.module_name);
             let is_known_lib = child_lib_cell.is_some();
-            let is_declared_bbox = constraints.is_some_and(|c| c.is_blackbox(&child.module_name));
+            let is_declared_bbox = constraints.is_some_and(|c| c.is_blackbox(&clean_child_mod));
 
             if !is_known_rtl && !is_known_ilm && !is_known_lib && !is_declared_bbox {
                 issues.unresolved_bboxes.push(UnresolvedBboxIssue {
                     hier_path: format!("{}.{}", inst.hier, child.instance_name),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     instance_name: child.instance_name.clone(),
-                    child_module: child.module_name.clone(),
+                    child_module: clean_child_mod,
                     span: child.span.clone(),
                 });
                 // Treat all connected signals on an unresolved bbox conservatively as both
@@ -293,12 +307,8 @@ pub(crate) fn analyze_connectivity(
                         continue;
                     }
                     // At least one must be an instance output (contains `.` not starting with module_name).
-                    let i_is_child = !non_tri[i]
-                        .source_desc
-                        .starts_with(&format!("{}.", ir.module_name));
-                    let j_is_child = !non_tri[j]
-                        .source_desc
-                        .starts_with(&format!("{}.", ir.module_name));
+                    let i_is_child = !non_tri[i].source_desc.starts_with(&format!("{clean_mod}."));
+                    let j_is_child = !non_tri[j].source_desc.starts_with(&format!("{clean_mod}."));
                     if (i_is_child || j_is_child)
                         && ranges_overlap(
                             non_tri[i].msb,
@@ -314,7 +324,7 @@ pub(crate) fn analyze_connectivity(
             if has_overlap {
                 issues.hier_multi_driven.push(HierMultiDrivenIssue {
                     hier_path: format!("{}.{net}", inst.hier),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     net: net.clone(),
                     drivers: distinct_sources,
                     span: non_tri[0].span.clone(),
@@ -331,9 +341,9 @@ pub(crate) fn analyze_connectivity(
             if !is_driven {
                 issues.undriven_in_terms.push(UndrivenInTermIssue {
                     hier_path: format!("{}.{inst_name}.{port_name}", inst.hier),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     instance_name: inst_name.to_string(),
-                    child_module: child_mod.to_string(),
+                    child_module: clean_module_name(child_mod),
                     port_name: port_name.to_string(),
                     net: sig,
                     span,
@@ -349,9 +359,9 @@ pub(crate) fn analyze_connectivity(
             if !is_loaded {
                 issues.unloaded_out_terms.push(UnloadedOutTermIssue {
                     hier_path: format!("{}.{inst_name}.{port_name}", inst.hier),
-                    module_name: inst.module_name.clone(),
+                    module_name: clean_mod.clone(),
                     instance_name: inst_name.to_string(),
-                    child_module: child_mod.to_string(),
+                    child_module: clean_module_name(child_mod),
                     port_name: port_name.to_string(),
                     net: sig,
                     span,
@@ -389,8 +399,15 @@ fn check_const_flops(
         }
     }
 
+    let mut loads_by_consumer: HashMap<&str, Vec<&vericore_ir::BitLoadEdge>> = HashMap::new();
     let mut loads_by_line: HashMap<u32, Vec<&vericore_ir::BitLoadEdge>> = HashMap::new();
     for load in &ir.loads {
+        if load.consumer.contains('@') {
+            loads_by_consumer
+                .entry(load.consumer.as_str())
+                .or_default()
+                .push(load);
+        }
         loads_by_line
             .entry(load.span.start_line)
             .or_default()
@@ -398,28 +415,53 @@ fn check_const_flops(
     }
 
     for (target, drvs) in seq_by_target {
-        // Every sequential driver for `target` must be constant (so reset `q <= 0` + data `q <= d` does NOT fire!).
+        // Every sequential driver for `target` must write the SAME constant value
+        // (so reset `q <= 1'b0` + set `q <= 1'b1` toggling flags do NOT false-positive, while
+        // `q <= 1'b0` + `q <= tie_lo` where `tie_lo == 1'b0` DOES fire!).
         let mut all_const = true;
-        let mut observed_const: Option<String> = None;
+        let mut distinct_vals: HashSet<String> = HashSet::new();
+        let mut display_const: Option<String> = None;
 
         for drv in &drvs {
             let line = src_lines
                 .get(drv.span.start_line.saturating_sub(1) as usize)
                 .copied()
                 .unwrap_or("");
-            let line_loads = loads_by_line
-                .get(&drv.span.start_line)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let lookup_hier = drv
+                .driver_hier
+                .strip_suffix("!init")
+                .unwrap_or(&drv.driver_hier);
+            let line_loads = if lookup_hier.contains('@') {
+                loads_by_consumer
+                    .get(lookup_hier)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                loads_by_line
+                    .get(&drv.span.start_line)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
+
+            let raw_rhs = line
+                .split_once("<=")
+                .map(|(_, rhs)| {
+                    rhs.split("//")
+                        .next()
+                        .unwrap_or(rhs)
+                        .split(';')
+                        .next()
+                        .unwrap_or(rhs)
+                        .trim()
+                })
+                .unwrap_or("");
 
             if line_loads.is_empty() {
                 // Pure literal assignment like `q <= 1'b0;` or `q <= 8'hAA;`.
-                if let Some((_, rhs)) = line.split_once("<=") {
-                    let lit = rhs.trim().trim_end_matches(';').trim();
-                    if looks_like_constant_expr(lit) {
-                        observed_const = Some(lit.to_string());
-                        continue;
-                    }
+                if looks_like_constant_expr(raw_rhs) {
+                    distinct_vals.insert(normalize_const_value(raw_rhs));
+                    display_const.get_or_insert_with(|| raw_rhs.to_string());
+                    continue;
                 }
                 all_const = false;
                 break;
@@ -430,8 +472,30 @@ fn check_const_flops(
                 .iter()
                 .all(|l| const_nets.contains_key(&l.source_net));
             if all_loads_const {
-                if let Some(cval) = const_nets.get(&line_loads[0].source_net) {
-                    observed_const = Some(cval.clone());
+                if line_loads.len() == 1
+                    && (raw_rhs.is_empty() || raw_rhs == line_loads[0].source_net)
+                    && let Some(cval) = const_nets.get(&line_loads[0].source_net)
+                {
+                    distinct_vals.insert(normalize_const_value(cval));
+                    display_const.get_or_insert_with(|| cval.clone());
+                } else {
+                    // Non-trivial expression over constant nets: keep expression canonicalized so
+                    // distinct constant expressions (`const_a` vs `~const_a`) do not collapse.
+                    let key = if raw_rhs.is_empty() {
+                        format!(
+                            "const_expr:{}",
+                            const_nets
+                                .get(&line_loads[0].source_net)
+                                .map(String::as_str)
+                                .unwrap_or("?")
+                        )
+                    } else {
+                        format!("expr:{raw_rhs}")
+                    };
+                    distinct_vals.insert(key);
+                    if let Some(cval) = const_nets.get(&line_loads[0].source_net) {
+                        display_const.get_or_insert_with(|| cval.clone());
+                    }
                 }
             } else {
                 all_const = false;
@@ -439,16 +503,55 @@ fn check_const_flops(
             }
         }
 
-        if all_const && let Some(cval) = observed_const {
+        if all_const
+            && distinct_vals.len() == 1
+            && let Some(cval) = display_const
+        {
             issues.const_flops.push(ConstFlopIssue {
                 hier_path: format!("{}.{target}", inst.hier),
-                module_name: inst.module_name.clone(),
+                module_name: clean_module_name(&inst.module_name),
                 target_net: target.to_string(),
                 const_value: cval,
                 span: drvs[0].span.clone(),
             });
         }
     }
+}
+
+fn normalize_const_value(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .trim_matches(|c| c == '(' || c == ')')
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect();
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+    if let Some((_size_part, radix_and_digits)) = cleaned.split_once('\'') {
+        let lower = radix_and_digits.to_ascii_lowercase();
+        let rest = lower.strip_prefix('s').unwrap_or(&lower);
+        let (radix, digits) = match rest.as_bytes().first().copied() {
+            Some(b'b') => (2u32, &rest[1..]),
+            Some(b'o') => (8u32, &rest[1..]),
+            Some(b'd') => (10u32, &rest[1..]),
+            Some(b'h') => (16u32, &rest[1..]),
+            Some(b'0') if rest.len() == 1 => return "0".to_string(),
+            Some(b'1') if rest.len() == 1 => return "1".to_string(),
+            _ => return lower,
+        };
+        if !digits.is_empty()
+            && !digits.contains(['x', 'z', '?'])
+            && let Ok(val) = u128::from_str_radix(digits, radix)
+        {
+            return val.to_string();
+        }
+        return format!("'{rest}");
+    }
+    if let Ok(val) = cleaned.parse::<u128>() {
+        return val.to_string();
+    }
+    cleaned.to_ascii_lowercase()
 }
 
 fn ranges_overlap(a_msb: u32, a_lsb: u32, b_msb: u32, b_lsb: u32) -> bool {

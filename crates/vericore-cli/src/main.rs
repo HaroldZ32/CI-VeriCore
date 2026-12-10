@@ -774,14 +774,15 @@ fn evaluate_db_findings(
         }
     }
 
-    // Build cross-module L3 bit-level graph and evaluate L3 rules.
+    // Build cross-module L3 bit-level graph with parameter-specialized child variants and evaluate L3 rules.
+    let (graph_irs, graph_ilms) = db.specialized_graph_inputs(&irs_map, 256);
     let graph_opts = GraphBuildOptions {
         max_logic_depth: policy.max_logic_depth,
         ..GraphBuildOptions::default()
     };
     let graph = DesignGraph::build(
-        &irs_map,
-        db.all_ilms(),
+        &graph_irs,
+        &graph_ilms,
         db.lib_db(),
         db.constraints(),
         &sources_map,

@@ -568,7 +568,9 @@ fn parse_tabular_text_baseline(raw: &str, tag_map: &HashMap<String, String>) -> 
         let mut rule_tok: Option<&str> = None;
         let mut severity = "Warning";
         for &tok in &tokens[..file_idx] {
-            if tok.starts_with('[') && tok.ends_with(']') {
+            if (tok.starts_with('[') && tok.ends_with(']'))
+                || tok.chars().all(|c| c.is_ascii_digit())
+            {
                 continue;
             }
             let low = tok.to_ascii_lowercase();

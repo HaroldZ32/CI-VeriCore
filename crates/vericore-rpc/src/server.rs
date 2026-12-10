@@ -2,7 +2,7 @@
 
 use crate::sarif::export_sarif_with_clusters;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use vericore_db::{DbConfig, EditTier, VeriCoreDb, parse_filelist};
@@ -55,10 +55,13 @@ pub struct VeriCoreServer {
     db: Option<VeriCoreDb>,
     index: SymbolIndex,
     design_graph: DesignGraph,
+    module_findings: BTreeMap<String, Vec<RuleFinding>>,
+    l3_findings: Vec<RuleFinding>,
     clusters: Vec<RootCauseCluster>,
     finding_clusters: BTreeMap<usize, String>,
     open_buffers: BTreeMap<PathBuf, String>,
     evaluated_findings: Vec<EvaluatedFinding>,
+    finding_file_keys: Vec<String>,
     last_audit: WaiverAuditReport,
     revision: u64,
     shutdown_requested: bool,
@@ -104,10 +107,13 @@ impl VeriCoreServer {
             db: None,
             index: SymbolIndex::default(),
             design_graph: DesignGraph::default(),
+            module_findings: BTreeMap::new(),
+            l3_findings: Vec::new(),
             clusters: Vec::new(),
             finding_clusters: BTreeMap::new(),
             open_buffers: BTreeMap::new(),
             evaluated_findings: Vec::new(),
+            finding_file_keys: Vec::new(),
             last_audit: WaiverAuditReport {
                 total_findings: 0,
                 waived_findings: 0,
@@ -612,7 +618,7 @@ impl VeriCoreServer {
         };
 
         self.open_buffers.insert(path.clone(), text.to_string());
-        self.apply_incremental_buffer(&path, text)
+        self.apply_incremental_buffer(&path, text, false)
     }
 
     fn on_did_change(&mut self, params: &Value) -> Vec<Value> {
@@ -639,7 +645,7 @@ impl VeriCoreServer {
 
         self.open_buffers
             .insert(path.clone(), last_text.to_string());
-        self.apply_incremental_buffer(&path, last_text)
+        self.apply_incremental_buffer(&path, last_text, false)
     }
 
     fn on_did_save(&mut self, params: &Value) -> Vec<Value> {
@@ -661,7 +667,7 @@ impl VeriCoreServer {
             .or_else(|| fs::read_to_string(&path).ok());
         if let Some(src) = text {
             self.open_buffers.insert(path.clone(), src.clone());
-            return self.apply_incremental_buffer(&path, &src);
+            return self.apply_incremental_buffer(&path, &src, true);
         }
         Vec::new()
     }
@@ -677,7 +683,12 @@ impl VeriCoreServer {
         }
     }
 
-    fn apply_incremental_buffer(&mut self, path: &Path, text: &str) -> Vec<Value> {
+    fn apply_incremental_buffer(
+        &mut self,
+        path: &Path,
+        text: &str,
+        refresh_l3_graph: bool,
+    ) -> Vec<Value> {
         self.revision += 1;
         let file_key = normalize_file_key(path);
         self.index
@@ -703,10 +714,29 @@ impl VeriCoreServer {
                         dirty_files.push(fp.clone());
                     }
                 }
-                if let Ok(new_idx) = SymbolIndex::build_from_db(db, &self.open_buffers) {
-                    self.index = new_idx;
+
+                let needs_full_l3 =
+                    refresh_l3_graph || edit_report.tier == EditTier::Tier2InterfaceChange;
+
+                if edit_report.tier == EditTier::Tier2InterfaceChange {
+                    if let Ok(new_idx) = SymbolIndex::build_from_db(db, &self.open_buffers) {
+                        self.index = new_idx;
+                    }
+                } else if !edit_report.reelaborated_modules.is_empty() {
+                    let _ = self.index.update_modules_from_db(
+                        db,
+                        &canon,
+                        text,
+                        &edit_report.reelaborated_modules,
+                    );
                 }
-                self.recompute_all_findings();
+
+                if needs_full_l3 {
+                    self.recompute_all_findings();
+                } else if !edit_report.reelaborated_modules.is_empty() {
+                    self.recompute_dirty_module_findings(&edit_report.reelaborated_modules);
+                }
+
                 return dirty_files
                     .iter()
                     .map(|fp| self.build_publish_notification_for_file(fp, tier))
@@ -733,35 +763,27 @@ impl VeriCoreServer {
         })]
     }
 
-    fn recompute_all_findings(&mut self) {
+    fn recompute_dirty_module_findings(&mut self, dirty_modules: &[String]) {
         let engine = RuleEngine::new(self.policy.clone());
-        let mut all_findings: Vec<RuleFinding> = Vec::new();
-        let mut sources_by_file: BTreeMap<String, String> = BTreeMap::new();
-
-        for ir in self.index.irs.values() {
-            let key = normalize_file_key(Path::new(&ir.source_file));
-            if let Some(src) = self.index.file_texts.get(&key) {
-                sources_by_file.insert(ir.source_file.clone(), src.clone());
-                all_findings.extend(engine.evaluate_module(ir, Some(src.as_str())));
+        for mod_name in dirty_modules {
+            if let Some(ir) = self.index.irs.get(mod_name) {
+                let key = normalize_file_key(Path::new(&ir.source_file));
+                let src = self.index.file_texts.get(&key).map(String::as_str);
+                let findings = engine.evaluate_module(ir, src);
+                self.module_findings.insert(mod_name.clone(), findings);
             } else {
-                all_findings.extend(engine.evaluate_module(ir, None));
+                self.module_findings.remove(mod_name);
             }
         }
+        self.refresh_evaluated_findings(false);
+    }
 
-        let graph_opts = GraphBuildOptions {
-            max_logic_depth: self.policy.max_logic_depth,
-            ..GraphBuildOptions::default()
-        };
-        let graph = DesignGraph::build(
-            &self.index.irs,
-            &self.index.ilms,
-            self.lib_db.as_ref(),
-            self.constraints.as_ref(),
-            &sources_by_file,
-            &self.config.top_modules,
-            &graph_opts,
-        );
-        all_findings.extend(engine.evaluate_design_l3(&graph, &sources_by_file));
+    fn refresh_evaluated_findings(&mut self, recompute_clusters: bool) {
+        let mut all_findings: Vec<RuleFinding> = Vec::new();
+        for list in self.module_findings.values() {
+            all_findings.extend(list.iter().cloned());
+        }
+        all_findings.extend(self.l3_findings.iter().cloned());
 
         all_findings.sort_by(|a, b| {
             a.span
@@ -772,14 +794,78 @@ impl VeriCoreServer {
                 .then_with(|| a.rule_id.cmp(&b.rule_id))
         });
 
-        let (clusters, cluster_map) = cluster_findings(&graph, &all_findings);
-        self.design_graph = graph;
-        self.clusters = clusters;
-        self.finding_clusters = cluster_map;
+        if recompute_clusters {
+            let (clusters, cluster_map) = cluster_findings(&self.design_graph, &all_findings);
+            self.clusters = clusters;
+            self.finding_clusters = cluster_map;
+        } else {
+            self.finding_clusters.clear();
+        }
 
         let (evals, audit) = apply_waivers(&self.waivers, &all_findings);
+        let mut key_cache: HashMap<String, String> = HashMap::new();
+        self.finding_file_keys = evals
+            .iter()
+            .map(|e| {
+                let raw = &e.finding.span.file;
+                if let Some(cached) = key_cache.get(raw) {
+                    cached.clone()
+                } else {
+                    let norm = normalize_file_key(Path::new(raw));
+                    key_cache.insert(raw.clone(), norm.clone());
+                    norm
+                }
+            })
+            .collect();
         self.evaluated_findings = evals;
         self.last_audit = audit;
+    }
+
+    fn recompute_all_findings(&mut self) {
+        let engine = RuleEngine::new(self.policy.clone());
+        let mut sources_by_file: BTreeMap<String, String> = BTreeMap::new();
+        self.module_findings.clear();
+
+        for (mod_name, ir) in &self.index.irs {
+            let key = normalize_file_key(Path::new(&ir.source_file));
+            let findings = if let Some(src) = self.index.file_texts.get(&key) {
+                sources_by_file.insert(ir.source_file.clone(), src.clone());
+                engine.evaluate_module(ir, Some(src.as_str()))
+            } else {
+                engine.evaluate_module(ir, None)
+            };
+            self.module_findings.insert(mod_name.clone(), findings);
+        }
+
+        let graph_opts = GraphBuildOptions {
+            max_logic_depth: self.policy.max_logic_depth,
+            ..GraphBuildOptions::default()
+        };
+        let graph = if let Some(db) = self.db.as_mut() {
+            let (graph_irs, graph_ilms) = db.specialized_graph_inputs(&self.index.irs, 256);
+            DesignGraph::build(
+                &graph_irs,
+                &graph_ilms,
+                self.lib_db.as_ref(),
+                self.constraints.as_ref(),
+                &sources_by_file,
+                &self.config.top_modules,
+                &graph_opts,
+            )
+        } else {
+            DesignGraph::build(
+                &self.index.irs,
+                &self.index.ilms,
+                self.lib_db.as_ref(),
+                self.constraints.as_ref(),
+                &sources_by_file,
+                &self.config.top_modules,
+                &graph_opts,
+            )
+        };
+        self.l3_findings = engine.evaluate_design_l3(&graph, &sources_by_file);
+        self.design_graph = graph;
+        self.refresh_evaluated_findings(true);
     }
 
     fn build_all_publish_notifications(&self, tier: u8) -> Vec<Value> {
@@ -789,9 +875,37 @@ impl VeriCoreServer {
             .map(VeriCoreDb::file_paths)
             .unwrap_or_default();
         files.sort();
+
+        // Bucket active diagnostics by canonical file key once in O(N) instead of O(files * N)
+        // `realpath()` syscalls.
+        let mut by_file: HashMap<&str, Vec<Value>> = HashMap::new();
+        for (idx, e) in self.evaluated_findings.iter().enumerate() {
+            if e.waived_by.is_some() {
+                continue;
+            }
+            if let Some(fk) = self.finding_file_keys.get(idx) {
+                let cid = self.finding_clusters.get(&idx).map(String::as_str);
+                by_file
+                    .entry(fk.as_str())
+                    .or_default()
+                    .push(evaluated_to_lsp_diag(e, tier, self.revision, cid));
+            }
+        }
+
         files
             .iter()
-            .map(|fp| self.build_publish_notification_for_file(fp, tier))
+            .map(|fp| {
+                let target_key = normalize_file_key(fp);
+                let diags = by_file.remove(target_key.as_str()).unwrap_or_default();
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {
+                        "uri": path_to_uri(fp),
+                        "diagnostics": diags,
+                    }
+                })
+            })
             .collect()
     }
 
@@ -801,9 +915,12 @@ impl VeriCoreServer {
             .evaluated_findings
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
+            .filter(|(idx, e)| {
                 e.waived_by.is_none()
-                    && normalize_file_key(Path::new(&e.finding.span.file)) == target_key
+                    && self
+                        .finding_file_keys
+                        .get(*idx)
+                        .is_some_and(|fk| fk == &target_key)
             })
             .map(|(idx, e)| {
                 let cid = self.finding_clusters.get(&idx).map(String::as_str);
@@ -1280,7 +1397,7 @@ impl VeriCoreServer {
                 .map_err(|e| (-32000, e.to_string()))?;
         }
         self.revision += 1;
-        self.recompute_all_findings();
+        self.refresh_evaluated_findings(true);
         Ok(json!({
             "ok": true,
             "active_findings": self.last_audit.active_findings,
@@ -1300,7 +1417,7 @@ impl VeriCoreServer {
                 .map_err(|e| (-32000, e.to_string()))?;
         }
         self.revision += 1;
-        self.recompute_all_findings();
+        self.refresh_evaluated_findings(true);
         Ok(json!({
             "removed": removed,
             "active_findings": self.last_audit.active_findings,
