@@ -121,6 +121,9 @@ pub(crate) fn analyze_connectivity(
             let child_lib_cell = lib_db.and_then(|db| db.get_cell(&clean_child_mod));
             if let Some(cell) = child_lib_cell
                 && cell.dont_use
+                && !cell.is_memory
+                && !cell.is_macro
+                && !cell.is_pad
             {
                 issues.dont_use_cells.push(DontUseCellIssue {
                     hier_path: format!("{}.{}", inst.hier, child.instance_name),

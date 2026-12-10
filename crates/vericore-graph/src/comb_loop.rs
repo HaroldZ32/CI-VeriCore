@@ -19,8 +19,12 @@ pub(crate) fn clean_module_name(m: &str) -> String {
     m.split("$p_").next().unwrap_or(m).to_string()
 }
 
+/// Edge weight bitflag marking bidirectional `inout` port bindings (`parent <-> child.inout`).
+/// Used to keep cross-pad loops detectable while ignoring trivial 2-hop `inout` pin bounces.
+const INOUT_BIND_EDGE: u8 = 0x80;
+
 /// Compact integer-indexed weighted bit-level directed graph (`u32` vertex IDs, zero per-edge `String` clones).
-/// Edge weights distinguish combinational logic (`1`) from pure hierarchy port crossings (`0`).
+/// Edge weights (low 7 bits) distinguish combinational logic (`1`) from pure hierarchy port crossings (`0`).
 struct BitGraph {
     sig_ids: HashMap<(String, String), u32>,
     sigs: Vec<(String, String)>,
@@ -189,8 +193,13 @@ impl BitGraph {
 
     fn finalize(&mut self) {
         for nbrs in &mut self.adj {
-            // Sort by target ascending, weight descending so dedup keeps the highest weight.
-            nbrs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            // Sort by target ascending, non-inout before inout, and logic weight descending so
+            // dedup always preserves real directed edges and the highest logic weight.
+            nbrs.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| (a.1 & INOUT_BIND_EDGE).cmp(&(b.1 & INOUT_BIND_EDGE)))
+                    .then_with(|| (b.1 & !INOUT_BIND_EDGE).cmp(&(a.1 & !INOUT_BIND_EDGE)))
+            });
             nbrs.dedup_by_key(|edge| edge.0);
         }
     }
@@ -519,7 +528,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 p_msb,
                                 0,
                                 opts.max_bit_expand,
-                                0,
+                                INOUT_BIND_EDGE,
                             );
                             add_bit_edges(
                                 &mut graph,
@@ -530,7 +539,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 eff_msb,
                                 eff_lsb,
                                 opts.max_bit_expand,
-                                0,
+                                INOUT_BIND_EDGE,
                             );
                         }
                         _ => {}
@@ -583,14 +592,28 @@ pub(crate) fn analyze_comb_loops_and_depth(
     let mut reported_loop_sigs: HashSet<(String, String)> = HashSet::new();
     let mut is_loop_vid: Vec<bool> = vec![false; graph.len()];
 
+    let mut scc_stamp: Vec<u32> = vec![0; graph.len()];
+    let mut cur_stamp: u32 = 0;
+
     for scc in sccs {
         let is_cycle = if scc.len() > 1 {
-            true
+            // Require at least one directed non-`inout` edge inside the SCC so trivial
+            // `parent_net <-> child.inout_pad` port bindings do not report false loops.
+            cur_stamp = cur_stamp.wrapping_add(1).max(1);
+            for &vid in &scc {
+                scc_stamp[vid as usize] = cur_stamp;
+            }
+            scc.iter().any(|&u| {
+                graph.adj[u as usize]
+                    .iter()
+                    .any(|&(v, w)| scc_stamp[v as usize] == cur_stamp && (w & INOUT_BIND_EDGE) == 0)
+            })
         } else if scc.len() == 1 {
             let v = scc[0];
             graph.adj[v as usize]
                 .binary_search_by_key(&v, |&(dst, _)| dst)
-                .is_ok()
+                .ok()
+                .is_some_and(|idx| (graph.adj[v as usize][idx].1 & INOUT_BIND_EDGE) == 0)
         } else {
             false
         };
@@ -971,9 +994,9 @@ fn compute_logic_depth(
         if is_loop_vid[u] {
             continue;
         }
-        for &(v_u32, _w) in nbrs {
+        for &(v_u32, w) in nbrs {
             let v = v_u32 as usize;
-            if is_loop_vid[v] || u == v {
+            if is_loop_vid[v] || u == v || (w & INOUT_BIND_EDGE) != 0 {
                 continue;
             }
             indeg[v] = indeg[v].saturating_add(1);
@@ -995,10 +1018,10 @@ fn compute_logic_depth(
         let du = depth[u];
         for &(v_u32, w) in &graph.adj[u] {
             let v = v_u32 as usize;
-            if is_loop_vid[v] || u == v {
+            if is_loop_vid[v] || u == v || (w & INOUT_BIND_EDGE) != 0 {
                 continue;
             }
-            let cand = du.saturating_add(u32::from(w));
+            let cand = du.saturating_add(u32::from(w & !INOUT_BIND_EDGE));
             if cand > depth[v] {
                 depth[v] = cand;
             }

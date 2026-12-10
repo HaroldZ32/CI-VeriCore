@@ -276,3 +276,45 @@ fn parse_stdcells_icg_sram_and_roundtrip_libdb_fast() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parses_standalone_per_cell_liberty_fragments_without_library_wrapper() {
+    let dir = temp_dir("standalone_cell");
+    let cell_lib = dir.join("tech__icg_1__tt_025C_5v00.lib");
+    let header_lib = dir.join("tech__tt_025C_5v00.lib");
+
+    fs::write(
+        &header_lib,
+        r#"
+library (tech__tt_025C_5v00) {
+    delay_model : table_lookup;
+    time_unit : 1ns;
+}
+"#,
+    )
+    .expect("write header lib");
+
+    fs::write(
+        &cell_lib,
+        r#"
+cell ("tech__icg_1") {
+    clock_gating_integrated_cell : "latch_posedge_precontrol";
+    pin ("CLK") { direction : "input"; clock_gate_clock_pin : true; }
+    pin ("E")   { direction : "input"; clock_gate_enable_pin : true; }
+    pin ("GCLK") { direction : "output"; clock_gate_out_pin : true; function : "(CLK * E)"; }
+}
+"#,
+    )
+    .expect("write cell lib");
+
+    let mut db = LibDb::new();
+    let cnt = db
+        .load_lib_dir(&dir)
+        .expect("load dir with header + standalone cell");
+    assert_eq!(cnt, 2);
+    let cell = db.get_cell("tech__icg_1").expect("tech__icg_1 parsed");
+    assert!(cell.is_clock_gate);
+    assert_eq!(cell.pins.len(), 3);
+
+    let _ = fs::remove_dir_all(&dir);
+}

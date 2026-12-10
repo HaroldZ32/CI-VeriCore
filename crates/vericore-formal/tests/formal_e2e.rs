@@ -518,3 +518,202 @@ fn async_job_manager_is_non_blocking_for_main_thread() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn codex_regressions_partial_verdicts_module_scoping_guarded_div_const_guards_and_unique_vcd() {
+    use vericore_formal::{
+        FormalCheckSelection, extract_fsms, plan_static_refutation, synthesize_properties,
+    };
+
+    let dir = temp_dir("codex_regressions");
+
+    // 1. Multi-module file scoping: requesting `target_mod` must ignore sibling module hazards & FSMs.
+    let multi_mod_sv = r#"
+module sibling_bad (
+    input  logic [7:0] a,
+    input  logic [7:0] b,
+    output logic [7:0] q
+);
+    assign q = a / b;
+endmodule
+
+module target_mod (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic [7:0] num,
+    input  logic [7:0] den,
+    output logic [7:0] quot
+);
+    `timescale 1ns / 1ps
+    initial begin
+        $display("ratio = %0d / %0d", num, den);
+    end
+    always_comb begin
+        quot = 8'd0;
+        if (den != 8'd0) begin
+            quot = num / den;
+        end
+    end
+endmodule
+"#;
+    let props = synthesize_properties(
+        "target_mod",
+        "multi.sv",
+        multi_mod_sv,
+        None,
+        &extract_fsms("target_mod", "multi.sv", multi_mod_sv),
+        &FormalCheckSelection::default(),
+    );
+    let div_props: Vec<_> = props
+        .iter()
+        .filter(|p| p.kind == FormalPropertyKind::DivByZero)
+        .collect();
+    assert_eq!(
+        div_props.len(),
+        1,
+        "must only synthesize division in target_mod (not sibling_bad or $display/`timescale): {div_props:#?}"
+    );
+    assert!(
+        div_props[0].expression.contains("!((") && div_props[0].expression.contains("den != 8'd0"),
+        "guarded division must preserve enclosing execution guard: {}",
+        div_props[0].expression
+    );
+    assert!(
+        div_props[0].span.start_line >= 20,
+        "original 1-based line offset must be preserved: {}",
+        div_props[0].span.start_line
+    );
+
+    // 2. Guard comparison must evaluate SV constants (`1'b0` == `1'd0`, non-const `x` vs `y` not disjoint!).
+    let equiv_const_loop = r#"
+module equiv_loop (
+    input  logic       mode,
+    input  logic       x,
+    input  logic       y,
+    input  logic [7:0] din,
+    output logic [7:0] a,
+    output logic [7:0] b
+);
+    assign a = (mode == 1'b0) ? b : din;
+    assign b = (mode == 1'd0) ? a : din;
+endmodule
+"#;
+    let cand_eq = comb_loop_candidate(
+        "equiv_loop.a",
+        Some("a".to_string()),
+        SourceSpan::new("equiv_loop.sv", 10, 1, 10, 20).expect("span"),
+        "Combinational loop detected: a -> b -> a",
+    );
+    let (imm_eq, query_eq) = plan_static_refutation(equiv_const_loop, &cand_eq, 0);
+    assert!(
+        imm_eq.is_none() && query_eq.is_some(),
+        "mode == 1'b0 and mode == 1'd0 are identical values and MUST NOT be falsely refuted!"
+    );
+
+    let nonconst_loop = r#"
+module nonconst_loop (
+    input  logic [1:0] mode,
+    input  logic [1:0] x,
+    input  logic [1:0] y,
+    input  logic [7:0] din,
+    output logic [7:0] a,
+    output logic [7:0] b
+);
+    assign a = (mode == x) ? b : din;
+    assign b = (mode == y) ? a : din;
+endmodule
+"#;
+    let cand_nc = comb_loop_candidate(
+        "nonconst_loop.a",
+        Some("a".to_string()),
+        SourceSpan::new("nonconst_loop.sv", 10, 1, 10, 20).expect("span"),
+        "Combinational loop detected: a -> b -> a",
+    );
+    let (imm_nc, query_nc) = plan_static_refutation(nonconst_loop, &cand_nc, 0);
+    assert!(
+        imm_nc.is_none() && query_nc.is_some(),
+        "non-constant mode == x vs mode == y MUST NOT be falsely refuted!"
+    );
+
+    // 3. Partial solver output must keep omitted properties inconclusive (NOT Proved / RefutedFalsePositive)
+    //    AND repeated runs must persist distinct VCD counterexample filenames.
+    let fake_yosys = write_exec_script(
+        &dir,
+        "yosys",
+        "#!/bin/sh\ncat << 'EOF' > model.btor2\n1 sort bitvec 8\n2 input 1 den\nEOF\nexit 0\n",
+    );
+    let partial_ric3 = write_exec_script(
+        &dir,
+        "rIC3",
+        "#!/bin/sh\ncat << 'EOF'\nsat\nb0\n@0\n0 00000000 den\n.\nEOF\nexit 0\n",
+    );
+    let vcd_dir = dir.join("vcd");
+    let cfg = FormalConfig {
+        explicit_yosys: Some(fake_yosys),
+        explicit_solver: Some(partial_ric3),
+        prefer_yosys_slang: false,
+        artifact_dir: Some(vcd_dir),
+        ..FormalConfig::default()
+    };
+    let engine = FormalEngine::new(cfg);
+    let two_prop_sv = r#"
+module two_prop (
+    input  logic       en_a,
+    input  logic       en_b,
+    input  logic [7:0] num,
+    input  logic [7:0] den,
+    input  logic [7:0] din,
+    output logic [7:0] quot,
+    output logic [7:0] a,
+    output logic [7:0] b
+);
+    assign quot = num / den;
+    assign a = en_a ? b : din;
+    assign b = en_b ? a : din;
+endmodule
+"#;
+    let cand_loop = comb_loop_candidate(
+        "two_prop.a",
+        Some("a".to_string()),
+        SourceSpan::new("two_prop.sv", 13, 1, 13, 20).expect("span"),
+        "Combinational loop detected: a -> b -> a",
+    );
+    let req = FormalModuleRequest {
+        module_name: "two_prop".to_string(),
+        source_file: "two_prop.sv".to_string(),
+        source_text: two_prop_sv.to_string(),
+        module_ir: None,
+        child_stubs: Vec::new(),
+        package_sources: Vec::new(),
+        constraints: None,
+        static_candidates_to_refute: vec![cand_loop],
+    };
+
+    let rep1 = engine.run_module_formal(&req);
+    let rep2 = engine.run_module_formal(&req);
+
+    // b0 (`vc_prop_div0_0`) is Falsified, while the omitted loop-refutation property MUST remain Inconclusive!
+    assert!(
+        rep1.results
+            .iter()
+            .any(|r| r.property.kind == FormalPropertyKind::DivByZero
+                && r.verdict == FormalVerdict::Falsified)
+    );
+    assert_eq!(rep1.refutations.len(), 1);
+    assert_eq!(
+        rep1.refutations[0].verdict,
+        RefutationVerdict::Inconclusive,
+        "omitted loop-refutation property must stay Inconclusive, never RefutedFalsePositive"
+    );
+
+    // Distinct persisted VCD paths across repeated runs for the same module!
+    let vcd1 = &rep1.vcd_artifacts[0].vcd_path;
+    let vcd2 = &rep2.vcd_artifacts[0].vcd_path;
+    assert_ne!(
+        vcd1, vcd2,
+        "repeated formal runs must not overwrite prior VCD artifacts"
+    );
+    assert!(vcd1.is_file() && vcd2.is_file());
+
+    let _ = fs::remove_dir_all(&dir);
+}

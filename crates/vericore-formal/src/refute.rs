@@ -12,7 +12,10 @@ use crate::config::{
     FormalConfig, FormalPropertyKind, FormalRefutation, PropertyCheckMode, RefutationVerdict,
     StaticFindingCandidate, SynthesizedProperty,
 };
-use crate::fsm::{extract_identifiers, extract_if_condition, strip_comments_preserving_lines};
+use crate::fsm::{
+    extract_identifiers, extract_if_condition, extract_module_region,
+    strip_comments_preserving_lines,
+};
 use std::collections::BTreeMap;
 use vericore_ir::SourceSpan;
 
@@ -30,7 +33,9 @@ pub fn analyze_comb_loop_guards(
     source_text: &str,
     candidate: &StaticFindingCandidate,
 ) -> LoopGuardContext {
-    let stripped = strip_comments_preserving_lines(source_text);
+    let mod_name = candidate.hier_path.split('.').next().unwrap_or_default();
+    let stripped_full = strip_comments_preserving_lines(source_text);
+    let stripped = extract_module_region(&stripped_full, mod_name);
     let mut target_signals = Vec::new();
     if let Some(sig) = &candidate.signal {
         target_signals.push(sig.clone());
@@ -340,15 +345,58 @@ fn are_complementary_guards(a: &str, b: &str) -> bool {
         return true;
     }
 
-    // Check disjoint constant equality on the same selector: `mode==2'd0` vs `mode==2'd1`.
+    // Check disjoint constant equality on the same selector ONLY when both RHS values evaluate to
+    // known, demonstrably unequal SystemVerilog integer constants (e.g., `mode==2'd0` vs `mode==2'd1`,
+    // never `mode==1'b0` vs `mode==1'd0` or non-constant `mode==x` vs `mode==y`).
     if let (Some((va, ca)), Some((vb, cb))) = (a.split_once("=="), b.split_once("=="))
         && va == vb
-        && ca != cb
+        && !va.is_empty()
+        && let (Some(val_a), Some(val_b)) = (eval_sv_const_int(ca), eval_sv_const_int(cb))
+        && val_a != val_b
     {
         return true;
     }
 
     false
+}
+
+/// Evaluates a pure SystemVerilog constant integer literal (`0`, `1'b0`, `1'd0`, `8'hFF`, `'0`, `'1`).
+/// Returns `None` for any non-constant expression, identifier, or X/Z literal.
+fn eval_sv_const_int(raw: &str) -> Option<i128> {
+    let s = normalize_guard(raw);
+    if s.is_empty() {
+        return None;
+    }
+    if s == "'0" {
+        return Some(0);
+    }
+    if s == "'1" {
+        return Some(1);
+    }
+    let clean: String = s.chars().filter(|&c| c != '_').collect();
+    if let Ok(v) = clean.parse::<i128>() {
+        return Some(v);
+    }
+    let (size_part, rest) = clean.split_once('\'')?;
+    if !size_part.is_empty() && !size_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let lower = lower.strip_prefix('s').unwrap_or(&lower);
+    let (radix, digits) = if let Some(d) = lower.strip_prefix('d') {
+        (10, d)
+    } else if let Some(d) = lower.strip_prefix('h') {
+        (16, d)
+    } else if let Some(d) = lower.strip_prefix('b') {
+        (2, d)
+    } else {
+        let d = lower.strip_prefix('o')?;
+        (8, d)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    i128::from_str_radix(digits, radix).ok()
 }
 
 fn split_blocking_or_cont_eq(s: &str) -> Option<(&str, &str)> {

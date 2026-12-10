@@ -55,16 +55,23 @@ pub struct FsmDescriptor {
 /// Extracts all industrial-style FSMs from a module's SystemVerilog/Verilog source text.
 #[must_use]
 pub fn extract_fsms(module_name: &str, source_file: &str, source_text: &str) -> Vec<FsmDescriptor> {
-    let stripped = strip_comments_preserving_lines(source_text);
+    let stripped_full = strip_comments_preserving_lines(source_text);
+    let stripped = extract_module_region(&stripped_full, module_name);
 
     // 1. Collect enum types & their state enumerators.
     let enum_types = parse_enum_types(&stripped, source_file);
-    // 2. Collect localparam/parameter constants as candidate state encodings.
+    // 2. Collect localparam/parameter constants (including multi-line lists) as candidate state encodings.
     let param_consts = parse_param_constants(&stripped, source_file);
     // 3. Collect variables declared with an enum type (`state_t state, next_state;`).
     let enum_vars = parse_enum_typed_vars(&stripped, &enum_types);
     // 4. Find sequential state update links (`state <= next_state;`) and reset states (`if (!rst_n) state <= IDLE;`).
-    let (next_links, reset_assignments) = parse_sequential_state_links(&stripped);
+    let mut known_consts: BTreeSet<String> = param_consts.keys().cloned().collect();
+    for states in enum_types.values() {
+        for s in states {
+            known_consts.insert(s.name.clone());
+        }
+    }
+    let (next_links, reset_assignments) = parse_sequential_state_links(&stripped, &known_consts);
     // 5. Extract all `case (...) ... endcase` blocks.
     let case_blocks = parse_case_blocks(&stripped);
 
@@ -318,6 +325,60 @@ fn analyze_fsm_graph(
     (unreachable, deadlocks)
 }
 
+/// Extracts strictly the `module <module_name> ... endmodule` region from `src`, replacing all
+/// lines outside that module with empty lines so original 1-based line numbers remain exact.
+///
+/// If `module_name` is empty or not found in `src`, returns `src` unchanged.
+pub(crate) fn extract_module_region(src: &str, module_name: &str) -> String {
+    if module_name.is_empty() {
+        return src.to_string();
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut start_line: Option<usize> = None;
+    let mut end_line: Option<usize> = None;
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let t = raw.trim();
+        if start_line.is_none() {
+            if let Some(after_mod) = strip_keyword_prefix(t, "module") {
+                let rest = after_mod.trim_start();
+                let rest = strip_keyword_prefix(rest, "automatic")
+                    .or_else(|| strip_keyword_prefix(rest, "static"))
+                    .map(str::trim_start)
+                    .unwrap_or(rest);
+                let name_tok = rest
+                    .split(|c: char| !is_ident_char(c as u8))
+                    .next()
+                    .unwrap_or("");
+                if name_tok == module_name {
+                    start_line = Some(idx);
+                    if find_whole_word(t, "endmodule").is_some() {
+                        end_line = Some(idx);
+                        break;
+                    }
+                }
+            }
+        } else if find_whole_word(t, "endmodule").is_some() {
+            end_line = Some(idx);
+            break;
+        }
+    }
+
+    let Some(s) = start_line else {
+        return src.to_string();
+    };
+    let e = end_line.unwrap_or(lines.len().saturating_sub(1));
+
+    let mut out = String::with_capacity(src.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx >= s && idx <= e {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Strips `//` and `/* ... */` comments while preserving exact `\n` line counts.
 pub(crate) fn strip_comments_preserving_lines(src: &str) -> String {
     let bytes = src.as_bytes();
@@ -473,19 +534,38 @@ fn parse_enum_typed_vars(
 
 fn parse_param_constants(src: &str, source_file: &str) -> BTreeMap<String, FsmStateInfo> {
     let mut out = BTreeMap::new();
+    let mut in_param_list = false;
+
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = (idx + 1) as u32;
         let line = raw_line.trim();
-        let rest = if let Some(r) = strip_keyword_prefix(line, "localparam") {
+        if line.is_empty() {
+            continue;
+        }
+
+        let segment = if let Some(r) = strip_keyword_prefix(line, "localparam") {
+            in_param_list = true;
             r
         } else if let Some(r) = strip_keyword_prefix(line, "parameter") {
+            // Avoid parameter port headers with `)` closing the header unless `=` appears.
+            in_param_list = true;
             r
+        } else if in_param_list {
+            line
         } else {
             continue;
         };
 
-        // Strip optional type/width prefix like `[2:0]`, `logic [1:0]`, `integer`, `int`.
-        let stmt = rest.split(';').next().unwrap_or(rest).trim();
+        let ends_here = segment.contains(';') || segment.contains(')');
+        let stmt = segment
+            .split(';')
+            .next()
+            .unwrap_or(segment)
+            .split(')')
+            .next()
+            .unwrap_or(segment)
+            .trim();
+
         for assign in stmt.split(',') {
             let Some((lhs_raw, rhs_raw)) = assign.split_once('=') else {
                 continue;
@@ -504,6 +584,10 @@ fn parse_param_constants(src: &str, source_file: &str) -> BTreeMap<String, FsmSt
                     },
                 );
             }
+        }
+
+        if ends_here {
+            in_param_list = false;
         }
     }
     out
@@ -550,7 +634,10 @@ fn collect_sibling_state_params(
     }
 }
 
-fn parse_sequential_state_links(src: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+fn parse_sequential_state_links(
+    src: &str,
+    known_consts: &BTreeSet<String>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut next_links = BTreeMap::new();
     let mut reset_vals = BTreeMap::new();
     let lines: Vec<&str> = src.lines().collect();
@@ -601,10 +688,33 @@ fn parse_sequential_state_links(src: &str) -> (BTreeMap<String, String>, BTreeMa
                     if reset_branch_depth == 0 {
                         in_reset_branch = false;
                     }
-                } else if rhs_ident != lhs {
+                } else if rhs_ident != lhs && !known_consts.contains(rhs_ident) {
                     next_links
                         .entry(lhs.to_string())
                         .or_insert_with(|| rhs_ident.to_string());
+                }
+            } else if !in_reset_branch
+                && let Some(lhs) = lhs_clean
+                && let Some((_, rest)) = rhs_clean.split_once('?')
+                && let Some((t_br, f_br)) = rest.split_once(':')
+            {
+                // Handle stall-gated ternary next-state updates: `state <= !stall ? state_nxt : state;`
+                let t_id = extract_single_ident(t_br.trim());
+                let f_id = extract_single_ident(f_br.trim());
+                let candidate = if t_id == Some(lhs) {
+                    f_id
+                } else if f_id == Some(lhs) {
+                    t_id
+                } else {
+                    None
+                };
+                if let Some(nxt) = candidate
+                    && nxt != lhs
+                    && !known_consts.contains(nxt)
+                {
+                    next_links
+                        .entry(lhs.to_string())
+                        .or_insert_with(|| nxt.to_string());
                 }
             } else if in_reset_branch
                 && let Some(lhs) = lhs_clean

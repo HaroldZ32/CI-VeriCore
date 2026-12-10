@@ -14,8 +14,8 @@ use crate::config::{
 };
 use crate::fsm::{
     FsmDescriptor, extract_balanced_parens, extract_case_header_expr, extract_identifiers,
-    extract_if_condition, extract_single_ident, find_whole_word, is_ident_char, line_span,
-    strip_comments_preserving_lines, strip_keyword_prefix,
+    extract_if_condition, extract_module_region, extract_single_ident, find_whole_word,
+    is_ident_char, line_span, strip_comments_preserving_lines, strip_keyword_prefix,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -51,7 +51,10 @@ pub fn synthesize_properties(
     fsms: &[FsmDescriptor],
     selection: &FormalCheckSelection,
 ) -> Vec<SynthesizedProperty> {
-    let stripped = strip_comments_preserving_lines(source_text);
+    let stripped_full = strip_comments_preserving_lines(source_text);
+    // Restrict synthesis strictly to `module_name`'s region (preserving original 1-based line numbers).
+    let stripped = extract_module_region(&stripped_full, module_name);
+    let raw_module_region = extract_module_region(source_text, module_name);
     let mut props = Vec::new();
     let mut seq = 0usize;
 
@@ -70,8 +73,14 @@ pub fn synthesize_properties(
         );
     }
     if selection.case_full_parallel {
-        // Use raw source_text for pragma detection (`/* synopsys full_case parallel_case */`).
-        synth_case_full_parallel(source_text, &stripped, source_file, &mut props, &mut seq);
+        // Use module-scoped raw text for pragma detection (`/* synopsys full_case parallel_case */`).
+        synth_case_full_parallel(
+            &raw_module_region,
+            &stripped,
+            source_file,
+            &mut props,
+            &mut seq,
+        );
     }
     if selection.tristate_contention {
         synth_tristate_contention(&stripped, source_file, &mut props, &mut seq);
@@ -146,6 +155,7 @@ pub fn detect_clk_rst(
                 && (lower == "rst_n"
                     || lower == "rstn"
                     || lower == "reset_n"
+                    || lower == "resetn"
                     || lower == "rst_ni"
                     || lower == "arst_n")
             {
@@ -179,7 +189,8 @@ pub fn build_formal_harness(
     solver_kind: Option<FormalSolverKind>,
     cfg: &FormalConfig,
 ) -> FormalHarnessBundle {
-    let clk_rst = detect_clk_rst(module_ir, constraints, source_text);
+    let module_region = extract_module_region(source_text, module_name);
+    let clk_rst = detect_clk_rst(module_ir, constraints, &module_region);
     let formal_block = render_formal_sv_block(&clk_rst, properties, cfg.auto_reset_cycles);
     let instrumented_sv = inject_before_endmodule(source_text, module_name, &formal_block);
 
@@ -590,54 +601,182 @@ fn synth_div_and_overflow(
         }
     }
 
-    let mut seen_div: BTreeSet<String> = BTreeSet::new();
+    let mut seen_div: BTreeSet<(String, String)> = BTreeSet::new();
     let mut seen_ovf: BTreeSet<(String, u32)> = BTreeSet::new();
+
+    // Track enclosing `if (...)` / `else` execution guards and skip `function` / `initial` blocks.
+    let mut guard_stack: Vec<(i32, String)> = Vec::new();
+    let mut last_if_cond: Option<String> = None;
+    let mut block_depth: i32 = 0;
+    let mut in_function = false;
+    let mut in_initial = false;
+    let mut initial_depth: i32 = 0;
 
     for (line_idx, raw_line) in stripped.lines().enumerate() {
         let line_no = (line_idx + 1) as u32;
-        let t = raw_line.trim();
-        if t.is_empty() || is_decl_line(t) {
+        let line_no_strings = strip_string_literals_on_line(raw_line);
+        let t = line_no_strings.trim();
+        if t.is_empty() || t.starts_with('`') {
             continue;
         }
 
-        if enable_div {
-            let bytes = t.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'/' || bytes[i] == b'%' {
-                    // Extract denominator operand expression right after `/` or `%`.
-                    let rhs_raw = t[i + 1..].trim_start();
-                    let denom = extract_primary_operand(rhs_raw);
-                    if !denom.is_empty()
-                        && eval_simple_int_expr(&denom, &BTreeMap::new()).is_none()
-                        && seen_div.insert(denom.clone())
-                    {
-                        let id = format!("vc_prop_div0_{}", *seq);
-                        *seq += 1;
-                        let op_name = if bytes[i] == b'/' {
-                            "Division"
-                        } else {
-                            "Modulo"
-                        };
-                        props.push(SynthesizedProperty {
-                            id,
-                            kind: FormalPropertyKind::DivByZero,
-                            check_mode: PropertyCheckMode::SafetyAssert,
-                            rule_id: FormalPropertyKind::DivByZero.rule_id().map(str::to_string),
-                            expression: format!("({denom}) != 0"),
-                            description: format!(
-                                "{op_name} denominator '{denom}' must never be zero"
-                            ),
-                            signal: extract_single_ident(&denom).map(str::to_string),
-                            span: line_span(source_file, line_no),
-                        });
-                    }
+        if strip_keyword_prefix(t, "function").is_some() {
+            in_function = true;
+        }
+        if in_function {
+            if find_whole_word(t, "endfunction").is_some() {
+                in_function = false;
+            }
+            continue;
+        }
+
+        if strip_keyword_prefix(t, "initial").is_some() {
+            in_initial = true;
+            initial_depth = count_kw(t, "begin") - count_kw(t, "end");
+            if initial_depth <= 0 && t.contains(';') && count_kw(t, "begin") == 0 {
+                in_initial = false;
+            }
+            continue;
+        }
+        if in_initial {
+            initial_depth += count_kw(t, "begin") - count_kw(t, "end");
+            if initial_depth <= 0 {
+                in_initial = false;
+            }
+            continue;
+        }
+
+        let starts_if = extract_if_condition(t);
+        let starts_else = starts_if.is_none()
+            && (strip_keyword_prefix(t, "else").is_some()
+                || (find_whole_word(t, "end").is_some() && find_whole_word(t, "else").is_some()));
+
+        // Close any `end` preceding an `else` on the same line (`end else begin`).
+        if starts_else && find_whole_word(t, "end").is_some() {
+            block_depth = (block_depth - 1).max(0);
+            while let Some((d, _)) = guard_stack.last() {
+                if *d > block_depth {
+                    guard_stack.pop();
+                } else {
+                    break;
                 }
-                i += 1;
             }
         }
 
-        if enable_overflow {
+        let mut single_line_guard = false;
+        if let Some(cond) = starts_if {
+            let is_else_if = find_whole_word(t, "else").is_some();
+            if is_else_if && find_whole_word(t, "end").is_some() {
+                block_depth = (block_depth - 1).max(0);
+                while let Some((d, _)) = guard_stack.last() {
+                    if *d > block_depth {
+                        guard_stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let full_cond = if is_else_if {
+                if let Some(prev) = &last_if_cond {
+                    format!("(!({prev})) && ({cond})")
+                } else {
+                    cond.clone()
+                }
+            } else {
+                cond.clone()
+            };
+            last_if_cond = Some(cond);
+            let opens_begin = find_whole_word(t, "begin").is_some();
+            let push_depth = block_depth + i32::from(opens_begin);
+            guard_stack.push((push_depth, full_cond));
+            if !opens_begin && t.contains(';') {
+                single_line_guard = true;
+            }
+        } else if starts_else && let Some(prev) = last_if_cond.clone() {
+            let opens_begin = find_whole_word(t, "begin").is_some();
+            let push_depth = block_depth + i32::from(opens_begin);
+            guard_stack.push((push_depth, format!("!({prev})")));
+            if !opens_begin && t.contains(';') {
+                single_line_guard = true;
+            }
+        }
+
+        let opens_begin = count_kw(t, "begin");
+        let closes_end = if (starts_else || find_whole_word(t, "else").is_some())
+            && find_whole_word(t, "end").is_some()
+        {
+            (count_kw(t, "end") - 1).max(0)
+        } else {
+            count_kw(t, "end")
+        };
+        block_depth += opens_begin;
+
+        if !is_decl_line(t) && enable_div {
+            // Skip system tasks (`$display`, `$write`, `$info`, `$warning`, `$error`) which use `%` format specs.
+            let is_sys_task = t.starts_with('$');
+            if !is_sys_task {
+                let bytes = t.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'/' || bytes[i] == b'%' {
+                        let rhs_raw = t[i + 1..].trim_start();
+                        let denom = extract_primary_operand(rhs_raw);
+                        if !denom.is_empty()
+                            && eval_simple_int_expr(&denom, &BTreeMap::new()).is_none()
+                        {
+                            let mut active_guards: Vec<String> =
+                                guard_stack.iter().map(|(_, g)| format!("({g})")).collect();
+                            // Also preserve ternary inline guard (`(den != 0) ? (num / den) : 0`).
+                            if let Some((t_cond, t_true, t_false)) = split_ternary(t) {
+                                let op_ch = bytes[i] as char;
+                                if t_true.contains(op_ch) && !t_false.contains(op_ch) {
+                                    active_guards.push(format!("({})", t_cond.trim()));
+                                } else if t_false.contains(op_ch) && !t_true.contains(op_ch) {
+                                    active_guards.push(format!("!({})", t_cond.trim()));
+                                }
+                            }
+                            let guard_key = active_guards.join(" && ");
+                            if seen_div.insert((denom.clone(), guard_key.clone())) {
+                                let id = format!("vc_prop_div0_{}", *seq);
+                                *seq += 1;
+                                let op_name = if bytes[i] == b'/' {
+                                    "Division"
+                                } else {
+                                    "Modulo"
+                                };
+                                let expression = if guard_key.is_empty() {
+                                    format!("({denom}) != 0")
+                                } else {
+                                    format!("(!({guard_key})) || (({denom}) != 0)")
+                                };
+                                let description = if guard_key.is_empty() {
+                                    format!("{op_name} denominator '{denom}' must never be zero")
+                                } else {
+                                    format!(
+                                        "{op_name} denominator '{denom}' must be nonzero when guarded condition '({guard_key})' holds"
+                                    )
+                                };
+                                props.push(SynthesizedProperty {
+                                    id,
+                                    kind: FormalPropertyKind::DivByZero,
+                                    check_mode: PropertyCheckMode::SafetyAssert,
+                                    rule_id: FormalPropertyKind::DivByZero
+                                        .rule_id()
+                                        .map(str::to_string),
+                                    expression,
+                                    description,
+                                    signal: extract_single_ident(&denom).map(str::to_string),
+                                    span: line_span(source_file, line_no),
+                                });
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+
+        if !is_decl_line(t) && enable_overflow {
             // Detect assignments `lhs = a + b;` or `lhs = a * b;` where both operands are dynamic
             // signals (excluding simple free-running `x <= x + 1` counters) and LHS has no carry bit.
             let assign_split = t.strip_prefix("assign").map(str::trim_start).unwrap_or(t);
@@ -700,7 +839,57 @@ fn synth_div_and_overflow(
                 }
             }
         }
+
+        if closes_end > 0 {
+            block_depth = (block_depth - closes_end).max(0);
+            while let Some((d, _)) = guard_stack.last() {
+                if *d > block_depth {
+                    guard_stack.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+        if single_line_guard {
+            guard_stack.pop();
+        }
+        if t.starts_with("always") || t.starts_with("endmodule") {
+            guard_stack.clear();
+            last_if_cond = None;
+            block_depth = 0;
+        }
     }
+}
+
+fn strip_string_literals_on_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            out.push(' ');
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            out.push(' ');
+            i += 1;
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

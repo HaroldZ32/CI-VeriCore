@@ -1626,8 +1626,14 @@ fn run_formal_cmd(opts: FormalOptions) -> Result<(), String> {
             &GraphBuildOptions::default(),
         );
         let engine = RuleEngine::new(PolicyConfig::default());
+        let mod_prefix = format!("{}.", opts.module);
+        let mod_file_str = mod_path.to_string_lossy();
         for f in engine.evaluate_design_l3(&graph, &sources) {
-            if f.rule_id == "VC-L3-COMB-LOOP" {
+            if f.rule_id == "VC-L3-COMB-LOOP"
+                && (f.hier_path.as_str() == opts.module
+                    || f.hier_path.as_str().starts_with(&mod_prefix)
+                    || f.span.file == mod_file_str)
+            {
                 static_candidates.push(StaticFindingCandidate {
                     rule_id: f.rule_id,
                     hier_path: f.hier_path.as_str().to_string(),

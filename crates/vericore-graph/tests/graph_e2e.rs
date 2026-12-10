@@ -879,3 +879,128 @@ endmodule
         g_wl.issues.comb_loops
     );
 }
+
+#[test]
+fn functions_initial_blocks_and_inout_pads_do_not_trigger_false_l3_issues() {
+    let lib_text = r#"
+library (pdk_io_sram) {
+    cell (BI_PAD) {
+        pad_cell : true;
+        dont_use : true;
+        pin (A)   { direction : input; }
+        pin (OE)  { direction : input; }
+        pin (IE)  { direction : input; }
+        pin (PAD) { direction : inout; function : "A"; three_state : "!OE"; }
+        pin (Y)   { direction : output; function : "IE & PAD"; }
+    }
+    cell (SRAM_MACRO) {
+        dont_use : TRUE;
+        memory() { address_width : 4; word_width : 8; }
+        pin (CLK) { direction : input; clock : true; }
+        pin (D)   { direction : input; }
+        pin (Q)   { direction : output; }
+    }
+    cell (BAD_STDCELL) {
+        dont_use : true;
+        pin (A) { direction : input; }
+        pin (Y) { direction : output; function : "A"; }
+    }
+}
+"#;
+    let mut lib = LibDb::new();
+    let parsed_lib = LibDb::parse_lib_str("pdk_io_sram.lib", lib_text).expect("parse lib");
+    lib.merge_library(parsed_lib);
+
+    // 1. Clean chip with Verilog function locals, initial block, inout IO pad, and SRAM macro:
+    //    - No false CombLoop or HierMultiDriven from function/initial/inout pad bounce
+    //    - No false DontUseCell on pad/macro (only on standard cell BAD_STDCELL)
+    let clean_chip = r#"
+module clean_chip (
+    input  logic       clk,
+    input  logic [7:0] din,
+    output logic [7:0] dout,
+    inout  wire        bidir_pad,
+    output logic       q_out
+);
+    function [7:0] fold_fn;
+        input [7:0] x;
+        integer i;
+        reg [7:0] acc;
+        begin
+            acc = 8'd0;
+            for (i = 0; i < 8; i = i + 1) begin
+                acc[i] = x[i] ^ acc[0];
+            end
+            if (x[0]) fold_fn = acc;
+            else fold_fn = ~acc;
+        end
+    endfunction
+
+    reg [7:0] r;
+    initial begin
+        r = 8'd0;
+    end
+    always @(posedge clk) begin
+        r <= fold_fn(din);
+    end
+    assign dout = r;
+
+    wire pad_in;
+    BI_PAD u_pad (.A(r[0]), .OE(1'b1), .IE(1'b1), .PAD(bidir_pad), .Y(pad_in));
+    SRAM_MACRO u_sram (.CLK(clk), .D(pad_in), .Q(q_out));
+endmodule
+"#;
+    let g_clean = build_graph_from_modules(
+        &[("clean_chip", clean_chip)],
+        Some(&lib),
+        None,
+        &["clean_chip".to_string()],
+    );
+    assert!(
+        g_clean.issues.comb_loops.is_empty(),
+        "function/initial/inout pad must not trigger false CombLoop: {:?}",
+        g_clean.issues.comb_loops
+    );
+    assert!(
+        g_clean.issues.hier_multi_driven.is_empty(),
+        "function locals/return must not trigger false HierMultiDriven: {:?}",
+        g_clean.issues.hier_multi_driven
+    );
+    assert!(
+        g_clean.issues.dont_use_cells.is_empty(),
+        "IO pad and SRAM macro marked dont_use must not trigger DontUseCell: {:?}",
+        g_clean.issues.dont_use_cells
+    );
+
+    // 2. Real loop THROUGH an inout pad (`Y -> A -> PAD -> Y`) + dont_use standard cell MUST still fire!
+    let bad_chip = r#"
+module bad_chip (
+    inout  wire  bidir_pad,
+    input  logic a_in,
+    output logic y_out
+);
+    wire pad_y;
+    BI_PAD u_pad (.A(~pad_y), .OE(1'b1), .IE(1'b1), .PAD(bidir_pad), .Y(pad_y));
+    BAD_STDCELL u_bad (.A(a_in), .Y(y_out));
+endmodule
+"#;
+    let g_bad = build_graph_from_modules(
+        &[("bad_chip", bad_chip)],
+        Some(&lib),
+        None,
+        &["bad_chip".to_string()],
+    );
+    assert!(
+        !g_bad.issues.comb_loops.is_empty(),
+        "real combinational feedback through inout pad (Y -> A -> PAD -> Y) must still fire CombLoop"
+    );
+    assert!(
+        g_bad
+            .issues
+            .dont_use_cells
+            .iter()
+            .any(|d| d.cell_name == "BAD_STDCELL"),
+        "standard cell marked dont_use must still fire DontUseCell: {:?}",
+        g_bad.issues.dont_use_cells
+    );
+}
