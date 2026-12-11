@@ -84,15 +84,27 @@ audit_binary() {
     done <<< "${ldd_out}"
 
     if command -v readelf >/dev/null 2>&1; then
-        local rpaths
-        rpaths="$(readelf -d "${bin}" 2>/dev/null | grep -E '\((RPATH|RUNPATH)\)' || true)"
-        if [[ -n "${rpaths}" ]]; then
-            if echo "${rpaths}" | grep -qE '/home/|/tmp/'; then
-                echo "error: hardcoded /home/ or /tmp/ RPATH/RUNPATH in ${bin}:" >&2
-                echo "${rpaths}" >&2
-                violations=$((violations + 1))
-            fi
+        local elf_info rpaths isa_needed
+        if ! elf_info="$(LC_ALL=C readelf -d -n -- "${bin}")"; then
+            echo "error: readelf failed to audit ${bin}" >&2
+            return 1
         fi
+        rpaths="$(grep -E '\((RPATH|RUNPATH)\).*\[.*(/home/|/tmp/)' <<< "${elf_info}" || true)"
+        if [[ -n "${rpaths}" ]]; then
+            echo "error: hardcoded /home/ or /tmp/ RPATH/RUNPATH in ${bin}:" >&2
+            echo "${rpaths}" >&2
+            violations=$((violations + 1))
+        fi
+
+        isa_needed="$(grep -iE 'x86 ISA needed:.*x86-64-v[234]' <<< "${elf_info}" || true)"
+        if [[ -n "${isa_needed}" ]]; then
+            echo "error: disallowed elevated x86-64 ISA requirement in ${bin} (must be baseline x86-64):" >&2
+            echo "${isa_needed}" >&2
+            violations=$((violations + 1))
+        fi
+    elif [[ "$(uname -m)" == "x86_64" ]]; then
+        echo "error: readelf (binutils) is required to audit x86-64 ISA requirements in ${bin}" >&2
+        return 1
     fi
 
     if [[ ${violations} -gt 0 ]]; then
