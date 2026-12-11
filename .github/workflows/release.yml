@@ -20,9 +20,9 @@ env:
 jobs:
   verify-gates:
     name: Full Release Gate Verification
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-format clang-tidy cmake ninja-build mold sccache
+            binutils clang-format clang-tidy cmake ninja-build mold sccache
 
       - name: Install cargo-deny and cargo-nextest
         uses: taiki-e/install-action@v2
@@ -53,7 +53,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/slang
-          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+          key: ${{ runner.os }}-u24-x86_64-base-slang-${{ hashFiles('scripts/versions.env') }}
 
       - name: Configure parallel build jobs and sccache
         run: |
@@ -67,9 +67,9 @@ jobs:
   package-release:
     name: Build Relocatable Release Package & Evidence
     needs: verify-gates
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -82,10 +82,11 @@ jobs:
           toolchain: 1.99.0
           components: rustfmt, clippy
 
-      - name: Install build tools
+      - name: Install build and release smoke tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build mold sccache
+          sudo apt-get install -y --no-install-recommends \
+            binutils cmake ninja-build mold qemu-user sccache
 
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@v2
@@ -94,7 +95,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/slang
-          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+          key: ${{ runner.os }}-u24-x86_64-base-slang-${{ hashFiles('scripts/versions.env') }}
 
       - name: Configure parallel build jobs and sccache
         run: |
@@ -104,26 +105,33 @@ jobs:
 
       - name: Resolve release version
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "version=${INPUT_VERSION}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Package relocatable bundle, audit LDD closure, and generate AC-MATRIX
-        run: |
-          bash scripts/package-release.sh \
-            --version "${{ steps.ver.outputs.version }}" \
-            --out-dir dist
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: bash scripts/package-release.sh --version "$VERSION" --out-dir dist
+
+      - name: Smoke test release package on baseline x86-64
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: bash scripts/check-release-x86-64.sh "dist/ci-vericore-${VERSION}-linux-x86_64.tar.gz"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ci-vericore-${{ steps.ver.outputs.version }}-linux-x86_64
+          if-no-files-found: error
           path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
+            dist/ci-vericore-${{ steps.ver.outputs.version }}-linux-x86_64.tar.gz
+            dist/ci-vericore-${{ steps.ver.outputs.version }}-linux-x86_64.tar.gz.sha256
             dist/evidence/${{ steps.ver.outputs.version }}/AC-MATRIX.md
             dist/evidence/${{ steps.ver.outputs.version }}/README.md
 
@@ -131,11 +139,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.version }}
         run: |
-          VER="${{ steps.ver.outputs.version }}"
           gh release create "${VER}" \
-            dist/ci-vericore-${VER}-linux-*.tar.gz \
-            dist/ci-vericore-${VER}-linux-*.tar.gz.sha256 \
+            "dist/ci-vericore-${VER}-linux-x86_64.tar.gz" \
+            "dist/ci-vericore-${VER}-linux-x86_64.tar.gz.sha256" \
             "dist/evidence/${VER}/AC-MATRIX.md" \
             "dist/evidence/${VER}/README.md" \
             --title "CI-VeriCore ${VER}" \

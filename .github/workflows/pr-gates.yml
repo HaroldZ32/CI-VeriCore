@@ -19,7 +19,7 @@ env:
 jobs:
   static-lint:
     name: Static Lint & Hygiene
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,7 +42,7 @@ jobs:
 
   license-audit:
     name: License & Advisory Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -66,9 +66,9 @@ jobs:
 
   clippy:
     name: Workspace Clippy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -91,7 +91,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/slang
-          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+          key: ${{ runner.os }}-u24-x86_64-base-slang-${{ hashFiles('scripts/versions.env') }}
 
       - name: Configure parallel build jobs and sccache
         run: |
@@ -104,9 +104,9 @@ jobs:
 
   cpp-bridge:
     name: C++20 Slang Bridge
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -130,16 +130,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/slang
-          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+          key: ${{ runner.os }}-u24-x86_64-base-slang-${{ hashFiles('scripts/versions.env') }}
 
       - name: Restore sccache cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/sccache
-          key: ${{ runner.os }}-sccache-cpp-${{ hashFiles('scripts/versions.env') }}-${{ github.sha }}
+          key: ${{ runner.os }}-u24-x86_64-base-sccache-cpp-${{ hashFiles('scripts/versions.env') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-sccache-cpp-${{ hashFiles('scripts/versions.env') }}-
-            ${{ runner.os }}-sccache-cpp-
+            ${{ runner.os }}-u24-x86_64-base-sccache-cpp-${{ hashFiles('scripts/versions.env') }}-
+            ${{ runner.os }}-u24-x86_64-base-sccache-cpp-
 
       - name: Configure parallel build jobs and sccache
         run: |
@@ -152,9 +152,9 @@ jobs:
 
   test-nextest:
     name: Workspace Build, Nextest & LDD Closure
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -165,10 +165,11 @@ jobs:
           toolchain: 1.99.0
           components: rustfmt, clippy
 
-      - name: Install ninja, mold, sccache
+      - name: Install build and release smoke tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build mold sccache
+          sudo apt-get install -y --no-install-recommends \
+            binutils cmake ninja-build mold qemu-user sccache
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -182,16 +183,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/slang
-          key: ${{ runner.os }}-slang-${{ hashFiles('scripts/versions.env') }}
+          key: ${{ runner.os }}-u24-x86_64-base-slang-${{ hashFiles('scripts/versions.env') }}
 
       - name: Restore sccache cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/sccache
-          key: ${{ runner.os }}-sccache-test-${{ hashFiles('scripts/versions.env') }}-${{ github.sha }}
+          key: ${{ runner.os }}-u24-x86_64-base-sccache-test-${{ hashFiles('scripts/versions.env') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-sccache-test-${{ hashFiles('scripts/versions.env') }}-
-            ${{ runner.os }}-sccache-test-
+            ${{ runner.os }}-u24-x86_64-base-sccache-test-${{ hashFiles('scripts/versions.env') }}-
+            ${{ runner.os }}-u24-x86_64-base-sccache-test-
 
       - name: Configure parallel build jobs and sccache
         run: |
@@ -207,3 +208,10 @@ jobs:
 
       - name: Run ldd-closure gate
         run: bash scripts/gates.sh --job ldd-closure
+
+      - name: Smoke test release package on baseline x86-64
+        env:
+          PACKAGE_VERSION: v0.0.0-pr
+        run: |
+          bash scripts/package-release.sh --version "$PACKAGE_VERSION" --out-dir dist
+          bash scripts/check-release-x86-64.sh "dist/ci-vericore-${PACKAGE_VERSION}-linux-x86_64.tar.gz"
