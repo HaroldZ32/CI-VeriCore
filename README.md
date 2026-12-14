@@ -1,117 +1,75 @@
 # CI-VeriCore
 
-**CI-VeriCore** 是一个面向 SystemVerilog / Verilog RTL 工程的**无头（Headless）、多核并行、可实时增量重构**的 **RTL Lint + 原生 LSP 3.17 核心引擎**（Rust 主引擎 + 极薄 C++20 `libslang` 桥接，核心安全代码启用 `#![forbid(unsafe_code)]`）。
+**CI-VeriCore** 是面向 Verilog、SystemVerilog 和混合 VHDL 工程的 RTL Lint 引擎。CI 流水线用 `vericore-cli` 批量检查设计，编辑器通过常驻 daemon 查询层次、跳转到定义并接收增量诊断。两种入口共用 Rust 分析内核和 C++20 `libslang` 桥接层。
 
-它既可以作为零 License 核数限制的高吞吐批处理 CLI（`vericore-cli`）运行在 Linux 计算服务器上分析上千文件的完整 SoC 与工艺库 `.lib`，也可以作为常驻增量守护进程（`vericore-cli daemon` / `vericore-cli lsp`）在单条 JSON-RPC 2.0 通道上同时服务标准编辑器（VS Code / Neovim / Zed）与外部 EDA 平台。
+[下载 v0.1.1](https://github.com/HaroldZ32/CI-VeriCore/releases/tag/v0.1.1) · [SoC 接入指南](docs/USER-GUIDE-LARGE-SOC.md) · [规则目录](docs/RULE-CATALOG.md) · [LSP 与 RPC](docs/LSP-AND-RPC-PROTOCOL.md)
 
----
+## v0.1.1 更新
 
-## 核心特性
+- **与 SpyGlass 共用 filelist**。二进制、非法 UTF-8 或整文件受保护的 Verilog / SystemVerilog 源文件会触发 `VC-L1-SOURCE-SKIPPED` 告警。其余 RTL 继续分析。被跳过的 IP 内部逻辑不在检查范围内。
+- **替换 IP 后恢复分析**。在编辑器中打开、修改或保存同一路径的明文 Stub，daemon 会重新展开受影响的父模块，并清除已经失效的告警。
+- **兼容较早的 x86-64 CPU**。Linux 发布包按基线 x86-64 指令集构建，发布流程使用 QEMU 验证 CLI 启动和 RTL 检查。部署前仍需核对目标机的 glibc 与 C++ 运行库。
 
-- **四级实时增量与异步形式化架构（Tier 0 / Tier 1 / Tier 2 / Tier 3）**：
-  - 通过 **Module Stub 沙盒局部展开** 与落盘 **`Lint-ILM` 接口穿透缓存**，常规模块 Body 修改仅重展开单个模块（100 模块基准下实测 Tier 1 P95 低于 **1 ms**，远优于 150 ms 交互预算），修改端口/参数/`package` 时沿 `Module DAG` 仅重算最小脏锥。
-  - 冷启动支持基于 `std::thread::scope` 的多核并发解析与拓扑波次并行展开（`--jobs` 自动吃满本机 CPU 核数）。
-  - **Tier 3 进程隔离异步 Auto-Formal（`vericore-formal`）**：独立沙盒目录 + 严格超时/内存（`max_mem_mb`）熔断 + 进程树强杀，支持 `yosys` (`yosys-slang`) → `BTOR2`/`SMT2` → `rIC3`/`btormc`/`bitwuzla`/`yosys-smtbmc`/`z3`；自动合成动态 OOB、除零/溢出、`unique`/`priority`/`full_case`/`parallel_case`、三态竞争、死分支与 FSM 不可达/死锁验证，输出 Surfer/GTKWave 可加载 `.vcd` 反例并支持静态 L3 假组合环有界证伪去噪；外部工具缺失时优雅降级。
-- **68 条内置 L1 / L2 / L3 / L4 高价值 RTL 规则**：
-  - 覆盖表达式与位宽安全、过程块/锁存器/`case` 规范、驱动与连通性、可综合风格、**跨层次位级组合环（同向量异位切片 0 误报）**、**时钟/复位结构卫生**（ICG 识别 vs RTL 门控时钟、行波时钟、时钟/复位作数据、异步复位毛刺、极性冲突）、X 态传播与前后仿一致性。
-  - 每条规则附带行业标准参考标签（`ref_tags`），内置 `baseline-diff` 命令一键完成与外部基线报告（SARIF 2.1.0 / CSV / 表格文本）的 Precision / Recall 差分对拍。
-- **完整 Liberty `.lib` 工艺库感知与 `.libdb` 预编译缓存**：
-  - 纯 Rust 流式跳过 `timing` / `internal_power` / `leakage_power` / `pg_pin` 大表，高速提取标准单元、ICG 时钟门控、触发器/锁存器、三态缓冲、Tie 单元、IO Pad 与 SRAM 宏的端口/总线位宽、时钟复位角色与组合穿透关系；一键编译为 `.libdb` 实现毫秒级冷加载。
-- **工业级 Filelist 与 SGDC / SDC 约束引擎**：
-  - 原生支持递归 `-f` / `-F`（带循环保护）、`$ENV_VAR` / `${VAR}` 展开、`+incdir+`、`+define+`、`-v`、`-y` + `+libext+`、`--top` 及常见仿真器标志容错。
-  - 支持 `current_design`、`clock`、`create_clock`、`reset`、`set_case_analysis`（自动剪枝 DFT/Scan Mux 假组合环）、`quasi_static`、`blackbox` / `stop`、`abstract_port`；自动优雅跳过无关的 CDC/UPF 约束命令。
-- **确定性 Graph-RCA 与局部逻辑锥导出**：
-  - 沿位级连通图自动将级联衍生违规折叠到上游根因集群（`RootCauseCluster`），并支持按需导出带源码行号锚点的局部逻辑锥（`vericore/analysis/getConeOfInfluence`）。
-- **对象级外部 Waiver（`.vcw.toml`）**：
-  - 基于 `HierPath` 通配符与行号无关的 `ast_fingerprint` 匹配，增删注释和空行不漂移；支持 Block 至 Top 层次前缀一键晋升（`--promote-prefix`）与失效 Waiver 审计（`waiver-audit --fail-on-stale`）。
-- **亿门级层次化抽象流（`.vcilm` / `lint_abstract`）与可选隔离 VHDL 支持**：
-  - `vericore-cli ilm-export` 对已签核子系统自动计算跨多级子模块的传递性位级穿透矩阵、逻辑深度权重、时钟/复位角色与常量输出并封装为自校验 `.vcilm`（内置 Block 级 Waiver）；顶层集成通过 `--vcilm` / `--vcilm-dir` 直接加载，**免去子系统 RTL 重复展开**且跨边界组合环/端口/常量/时钟复位检查零丢失，同时按实例化路径自动完成 Block→Top Waiver 批量晋升。
-  - `filelist` 自动按语言路由 `.v`/`.sv` 与 `.vhd`/`.vhdl`；内置纯 Rust 零 GPL 链接的 VHDL-2008 接口与结构提取器（`vericore-vhdl`）自动生成 SV Stub 与 `LintIlm` 支持混合语言跨边界位宽/组合环检查，并可选通过独立沙盒进程隔离调用外部 `ghdl` 或自定义 JSON Worker（严格保持 `cargo-deny` 0 GPL 链接）。
-- **自动化可重定位发布与极简动态库闭包**：
-  - 抗残缺语法 <5 ms 容错补全、跨模块跳转/引用/端口联动重命名、EDA 增强悬停与 Inlay Hints、外挂 Formatter（`verible-verilog-format` / `slang-format`）优雅降级。
-  - `scripts/package-release.sh` 与 `.github/workflows/release.yml` 一键构建 `$ORIGIN/../lib` 可重定位 Release 包、强审计 `scripts/check-ldd-closure.sh` 最小动态库闭包、生成 SHA-256 校验文件与 `AC-MATRIX.md` 验收证据，无缝部署进外部 Platform 运行时。
+## 从源码跑通示例
 
----
+在仓库根目录执行以下命令。首次构建需要 Rust 1.99.0、C++20 编译器、CMake 和 Ninja。构建脚本会下载并校验固定版本的 `libslang` v12.2。
+
+```bash
+cargo build --release --locked -p vericore-cli
+cli=./target/release/vericore-cli
+soc=tests/fixtures/soc-smoke
+work=$(mktemp -d)
+
+cp "$soc/tech/synth_stdcells.liberty.txt" "$work/cells.lib"
+"$cli" libdb-compile --lib "$work/cells.lib" --out "$work/tech.libdb"
+"$cli" ci-run --filelist "$soc/chip.f" --libdb "$work/tech.libdb" \
+  --sgdc "$soc/constraints/soc.sgdc" --jobs 2 --cache-dir "$work/cache" \
+  --json-out "$work/report.json" --sarif-out "$work/report.sarif.json" \
+  --summary-md "$work/summary.md"
+echo "$work"
+```
+
+示例包含嵌套 filelist、库目录、两个工艺单元和 SGDC 约束。使用默认策略时预期得到 `modules=5`、`errors=0` 和 `warnings=3`。最后一行给出报告和缓存所在的临时目录。
 
 ## 系统架构
 
 ```mermaid
-flowchart TD
-    Caller["CI 流水线 / 标准编辑器 / 外部 EDA 平台"]
-    CLI["vericore-cli (ci-run / ilm-export / formal / libdb-compile / baseline-diff / waiver-audit)"]
-    RPC["vericore-rpc (统一 LSP 3.17 + vericore/* over stdio / TCP / Unix Socket)"]
-
-    Caller --> CLI
-    Caller --> RPC
-
-    subgraph Core["CI-VeriCore Workspace (Rust, #![forbid(unsafe_code)])"]
-        DB["vericore-db (混合语言 Filelist / 多核波次并行 / Module DAG / .vcilm 与 Lint-ILM)"]
-        LSP["vericore-lsp (符号索引 / 容错补全 / 跨模块重命名 / 外挂 Formatter)"]
-        GRAPH["vericore-graph (位级连通图 / Tarjan CombLoop / 时钟复位卫生 / .vcilm 合成)"]
-        RULES["vericore-rules (68 条 L1/L2/L3/L4 规则 / .vericore.toml 策略)"]
-        FORMAL["vericore-formal (进程隔离 Tier-3 Auto-Formal / FSM / 假环证伪 / VCD)"]
-        WAIVER["vericore-waiver (.vcw.toml 对象级 Waiver / Block->Top 晋升 / Stale 审计)"]
-        RCA["vericore-rca (确定性 Graph-RCA 根因折叠 / Cone-of-Influence)"]
-        LIBDB["vericore-libdb (流式 Liberty .lib 解析 / .libdb 缓存)"]
-        SGDC["vericore-sgdc (SGDC / SDC 约束与 set_case_analysis)"]
-        VHDL["vericore-vhdl (零 GPL 内置 VHDL-2008 抽取 / 可选隔离 ghdl 子进程)"]
-        IR["vericore-ir (SourceSpan / HierPath / ModuleIr / LintIlm / VcIlmArchive)"]
-        BRIDGE["vericore-slang-bridge (薄 C++20 libslang cxx FFI 沙盒)"]
-    end
-
-    CLI --> DB
-    CLI --> RULES
-    CLI --> FORMAL
-    CLI --> WAIVER
-    CLI --> RCA
-    RPC --> DB
-    RPC --> LSP
-    RPC --> RULES
-    RPC --> FORMAL
-    RPC --> WAIVER
-    RPC --> RCA
-    FORMAL --> RULES
-    FORMAL --> SGDC
-    DB --> LIBDB
-    DB --> SGDC
-    DB --> VHDL
-    DB --> BRIDGE
-    VHDL --> IR
-    GRAPH --> IR
-    GRAPH --> LIBDB
-    GRAPH --> SGDC
-    RULES --> GRAPH
-    RCA --> GRAPH
-    BRIDGE --> IR
+flowchart TB
+    batch["CI 流水线 · check / ci-run"] --> db
+    editor["编辑器 · LSP / JSON-RPC"] --> db
+    db["工作区数据库 · vericore-db<br/>文件分流与增量缓存"]
+    db --> sv["Verilog / SV<br/>Slang 沙盒展开"]
+    db --> vhdl["VHDL<br/>Rust 解析器"]
+    db --> skip["跳过的 IP<br/>保留路径和告警"]
+    sv --> design["模块接口与位级连通图"]
+    vhdl --> design
+    models["工艺库、SGDC、.vcilm"] --> design
+    design --> lint["规则检查与根因分析"]
+    lint --> out["诊断与豁免<br/>CLI 报告 / LSP 推送"]
+    skip --> out
+    classDef core fill:#e3f1ff,stroke:#3572a5,color:#102f49
+    classDef warn fill:#fff3d6,stroke:#bd7b17,color:#613d0c
+    class db,design,out core
+    class skip warn
 ```
 
----
+图中展示静态 Lint 的数据流。遇到可读的明文定义时，工具使用真实接口检查端口和连接。只有未知模块才需要按文件名或显式配置判断黑盒。详细分流条件见 [SoC 接入指南](docs/USER-GUIDE-LARGE-SOC.md)。
 
-## 快速构建与验证
+### 分析能力
 
-### 环境前提
-- Rust 工具链：按 [rust-toolchain.toml](rust-toolchain.toml) 锁定（`1.99.0`）
-- C++20 编译器、CMake、Ninja（用于自动编译 `scripts/versions.env` 中 SHA-256 锁定的 `libslang` v12.2）
+| 场景 | 使用方式 |
+| --- | --- |
+| 增量分析 | Tier 0 提供单文件检查。Tier 1 处理模块内部修改。Tier 2 沿模块依赖图传播接口变化。Tier 3 负责异步形式化任务。 |
+| 静态 Lint | L1–L3 覆盖风格、位宽、锁存器、驱动、跨层次组合环、时钟与复位。可按根因聚类并查询逻辑锥。 |
+| 工艺与约束 | 从 Liberty 提取端口、时序单元角色和组合穿透关系，预编译为 `.libdb`。用 SGDC / SDC 声明时钟、复位、常量模式和黑盒。 |
+| 层次化集成 | `.vcilm` 保存子系统接口、位级穿透关系、逻辑深度、时钟复位角色、常量输出与可选豁免。 |
+| 混合语言 | 内置 VHDL-2008 解析器提取实体、接口和结构信息。可选用独立的 GHDL 进程或 JSON Worker 补充检查。 |
+| 形式化检查 | 使用 `formal` 或 `vericore/analysis/runFormal` 调用可选外部工具，执行 L4 有界检查并导出可用的 VCD 反例。 |
+| 报告与基线 | `.vcw.toml` 支持对象级豁免和失效审计。`baseline-diff` 按规则映射比较 SARIF、CSV 或文本报告。 |
 
-### 构建 Release 单二进制
+## 接入自己的工程
 
-```bash
-# 构建优化后的无头二进制（首次运行将自动拉取并校验 pinned libslang）
-cargo build --release -p vericore-cli
-
-# 验证最小动态库闭包（确认无杂散宿主 .so 依赖）
-bash scripts/check-ldd-closure.sh target/release/vericore-cli
-```
-
-### 运行全套本地质量门禁
-
-```bash
-bash scripts/gates.sh --job all
-```
-
----
-
-## 5 分钟快速上手
+以下示例中的路径和模块名需替换为工程实际值。首次接入可直接运行 `vericore-cli check --filelist chip.f`。如果模块名与加密文件名不一致，优先提供接口模型或通过 SGDC 声明黑盒。`--allow-blackbox` 会放宽**所有**未知模块的检查，也可能掩盖例化名称拼写错误。
 
 ### 1. 预编译工艺库 `.lib` 为 `.libdb`
 
@@ -130,14 +88,13 @@ bash scripts/gates.sh --job all
   --sgdc /path/to/soc/chip.sgdc \
   --top soc_top \
   --jobs 32 \
-  --allow-blackbox \
   --cache-dir ./.vericore/cache \
   --sarif-out ./out/vericore.sarif.json \
   --json-out ./out/vericore.json \
   --summary-md ./out/summary.md
 ```
 
-### 3. 与外部基线 Lint 报告一键差分对拍
+### 3. 与外部 Lint 报告比对
 
 ```bash
 ./target/release/vericore-cli baseline-diff \
@@ -159,8 +116,7 @@ bash scripts/gates.sh --job all
   --tcp 127.0.0.1:9257 \
   --filelist chip.f \
   --libdb tech.libdb \
-  --sgdc chip.sgdc \
-  --allow-blackbox
+  --sgdc chip.sgdc
 ```
 
 ### 5. 运行模块级 Tier-3 Auto-Formal 并导出 VCD 反例
@@ -194,11 +150,15 @@ bash scripts/gates.sh --job all
   --json-out ./out/soc_top.json
 ```
 
-### 7. 构建可重定位 Release 包并查看全部 68 条内置规则
+### 7. 验证并打包 Linux x86-64 版本
+
+全量检查还需要 clang-format、clang-tidy 和 cargo-deny。最后的 CPU 兼容性测试使用 qemu-user 提供的 qemu-x86_64。
 
 ```bash
-# 构建可重定位 Release 包 + LDD 闭包审计 + SHA-256 + AC-MATRIX.md
-bash scripts/package-release.sh --version v0.1.0 --out-dir dist
+bash scripts/gates.sh --job all
+bash scripts/package-release.sh --version v0.1.1 --out-dir dist
+
+bash scripts/check-release-x86-64.sh dist/ci-vericore-v0.1.1-linux-x86_64.tar.gz
 
 # 查看全部 68 条内置规则
 ./target/release/vericore-cli rule-list --format text
@@ -206,7 +166,7 @@ bash scripts/package-release.sh --version v0.1.0 --out-dir dist
 
 ---
 
-## 完整文档导航
+## 文档导航
 
 | 文档 | 内容说明 |
 | :--- | :--- |
@@ -221,4 +181,4 @@ bash scripts/package-release.sh --version v0.1.0 --out-dir dist
 
 - 本仓库核心代码采用 **[GNU LGPL v2.1](LICENSE)** 许可。
 - Rust / C++ 内核仅链接 permissive 或 LGPL 兼容组件（由 `cargo-deny` 与 `deny.toml` 强门禁审计）。
-- 外部工具（Formatter / 可选形式化或混合语言 Worker）均通过独立子进程边界调用，零传染且缺失时优雅降级。
+- 外部工具（Formatter / 可选形式化或混合语言 Worker）均通过独立子进程边界调用。缺少相应工具时，对应功能会降级。

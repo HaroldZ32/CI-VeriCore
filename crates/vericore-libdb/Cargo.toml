@@ -12,4 +12,4 @@ workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+vericore-ir = { version = "0.1.1", path = "../vericore-ir" }

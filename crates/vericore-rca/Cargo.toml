@@ -11,9 +11,9 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-vericore-graph = { version = "0.1.0", path = "../vericore-graph" }
-vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
-vericore-rules = { version = "0.1.0", path = "../vericore-rules" }
+vericore-graph = { version = "0.1.1", path = "../vericore-graph" }
+vericore-ir = { version = "0.1.1", path = "../vericore-ir" }
+vericore-rules = { version = "0.1.1", path = "../vericore-rules" }
 
 [dev-dependencies]
-vericore-slang-bridge = { version = "0.1.0", path = "../vericore-slang-bridge" }
+vericore-slang-bridge = { version = "0.1.1", path = "../vericore-slang-bridge" }
