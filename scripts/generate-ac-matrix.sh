@@ -93,7 +93,7 @@ cat > "${OUT_DIR}/README.md" <<EOF
 \`\`\`bash
 bash scripts/gates.sh --job all
 bash scripts/package-release.sh --version ${VERSION} --out-dir dist
-sha256sum -c dist/${TARBALL_NAME}.sha256
+(cd dist && sha256sum -c ${TARBALL_NAME}.sha256)
 \`\`\`
 EOF
 
