@@ -198,7 +198,7 @@ bash scripts/gates.sh --job all
 
 ```bash
 # 构建可重定位 Release 包 + LDD 闭包审计 + SHA-256 + AC-MATRIX.md
-bash scripts/package-release.sh --version v0.1.0 --out-dir dist
+bash scripts/package-release.sh --version v0.1.1 --out-dir dist
 
 # 查看全部 68 条内置规则
 ./target/release/vericore-cli rule-list --format text

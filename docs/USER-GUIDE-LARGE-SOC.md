@@ -223,9 +223,9 @@ baseline-diff: vc_active=1420 base_total=1680 base_mapped=1390 base_unmapped=290
 
 ### 7.3 可重定位打包发布进最小化 Platform
 ```bash
-bash scripts/package-release.sh --version v0.1.0 --out-dir dist
+bash scripts/package-release.sh --version v0.1.1 --out-dir dist
 ```
-产出 `dist/ci-vericore-v0.1.0-linux-x86_64.tar.gz`（含 `$ORIGIN/../lib` 相对 RPATH、`bin/vericore-cli`、`bin/vericore-daemon` 包装脚本）、`.sha256` 校验文件及 `dist/evidence/v0.1.0/AC-MATRIX.md`。
+产出 `dist/ci-vericore-v0.1.1-linux-x86_64.tar.gz`（含 `$ORIGIN/../lib` 相对 RPATH、`bin/vericore-cli`、`bin/vericore-daemon` 包装脚本）、`.sha256` 校验文件及 `dist/evidence/v0.1.1/AC-MATRIX.md`。
 
 ---
 
