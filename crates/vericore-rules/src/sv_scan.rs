@@ -14,7 +14,7 @@ enum TokKind {
 }
 
 #[derive(Clone, Debug)]
-struct Token {
+pub(crate) struct Token {
     kind: TokKind,
     text: String,
     line: u32,
@@ -24,7 +24,7 @@ struct Token {
 
 /// Tokenizes SystemVerilog source while skipping `//` comments, `/* ... */` block comments,
 /// string literals `"..."`, and compiler directive lines starting with `` ` ``.
-fn tokenize_sv(source: &str) -> Vec<Token> {
+pub(crate) fn tokenize_sv(source: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -247,6 +247,16 @@ pub fn scan_file_l1(
     module_hint: Option<&str>,
     policy: &PolicyConfig,
 ) -> Vec<RuleFinding> {
+    scan_tokens_l1(file_path, source, module_hint, policy, &tokenize_sv(source))
+}
+
+pub(crate) fn scan_tokens_l1(
+    file_path: &str,
+    source: &str,
+    module_hint: Option<&str>,
+    policy: &PolicyConfig,
+    tokens: &[Token],
+) -> Vec<RuleFinding> {
     let mut findings = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
     let scope = module_hint.unwrap_or("");
@@ -331,7 +341,6 @@ pub fn scan_file_l1(
         }
     }
 
-    let tokens = tokenize_sv(source);
     let mut current_module = scope.to_string();
 
     for (idx, tok) in tokens.iter().enumerate() {
@@ -445,7 +454,7 @@ pub fn scan_file_l1(
         // 6. VC-L1-NO-ASSIGN-X (explicit `'x`, `1'bx`, `4'hX`, etc. on RHS of `=` / `<=`)
         if tok.kind == TokKind::Number
             && is_explicit_x_literal(&tok.text)
-            && !is_inside_case_item_label(&tokens, idx)
+            && !is_inside_case_item_label(tokens, idx)
             && let Some(meta) = lookup_rule("VC-L1-NO-ASSIGN-X")
             && policy.is_rule_enabled(meta)
         {
@@ -472,21 +481,20 @@ pub fn scan_file_l1(
 /// Runs module-scoped procedural & structural token rules (blocking/non-blocking, mixed
 /// assignments, missing `default:` in `case`, positional port connections).
 #[must_use]
-pub fn scan_module_procedural_and_ports(
+pub(crate) fn scan_module_procedural_and_ports(
+    tokens: &[Token],
     ir: &ModuleIr,
-    source: &str,
+    lines: &[&str],
     policy: &PolicyConfig,
 ) -> Vec<RuleFinding> {
     let mut findings = Vec::new();
-    let lines: Vec<&str> = source.lines().collect();
-    let tokens = tokenize_sv(source);
 
     // Slice the token stream belonging to `module <ir.module_name> ... endmodule`.
-    let mod_tokens = slice_module_tokens(&tokens, &ir.module_name);
+    let mod_tokens = slice_module_tokens(tokens, &ir.module_name);
 
-    check_case_missing_default(&mod_tokens, ir, &lines, policy, &mut findings);
-    check_procedural_assignments(&mod_tokens, ir, &lines, policy, &mut findings);
-    check_positional_ports(&mod_tokens, ir, &lines, policy, &mut findings);
+    check_case_missing_default(&mod_tokens, ir, lines, policy, &mut findings);
+    check_procedural_assignments(&mod_tokens, ir, lines, policy, &mut findings);
+    check_positional_ports(&mod_tokens, ir, lines, policy, &mut findings);
 
     findings
 }

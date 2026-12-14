@@ -20,7 +20,7 @@ use vericore_formal::{
     FormalModuleRequest, StaticFindingCandidate,
 };
 use vericore_graph::{DesignGraph, GraphBuildOptions, compose_hierarchical_vcilm};
-use vericore_ir::{DiagSeverity, HierPath, VcIlmArchive, VcIlmWaiver};
+use vericore_ir::{DiagSeverity, VcIlmArchive, VcIlmWaiver};
 use vericore_libdb::{LibDb, LibDbStats};
 use vericore_lsp::FormatterConfig;
 use vericore_rca::{RootCauseCluster, cluster_findings};
@@ -29,10 +29,7 @@ use vericore_rpc::serve_unix;
 use vericore_rpc::{
     ServerConfig, ServerHandle, VeriCoreServer, export_sarif_with_clusters, serve_stdio, serve_tcp,
 };
-use vericore_rules::{
-    ALL_RULES, PolicyConfig, RuleEngine, RuleFinding, RuleTier, compute_ast_fingerprint,
-    discover_config, extract_quoted_identifier,
-};
+use vericore_rules::{ALL_RULES, PolicyConfig, RuleEngine, RuleFinding, discover_config};
 use vericore_sgdc::ConstraintSet;
 use vericore_vhdl::VhdlConfig;
 use vericore_waiver::{
@@ -1114,7 +1111,6 @@ fn evaluate_db_findings(
     let engine = RuleEngine::new(policy.clone());
     let modules: Vec<String> = db.dag().modules.iter().cloned().collect();
     let mut findings: Vec<RuleFinding> = Vec::new();
-    let mut covered_error_keys: HashSet<(String, u32, u32, String)> = HashSet::new();
     let mut irs_map = BTreeMap::new();
     let mut sources_map: BTreeMap<String, String> = BTreeMap::new();
 
@@ -1131,18 +1127,25 @@ fn evaluate_db_findings(
             if let Some(s) = &src {
                 sources_map.insert(ir.source_file.clone(), s.clone());
             }
-            let mod_findings = engine.evaluate_module(&ir, src.as_deref());
-            for f in &mod_findings {
-                covered_error_keys.insert((
-                    f.span.file.clone(),
-                    f.span.start_line,
-                    f.span.start_col,
-                    f.message.clone(),
-                ));
-            }
-            findings.extend(mod_findings);
+
             irs_map.insert(module_name.clone(), ir);
         }
+    }
+
+    let mut by_file = BTreeMap::new();
+    for ir in irs_map.values() {
+        by_file
+            .entry(&ir.source_file)
+            .or_insert_with(Vec::new)
+            .push(ir);
+    }
+    for (file, group) in by_file {
+        findings.extend(
+            engine
+                .evaluate_file_modules(&group, sources_map.get(file).map(String::as_str))
+                .into_values()
+                .flatten(),
+        );
     }
 
     // Build cross-module L3 bit-level graph with parameter-specialized child variants and evaluate L3 rules.
@@ -1163,58 +1166,13 @@ fn evaluate_db_findings(
     );
     findings.extend(engine.evaluate_design_l3(&graph, &sources_map));
 
-    // Apply filename inference only to unresolved references at reporting time. Never replace
-    // a real module/model or cache a suppressed error when a filelist changes.
-    let skipped_names: HashSet<&str> = db
-        .skipped_sources()
-        .iter()
-        .filter_map(|d| Path::new(&d.span.file).file_stem()?.to_str())
-        .collect();
     findings.extend(db.skipped_sources().iter().map(RuleFinding::skipped_source));
-
-    // Preserve file-level parse errors (such as 0-module unparseable files) and strict elaboration
-    // errors not already converted by RuleEngine.
-    for diag in db.collect_diagnostics() {
-        if diag.severity != DiagSeverity::Error {
-            continue;
-        }
-        if diag.code == "UnknownModule" {
-            if let Some(mod_ref) = extract_quoted_identifier(&diag.message)
-                && (skipped_names.contains(mod_ref.as_str())
-                    || policy.blackboxes.iter().any(|b| b == &mod_ref)
-                    || db.constraints().is_some_and(|c| c.is_blackbox(&mod_ref)))
-            {
-                continue;
-            }
-            if policy.allow_unresolved_blackbox {
-                // Already emitted as `VC-L3-UNRESOLVED-BBOX` warning by RuleEngine/DesignGraph.
-                continue;
-            }
-        }
-        let key = (
-            diag.span.file.clone(),
-            diag.span.start_line,
-            diag.span.start_col,
-            diag.message.clone(),
-        );
-        if !covered_error_keys.insert(key) {
-            continue;
-        }
-        let fp = compute_ast_fingerprint("VC-L1-SYNTAX-ERR", "<file>", None, &diag.message);
-        findings.push(RuleFinding {
-            rule_id: "VC-L1-SYNTAX-ERR".to_string(),
-            rule_name: "Syntax or elaboration error".to_string(),
-            tier: RuleTier::L1,
-            severity: DiagSeverity::Error,
-            message: format!("[{}] {}", diag.code, diag.message),
-            span: diag.span,
-            hier_path: diag.hier_path.unwrap_or_else(|| HierPath::new("<file>")),
-            signal: None,
-            ast_fingerprint: fp,
-            ref_tags: Vec::new(),
-            quick_fix: None,
-        });
-    }
+    engine.append_frontend_errors(
+        &mut findings,
+        db.raw_diagnostics(),
+        db.skipped_sources(),
+        db.constraints(),
+    );
 
     findings.sort_by(|a, b| {
         a.span
@@ -1231,8 +1189,10 @@ fn evaluate_db_findings(
         dedup_seen.insert((
             f.span.file.clone(),
             f.span.start_line,
+            f.span.start_col,
             f.rule_id.clone(),
             f.signal.clone(),
+            f.message.clone(),
         ))
     });
 
@@ -1603,7 +1563,7 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
         DaemonTransport::Stdio => {
             let mut server = VeriCoreServer::new(cfg);
             if has_filelist {
-                let _ = server.build_index()?;
+                let _ = server.build_stream_index()?;
             }
             serve_stdio(&mut server).map_err(|e| format!("stdio transport error: {e}"))
         }

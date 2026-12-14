@@ -265,3 +265,139 @@ fn multi_module_same_file_achieves_100_percent_warm_cache_hit() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn same_file_dependencies_and_isolated_editor_preview() {
+    let dir = temp_dir("preview");
+    let file = dir.join("blocks.sv");
+    let text = "module child(input logic a, output logic y);\nassign y = a;\nendmodule\n\
+                module parent(input logic a, output logic y);\nchild u(.*);\nendmodule\n\
+                module other;\nendmodule\n";
+    std::fs::write(&file, text).unwrap();
+    let (db, _) = VeriCoreDb::build_cold(DbConfig {
+        root_dir: dir.clone(),
+        source_files: vec![file.clone()],
+        cache_dir: dir.join("cache"),
+        ..DbConfig::default()
+    })
+    .unwrap();
+    assert_eq!(db.dag().parents["child"].len(), 1);
+    assert!(db.dag().parents["child"].contains("parent"));
+    let preview = db
+        .preview_module_edit(&file, &text.replace("u(.*);", "u(.*)"))
+        .unwrap();
+    assert_eq!(preview.ir.module_name, "parent");
+    assert!(
+        preview
+            .ir
+            .diagnostics
+            .iter()
+            .any(|d| d.span.start_line == 5 && d.message.contains("expected ';'"))
+    );
+    assert_eq!(db.file_content(&file), Some(text));
+    assert!(
+        db.preview_module_edit(&file, &text.replace("a;", "`MACRO;"))
+            .is_none()
+    );
+    assert!(
+        db.preview_module_edit(&file, &text.replace("endmodule", "endmodul"))
+            .is_none()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_edit_replays_macros_and_persists_only_latest_valid_snapshot() {
+    let dir = temp_dir("local_macro");
+    let file = dir.join("pipeline.sv");
+    let original = "`define SIG a\n// `define unused\nmodule first(input logic a, output logic y);\nassign y=a;\nendmodule\nmodule second(input logic a,b, output logic y);\nassign y=`SIG & b;\nendmodule\n";
+    fs::write(&file, original).unwrap();
+    let config = DbConfig {
+        root_dir: dir.clone(),
+        source_files: vec![file.clone()],
+        cache_dir: dir.join("cache"),
+        ..DbConfig::default()
+    };
+    let (mut db, _) = VeriCoreDb::build_cold(config.clone()).unwrap();
+    let next = original.replace("& b", "^ b");
+    let preview = db.preview_module_edit(&file, &next).unwrap();
+    assert!(
+        preview
+            .ir
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != DiagSeverity::Error)
+    );
+    assert_eq!(preview.ir.module_name, "second");
+    assert!(!db.commit_module_preview(&file, original, &preview));
+    assert!(db.commit_module_preview(&file, &next, &preview));
+    assert!(!db.commit_module_preview(&file, &next, &preview));
+    assert_eq!(db.file_content(&file), Some(next.as_str()));
+    assert!(
+        db.preview_module_edit(&file, &next.replace("SIG a", "SIG b"))
+            .is_none()
+    );
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    assert!(
+        db.preview_module_edit_cancellable(&file, original, &cancelled)
+            .is_none()
+    );
+    assert_eq!(
+        db.apply_buffer_edit_cancellable(&file, original, &cancelled)
+            .unwrap()
+            .tier,
+        EditTier::NoOp
+    );
+    assert_eq!(db.file_content(&file), Some(next.as_str()));
+    let (_, before_save) = VeriCoreDb::build_cold(config.clone()).unwrap();
+    assert_eq!(before_save.cache_hits, 2);
+    fs::write(&file, &next).unwrap();
+    assert_eq!(
+        db.apply_file_edit(&file, &next).unwrap().tier,
+        EditTier::NoOp
+    );
+    let (_, warm) = VeriCoreDb::build_cold(config.clone()).unwrap();
+    assert_eq!(warm.cache_hits, 2);
+    let (cold, _) = VeriCoreDb::build_cold(DbConfig {
+        cache_dir: dir.join("cold"),
+        ..config
+    })
+    .unwrap();
+    assert_eq!(db.all_irs(), cold.all_irs());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn inserting_and_removing_comment_rebases_declarations_like_a_cold_build() {
+    let dir = temp_dir("shift");
+    let file = dir.join("nested.sv");
+    let original = "module leaf(input logic a, output logic y);\nassign y=a;\nendmodule\nmodule parent(input logic a, output logic y);\nleaf u(.a(a), .y(y));\nendmodule\n";
+    fs::write(&file, original).unwrap();
+    let config = DbConfig {
+        root_dir: dir.clone(),
+        source_files: vec![file.clone()],
+        cache_dir: dir.join("cache"),
+        ..Default::default()
+    };
+    let (mut live, _) = VeriCoreDb::build_cold(config.clone()).unwrap();
+    for (i, text) in [
+        original.replace("assign", "// moved\nassign"),
+        original.to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let preview = live.preview_module_edit(&file, &text).unwrap();
+        assert_eq!(preview.trivia_after, Some(1));
+        assert!(live.commit_module_preview(&file, &text, &preview));
+        fs::write(&file, &text).unwrap();
+        let (cold, _) = VeriCoreDb::build_cold(DbConfig {
+            cache_dir: dir.join(format!("cold{i}")),
+            ..config.clone()
+        })
+        .unwrap();
+        assert_eq!(live.all_irs(), cold.all_irs());
+        assert_eq!(live.all_ilms(), cold.all_ilms());
+    }
+    let _ = fs::remove_dir_all(dir);
+}

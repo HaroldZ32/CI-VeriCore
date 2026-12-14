@@ -35,6 +35,28 @@ pub struct RuleFinding {
 }
 
 impl RuleFinding {
+    /// Preserve a frontend error that has no more specific lint rule.
+    #[must_use]
+    pub fn syntax_error(diag: &Diagnostic) -> Self {
+        let fp = compute_ast_fingerprint("VC-L1-SYNTAX-ERR", "<file>", None, &diag.message);
+        Self {
+            rule_id: "VC-L1-SYNTAX-ERR".to_string(),
+            rule_name: "Syntax or elaboration error".to_string(),
+            tier: RuleTier::L1,
+            severity: DiagSeverity::Error,
+            message: format!("[{}] {}", diag.code, diag.message),
+            span: diag.span.clone(),
+            hier_path: diag
+                .hier_path
+                .clone()
+                .unwrap_or_else(|| HierPath::new("<file>")),
+            signal: None,
+            ast_fingerprint: fp,
+            ref_tags: Vec::new(),
+            quick_fix: None,
+        }
+    }
+
     /// Input coverage warnings are file-scoped, even when no module could be parsed.
     #[must_use]
     pub fn skipped_source(diag: &Diagnostic) -> Self {

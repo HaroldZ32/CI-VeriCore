@@ -32,6 +32,11 @@ pub struct FileParseSummary {
     pub referenced_packages: Vec<String>,
     pub instantiated_modules: Vec<String>,
     pub module_stubs: Vec<ModuleStub>,
+    /// Full declaration ranges in the same order as module_stubs.
+    #[serde(default)]
+    pub module_spans: Vec<SourceSpan>,
+    #[serde(default)]
+    pub module_children: std::collections::BTreeMap<String, Vec<String>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -103,7 +108,13 @@ impl SlangSession {
             declared_packages: raw.declared_packages,
             referenced_packages: raw.referenced_packages,
             instantiated_modules: raw.instantiated_modules,
+            module_children: raw
+                .module_stubs
+                .iter()
+                .map(|stub| (stub.module_name.clone(), stub.children.clone()))
+                .collect(),
             module_stubs: raw.module_stubs.into_iter().map(convert_stub).collect(),
+            module_spans: raw.module_spans.into_iter().map(convert_span).collect(),
             diagnostics: raw.diagnostics.into_iter().map(convert_diag).collect(),
         })
     }

@@ -89,6 +89,20 @@ pub fn cluster_findings(
     graph: &DesignGraph,
     findings: &[RuleFinding],
 ) -> (Vec<RootCauseCluster>, BTreeMap<usize, String>) {
+    // Identify candidate root-cause findings (upstream sources of cascading issues).
+    let mut root_candidates: Vec<usize> = findings
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_root_cause_rule(&f.rule_id))
+        .map(|(idx, _)| idx)
+        .collect();
+    // Deterministic ordering: prefer upstream undriven/bbox/const sources first.
+    root_candidates.sort_by_key(|&idx| (rule_priority(&findings[idx].rule_id), idx));
+
+    if root_candidates.is_empty() {
+        return (Vec::new(), BTreeMap::new());
+    }
+
     // Build O(1) net -> hierarchies index once to avoid O(|findings| * |node_spans|) scans.
     let mut net_to_hiers: HashMap<&str, Vec<&str>> = HashMap::new();
     for (gh, gn) in graph.node_spans.keys() {
@@ -105,16 +119,6 @@ pub fn cluster_findings(
             .or_default()
             .push((edge.to_hier.clone(), edge.to_net.clone()));
     }
-
-    // Identify candidate root-cause findings (upstream sources of cascading issues).
-    let mut root_candidates: Vec<usize> = findings
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| is_root_cause_rule(&f.rule_id))
-        .map(|(idx, _)| idx)
-        .collect();
-    // Deterministic ordering: prefer upstream undriven/bbox/const sources first.
-    root_candidates.sort_by_key(|&idx| (rule_priority(&findings[idx].rule_id), idx));
 
     // Precompute node keys once only for findings that can legally be derived by RCA.
     let derivable_cands: Vec<(usize, Vec<(String, String)>)> = findings

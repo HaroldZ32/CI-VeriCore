@@ -116,6 +116,7 @@ pub mod bridge {
 
     #[derive(Clone, Debug)]
     struct FfiModuleStub {
+        children: Vec<String>,
         module_name: String,
         parameters: Vec<FfiParamDecl>,
         ports: Vec<FfiPortSummary>,
@@ -247,6 +248,7 @@ pub mod bridge {
         referenced_packages: Vec<String>,
         instantiated_modules: Vec<String>,
         module_stubs: Vec<FfiModuleStub>,
+        module_spans: Vec<FfiSourceSpan>,
         diagnostics: Vec<FfiDiagnostic>,
     }
 

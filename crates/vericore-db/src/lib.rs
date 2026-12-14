@@ -5,6 +5,8 @@
 
 mod cache;
 mod dag;
+mod preview;
+pub use preview::{ModulePreview, PreparedEdit};
 pub mod filelist;
 
 pub use cache::CachedIlmRecord;
@@ -22,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDequ
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
@@ -38,6 +41,26 @@ use vericore_slang_bridge::{
 use vericore_vhdl::{
     analyze_vhdl_files_with_stubs, augment_vhdl_with_ghdl, resolve_vhdl_tool_paths,
 };
+
+/// Parse an editor buffer outside the workspace without mutating the live Slang session.
+pub fn parse_buffer_diagnostics(
+    path: &Path,
+    text: &str,
+    include_dirs: &[PathBuf],
+    defines: &[String],
+) -> Result<Vec<Diagnostic>, DbError> {
+    if !matches!(
+        classify_source_language(path),
+        SourceLanguage::Verilog | SourceLanguage::SystemVerilog
+    ) {
+        return Ok(Vec::new());
+    }
+    let dirs: Vec<_> = include_dirs.iter().filter_map(|p| p.to_str()).collect();
+    let defs: Vec<_> = defines.iter().map(String::as_str).collect();
+    Ok(SlangSession::new()?
+        .upsert_file(&path.to_string_lossy(), text, &dirs, &defs)?
+        .diagnostics)
+}
 
 const MISSING_PKG_SENTINEL: &[u8] = b"__vericore_missing_pkg__";
 const PARALLEL_FILE_THRESHOLD: usize = 16;
@@ -176,8 +199,10 @@ pub struct VeriCoreDb {
     include_dir_strs: Vec<String>,
     session: SlangSession,
     main_session_files: HashSet<PathBuf>,
+    unsaved_files: HashSet<PathBuf>,
     file_contents: BTreeMap<PathBuf, String>,
     dag: ModuleDag,
+    topo_rank: HashMap<String, usize>,
     file_records: BTreeMap<PathBuf, FileRecord>,
     skipped_sources: Vec<Diagnostic>,
     path_aliases: HashMap<PathBuf, PathBuf>,
@@ -226,8 +251,10 @@ impl VeriCoreDb {
             include_dir_strs: include_dir_strs.clone(),
             session: SlangSession::new()?,
             main_session_files: HashSet::new(),
+            unsaved_files: HashSet::new(),
             file_contents: BTreeMap::new(),
             dag: ModuleDag::default(),
+            topo_rank: HashMap::new(),
             file_records: BTreeMap::new(),
             skipped_sources: Vec::new(),
             path_aliases: HashMap::new(),
@@ -311,6 +338,12 @@ impl VeriCoreDb {
         db.rebuild_dag();
 
         let waves = db.dag.bottom_up_waves();
+        db.topo_rank = waves
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), i))
+            .collect();
         let mut cache_hits = 0usize;
         let mut cache_misses = 0usize;
 
@@ -904,6 +937,50 @@ impl VeriCoreDb {
         path: &Path,
         new_content: &str,
     ) -> Result<EditReport, DbError> {
+        let report = self.apply_edit(path, new_content, true, None, None)?;
+        if let Some(canon) = self.resolve_registered_path(path)
+            && self.unsaved_files.contains(&canon)
+        {
+            // A prior buffer edit already populated the IR. Persist it on save
+            // without re-elaboration, including siblings sharing the file hash.
+            if report.tier == EditTier::NoOp
+                && let Some(record) = self.file_records.get(&canon)
+            {
+                for name in &record.summary.declared_modules {
+                    if let Some(ir) = self.irs.get(name) {
+                        self.persist_ilm_record(name, &canon, &ir.ilm, &ir.diagnostics)?;
+                    }
+                }
+            }
+            self.unsaved_files.remove(&canon);
+        }
+        Ok(report)
+    }
+
+    /// Keep transient editor revisions out of the on-disk cache.
+    pub fn apply_buffer_edit(&mut self, path: &Path, text: &str) -> Result<EditReport, DbError> {
+        self.apply_edit(path, text, false, None, None)
+    }
+
+    /// Superseded parses may be discarded until the DAG update begins. Once
+    /// mutation starts, finish it so the next edit has a consistent baseline.
+    pub fn apply_buffer_edit_cancellable(
+        &mut self,
+        path: &Path,
+        text: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<EditReport, DbError> {
+        self.apply_edit(path, text, false, Some(cancelled), None)
+    }
+
+    fn apply_edit(
+        &mut self,
+        path: &Path,
+        new_content: &str,
+        persist: bool,
+        cancelled: Option<&AtomicBool>,
+        prepared: Option<PreparedEdit>,
+    ) -> Result<EditReport, DbError> {
         let start = Instant::now();
         let canonical = self
             .resolve_registered_path(path)
@@ -912,7 +989,7 @@ impl VeriCoreDb {
         // Handle incremental edits to registered VHDL (`.vhd`/`.vhdl`) source files without
         // ever passing VHDL source text to Slang.
         if self.vhdl_file_hashes.contains_key(&canonical) {
-            return self.apply_vhdl_file_edit(&canonical, new_content, start);
+            return self.apply_vhdl_file_edit(&canonical, new_content, start, persist);
         }
 
         // A registered Verilog file can lack a parse record when its initial contents
@@ -923,29 +1000,41 @@ impl VeriCoreDb {
             Some(record) => fnv1a_64(new_content.as_bytes()) == record.content_hash,
             None => looks_binary(new_content.as_bytes()) || is_protected_file(new_content),
         };
-        if unchanged {
-            return Ok(EditReport {
-                tier: EditTier::NoOp,
-                reelaborated_modules: Vec::new(),
-                dirty_cone_modules: Vec::new(),
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            });
+        let obsolete = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+        let no_op = || EditReport {
+            tier: EditTier::NoOp,
+            reelaborated_modules: Vec::new(),
+            dirty_cone_modules: Vec::new(),
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        };
+        if unchanged || obsolete() {
+            return Ok(no_op());
         }
 
         let inc_refs: Vec<&str> = self.include_dir_strs.iter().map(String::as_str).collect();
         let def_refs: Vec<&str> = self.config.defines.iter().map(String::as_str).collect();
         let path_str = canonical.to_string_lossy();
-        let new_summary = self
-            .session
-            .upsert_file(&path_str, new_content, &inc_refs, &def_refs)?;
-        if was_skipped {
-            self.skipped_sources
-                .retain(|diag| diag.span.file != path_str);
+        let prepared = prepared.filter(|ready| {
+            old_record.is_some_and(|old| old.content_hash == ready.baseline)
+                && ready.summary.path == path_str
+                && ready.summary.content_hash == fnv1a_64(new_content.as_bytes())
+        });
+        let detached = prepared.is_some();
+        let mut staged = BTreeMap::new();
+        let new_summary = if let Some(ready) = prepared {
+            staged = ready.modules;
+            for ir in staged.values_mut() {
+                self.filter_blackbox_diagnostics(ir);
+            }
+            ready.summary
+        } else {
+            self.session
+                .upsert_file(&path_str, new_content, &inc_refs, &def_refs)?
+        };
+        if obsolete() {
+            self.main_session_files.remove(&canonical);
+            return Ok(no_op());
         }
-        self.main_session_files.insert(canonical.clone());
-        self.file_contents
-            .insert(canonical.clone(), new_content.to_string());
-
         let (old_declared_modules, old_declared_packages) = old_record
             .map(|record| {
                 (
@@ -956,6 +1045,56 @@ impl VeriCoreDb {
             .unwrap_or_default();
         let new_declared_modules = new_summary.declared_modules.clone();
         let new_declared_packages = new_summary.declared_packages.clone();
+
+        let dependencies_changed = old_record.is_none_or(|old| {
+            old.summary.declared_modules != new_summary.declared_modules
+                || old.summary.declared_packages != new_summary.declared_packages
+                || old.summary.instantiated_modules != new_summary.instantiated_modules
+                || old.summary.module_children != new_summary.module_children
+                || old.summary.referenced_packages != new_summary.referenced_packages
+        });
+        // A shared preprocessor change can require several elaborations even
+        // though all headers and dependencies are intact. Stage those results
+        // against the new syntax tree and allow cancellation between modules.
+        // The committed DAG, file contents and IR remain untouched until then.
+        if cancelled.is_some()
+            && !dependencies_changed
+            && new_declared_packages.is_empty()
+            && new_declared_modules.len() > 1
+            && old_record.is_some_and(|r| r.summary.module_stubs == new_summary.module_stubs)
+            && new_declared_modules
+                .iter()
+                .all(|m| self.dag.module_to_file.get(m) == Some(&canonical))
+        {
+            self.main_session_files.insert(canonical.clone());
+            for name in &new_declared_modules {
+                let result = self.elaborate_module_internal(name);
+                if result.is_err() || obsolete() {
+                    self.main_session_files.remove(&canonical);
+                    result?;
+                    return Ok(no_op());
+                }
+                staged.insert(name.clone(), result?);
+            }
+        }
+
+        if !persist {
+            self.unsaved_files.insert(canonical.clone());
+        }
+        if was_skipped {
+            self.skipped_sources
+                .retain(|diag| diag.span.file != path_str);
+        }
+        if detached {
+            self.main_session_files.remove(&canonical);
+        } else {
+            self.main_session_files.insert(canonical.clone());
+        }
+        if persist {
+            self.unsaved_files.remove(&canonical);
+        }
+        self.file_contents
+            .insert(canonical.clone(), new_content.to_string());
 
         // Capture old parents of modules previously declared in this file before DAG reconciliation.
         let mut old_parents_of_removed: BTreeSet<String> = BTreeSet::new();
@@ -978,6 +1117,41 @@ impl VeriCoreDb {
             }
         }
 
+        // Rebase untouched siblings without repeating semantic analysis.
+        if detached && let Some(old) = self.file_records.get(&canonical) {
+            for (stub, span) in new_summary
+                .module_stubs
+                .iter()
+                .zip(&new_summary.module_spans)
+            {
+                let name = &stub.module_name;
+                if staged.contains_key(name) {
+                    continue;
+                }
+                let Some(previous) = old
+                    .summary
+                    .module_stubs
+                    .iter()
+                    .position(|m| &m.module_name == name)
+                    .and_then(|i| old.summary.module_spans.get(i))
+                else {
+                    continue;
+                };
+                let Some(ir) = self.irs.get_mut(name) else {
+                    continue;
+                };
+                let delta = span.start_line as i32 - previous.start_line as i32;
+                if delta != 0 {
+                    ir.relocate(vericore_ir::span::LineShift {
+                        file: &span.file,
+                        canonical: &path_str,
+                        after: previous.start_line - 1,
+                        delta,
+                    });
+                    self.ilms.insert(name.clone(), ir.ilm.clone());
+                }
+            }
+        }
         self.update_stubs_from_summary(&new_summary);
         self.inject_vcilm_archives();
         self.reapply_vhdl_stubs();
@@ -990,7 +1164,9 @@ impl VeriCoreDb {
                 summary: new_summary,
             },
         );
-        self.rebuild_dag();
+        if dependencies_changed {
+            self.rebuild_dag();
+        }
 
         // Package edits conservatively propagate as Tier2InterfaceChange across package dependents.
         if !old_declared_packages.is_empty() || !new_declared_packages.is_empty() {
@@ -1003,7 +1179,7 @@ impl VeriCoreDb {
             seed_dirty.extend(new_declared_modules);
             seed_dirty.extend(old_parents_of_removed);
 
-            let reelaborated = self.reelaborate_dirty_cone(seed_dirty)?;
+            let reelaborated = self.reelaborate_dirty_cone(seed_dirty, persist)?;
             return Ok(EditReport {
                 tier: EditTier::Tier2InterfaceChange,
                 dirty_cone_modules: reelaborated.clone(),
@@ -1018,7 +1194,7 @@ impl VeriCoreDb {
             let reelaborated = if old_parents_of_removed.is_empty() {
                 Vec::new()
             } else {
-                self.reelaborate_dirty_cone(old_parents_of_removed)?
+                self.reelaborate_dirty_cone(old_parents_of_removed, persist)?
             };
             let tier = if declared_changed {
                 EditTier::Tier2InterfaceChange
@@ -1039,7 +1215,17 @@ impl VeriCoreDb {
 
         for mod_name in &new_declared_modules {
             let prev_ilm = self.ilms.get(mod_name).cloned();
-            let ir = self.elaborate_module_internal(mod_name)?;
+            let ir = match staged.remove(mod_name) {
+                Some(ir) => ir,
+                None if detached && self.irs.contains_key(mod_name) => {
+                    let ir = &self.irs[mod_name];
+                    if persist {
+                        self.persist_ilm_record(mod_name, &canonical, &ir.ilm, &ir.diagnostics)?;
+                    }
+                    continue;
+                }
+                None => self.elaborate_module_internal(mod_name)?,
+            };
             let new_ilm = ir.ilm.clone();
 
             let changed = match &prev_ilm {
@@ -1057,7 +1243,9 @@ impl VeriCoreDb {
                 }
             }
 
-            self.persist_ilm_record(mod_name, &canonical, &new_ilm, &ir.diagnostics)?;
+            if persist {
+                self.persist_ilm_record(mod_name, &canonical, &new_ilm, &ir.diagnostics)?;
+            }
             self.cached_diagnostics.remove(mod_name);
             self.ilms.insert(mod_name.clone(), new_ilm);
             self.irs.insert(mod_name.clone(), ir);
@@ -1074,7 +1262,7 @@ impl VeriCoreDb {
         }
 
         if !tier2_triggers.is_empty() {
-            let parent_reelab = self.reelaborate_dirty_cone(tier2_triggers)?;
+            let parent_reelab = self.reelaborate_dirty_cone(tier2_triggers, persist)?;
             reelaborated.extend(parent_reelab);
         }
 
@@ -1299,53 +1487,61 @@ impl VeriCoreDb {
         self.session.metrics()
     }
 
-    /// Collects all file-level parse diagnostics (covering 0-module unparseable files) and
-    /// module-level diagnostics (from in-memory `ModuleIr` or disk-cached `CachedIlmRecord`),
-    /// deduplicated deterministically by `(span.file, span.start_line, span.start_col, code, message)`.
+    /// Borrow the diagnostics for a canonical SV file without scanning unrelated modules.
+    pub fn file_diagnostics(&self, path: &Path) -> impl Iterator<Item = &Diagnostic> {
+        self.file_records.get(path).into_iter().flat_map(|record| {
+            let modules = record
+                .summary
+                .declared_modules
+                .iter()
+                .filter_map(|name| self.irs.get(name))
+                .flat_map(|ir| &ir.diagnostics);
+            record.summary.diagnostics.iter().chain(modules)
+        })
+    }
+
+    /// Borrow parser and elaboration diagnostics without copying warnings or deduplicating.
+    /// A diagnostic can occur in both a file summary and one or more elaborated modules.
+    pub fn raw_diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
+        let parsed = self
+            .file_records
+            .values()
+            .flat_map(|rec| &rec.summary.diagnostics);
+        let elaborated = self
+            .dag
+            .modules
+            .iter()
+            .filter_map(|name| {
+                self.irs
+                    .get(name)
+                    .map(|ir| &ir.diagnostics)
+                    .or_else(|| self.cached_diagnostics.get(name))
+            })
+            .flatten();
+        self.skipped_sources
+            .iter()
+            .chain(parsed)
+            .chain(elaborated)
+            .chain(&self.vhdl_result.diagnostics)
+    }
+
+    /// Collects all file-level and module-level diagnostics, including cached diagnostics
+    /// and files with no recoverable module, in deterministic order.
     #[must_use]
     pub fn collect_diagnostics(&self) -> Vec<Diagnostic> {
-        let mut out = Vec::new();
-        let mut seen: HashSet<(String, u32, u32, String, String)> = HashSet::new();
-
-        let mut push_diag = |diag: &Diagnostic| {
-            let key = (
-                diag.span.file.clone(),
-                diag.span.start_line,
-                diag.span.start_col,
-                diag.code.clone(),
-                diag.message.clone(),
-            );
-            if seen.insert(key) {
-                out.push(diag.clone());
-            }
-        };
-
-        for diag in &self.skipped_sources {
-            push_diag(diag);
-        }
-        for rec in self.file_records.values() {
-            for diag in &rec.summary.diagnostics {
-                push_diag(diag);
-            }
-        }
-
-        for module_name in &self.dag.modules {
-            if let Some(ir) = self.irs.get(module_name) {
-                for diag in &ir.diagnostics {
-                    push_diag(diag);
-                }
-            } else if let Some(diags) = self.cached_diagnostics.get(module_name) {
-                for diag in diags {
-                    push_diag(diag);
-                }
-            }
-        }
-
-        for diag in &self.vhdl_result.diagnostics {
-            push_diag(diag);
-        }
-
-        out
+        let mut seen = HashSet::new();
+        self.raw_diagnostics()
+            .filter(|d| {
+                seen.insert((
+                    &d.span.file,
+                    d.span.start_line,
+                    d.span.start_col,
+                    &d.code,
+                    &d.message,
+                ))
+            })
+            .cloned()
+            .collect()
     }
 
     fn ensure_file_in_main_session(&mut self, canonical: &Path) -> Result<(), DbError> {
@@ -1399,6 +1595,7 @@ impl VeriCoreDb {
         canonical: &Path,
         new_content: &str,
         start: Instant,
+        persist: bool,
     ) -> Result<EditReport, DbError> {
         let new_hash = fnv1a_64(new_content.as_bytes());
         if self.vhdl_file_hashes.get(canonical).copied() == Some(new_hash) {
@@ -1523,7 +1720,7 @@ impl VeriCoreDb {
 
         let mut reelaborated: Vec<String> = affected_vhdl.into_iter().collect();
         if any_hash_changed && !tier2_triggers.is_empty() {
-            let parent_reelab = self.reelaborate_dirty_cone(tier2_triggers)?;
+            let parent_reelab = self.reelaborate_dirty_cone(tier2_triggers, persist)?;
             for m in parent_reelab {
                 if !reelaborated.contains(&m) {
                     reelaborated.push(m);
@@ -1580,7 +1777,12 @@ impl VeriCoreDb {
                 dag.children.entry(mod_name.clone()).or_default();
                 dag.parents.entry(mod_name.clone()).or_default();
 
-                for inst_mod in &rec.summary.instantiated_modules {
+                for inst_mod in rec
+                    .summary
+                    .module_children
+                    .get(mod_name)
+                    .unwrap_or(&rec.summary.instantiated_modules)
+                {
                     if inst_mod == mod_name {
                         continue;
                     }
@@ -1642,6 +1844,7 @@ impl VeriCoreDb {
 
         self.package_to_file = pkg_to_file;
         self.dag = dag;
+        self.topo_rank.clear();
     }
 
     fn collect_transitive_package_dependents(
@@ -1999,19 +2202,22 @@ impl VeriCoreDb {
     fn reelaborate_dirty_cone(
         &mut self,
         seed_modules: BTreeSet<String>,
+        persist: bool,
     ) -> Result<Vec<String>, DbError> {
-        let topo_order = self.dag.bottom_up_order();
-        let topo_rank: HashMap<String, usize> = topo_order
-            .iter()
-            .enumerate()
-            .map(|(idx, m)| (m.clone(), idx))
-            .collect();
-
+        if self.topo_rank.is_empty() {
+            self.topo_rank = self
+                .dag
+                .bottom_up_order()
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| (name, i))
+                .collect();
+        }
         let mut heap: BinaryHeap<Reverse<(usize, String)>> = BinaryHeap::new();
         let mut scheduled: HashSet<String> = HashSet::new();
 
         for mod_name in seed_modules {
-            if let Some(&rank) = topo_rank.get(&mod_name)
+            if let Some(&rank) = self.topo_rank.get(&mod_name)
                 && scheduled.insert(mod_name.clone())
             {
                 heap.push(Reverse((rank, mod_name)));
@@ -2049,7 +2255,9 @@ impl VeriCoreDb {
                 None => true,
             };
 
-            self.persist_ilm_record(&mod_name, &file_path, &new_ilm, &ir.diagnostics)?;
+            if persist {
+                self.persist_ilm_record(&mod_name, &file_path, &new_ilm, &ir.diagnostics)?;
+            }
             self.cached_diagnostics.remove(&mod_name);
             self.specialized_irs.retain(|(m, _), _| m != &mod_name);
             self.ilms.insert(mod_name.clone(), new_ilm);
@@ -2058,7 +2266,7 @@ impl VeriCoreDb {
 
             if changed && let Some(parents) = self.dag.parents.get(&mod_name) {
                 for parent in parents {
-                    if let Some(&rank) = topo_rank.get(parent)
+                    if let Some(&rank) = self.topo_rank.get(parent)
                         && scheduled.insert(parent.clone())
                     {
                         heap.push(Reverse((rank, parent.clone())));

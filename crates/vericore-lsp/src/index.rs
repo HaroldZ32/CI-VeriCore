@@ -152,6 +152,22 @@ impl SymbolIndex {
         }
 
         for mod_name in dirty_modules {
+            if let Some(ir) = db.get_ir(mod_name)
+                && let Some(old) = self.irs.get_mut(mod_name)
+                && self.module_files.get(mod_name) == db.dag().module_to_file.get(mod_name)
+                && (ir.instances.is_empty()
+                    || self
+                        .module_files
+                        .get(mod_name)
+                        .is_some_and(|p| p != edited_file))
+            {
+                // Parent diagnostics can change without any change to the
+                // indexed symbols or references of that parent.
+                old.diagnostics.clone_from(&ir.diagnostics);
+                if old == ir {
+                    continue;
+                }
+            }
             self.remove_module_entries(mod_name);
             let _ = db.ensure_ir(mod_name)?;
 
@@ -176,6 +192,69 @@ impl SymbolIndex {
         Ok(())
     }
 
+    /// Publish a module for navigation while the owner checks its parents.
+    pub fn replace_module(&mut self, ir: &ModuleIr) {
+        let name = &ir.module_name;
+        self.remove_module_entries(name);
+        self.ilms.insert(name.clone(), ir.ilm.clone());
+        self.index_single_module(name, ir);
+        self.irs.insert(name.clone(), ir.clone());
+    }
+
+    /// Reposition declarations after an edit without rebuilding binding or
+    /// reference indexes. Symbol ids stay stable across line-only movement.
+    pub fn relocate_file(&mut self, key: &str, shift: vericore_ir::span::LineShift<'_>) {
+        let Some(modules) = self.file_modules.get(key) else {
+            return;
+        };
+        let mut children = HashSet::new();
+        let mut bindings = HashSet::new();
+        for module in modules {
+            if let Some(ir) = self.irs.get_mut(module) {
+                ir.relocate(shift);
+                for inst in &ir.instances {
+                    children.insert(inst.module_name.clone());
+                    for conn in &inst.connections {
+                        bindings.insert((inst.module_name.clone(), conn.port_name.clone()));
+                    }
+                }
+                self.module_spans.insert(module.clone(), ir.span.clone());
+                self.ilms.insert(module.clone(), ir.ilm.clone());
+            }
+            for ((owner, _), sym) in self.symbols.range_mut((module.clone(), String::new())..) {
+                if owner != module {
+                    break;
+                }
+                shift.apply(&mut sym.def.span);
+            }
+        }
+        for child in children {
+            if let Some(spans) = self.module_instantiations.get_mut(&child) {
+                for span in spans {
+                    shift.apply(span);
+                }
+            }
+        }
+        for binding in bindings {
+            if let Some(sites) = self.port_bindings.get_mut(&binding) {
+                for site in sites {
+                    shift.apply(&mut site.port_name_span);
+                    shift.apply(&mut site.expr_span);
+                }
+            }
+        }
+        if let Some(symbols) = self.file_symbols.get_mut(key) {
+            for sym in symbols {
+                shift.apply(&mut sym.def.span);
+            }
+        }
+        if let Some(refs) = self.file_refs.get_mut(key) {
+            for (_, r) in refs {
+                shift.apply(&mut r.span);
+            }
+        }
+    }
+
     fn remove_module_entries(&mut self, mod_name: &str) {
         self.module_spans.remove(mod_name);
         self.ilms.remove(mod_name);
@@ -184,24 +263,26 @@ impl SymbolIndex {
             return;
         };
 
-        let mut affected_sym_files: HashSet<String> = HashSet::new();
+        // Each symbol and reference usually points into the same source. Resolve
+        // each distinct path once, rather than calling realpath for every token.
+        let mut affected_sym_files = HashSet::new();
         for sym in &old_ir.symbols {
             self.symbols
                 .remove(&(mod_name.to_string(), sym.name.clone()));
-            affected_sym_files.insert(normalize_file_key(Path::new(&sym.span.file)));
+            affected_sym_files.insert(&sym.span.file);
         }
-        for fk in affected_sym_files {
-            if let Some(list) = self.file_symbols.get_mut(&fk) {
+        for file in affected_sym_files {
+            if let Some(list) = self
+                .file_symbols
+                .get_mut(&normalize_file_key(Path::new(file)))
+            {
                 list.retain(|s| s.module_name != mod_name);
             }
         }
-
-        let mut affected_ref_files: HashSet<String> = HashSet::new();
-        for r in &old_ir.references {
-            affected_ref_files.insert(normalize_file_key(Path::new(&r.span.file)));
-        }
-        for fk in affected_ref_files {
-            if let Some(list) = self.file_refs.get_mut(&fk) {
+        let affected_ref_files: HashSet<_> =
+            old_ir.references.iter().map(|r| &r.span.file).collect();
+        for file in affected_ref_files {
+            if let Some(list) = self.file_refs.get_mut(&normalize_file_key(Path::new(file))) {
                 list.retain(|(m, _)| m != mod_name);
             }
         }
@@ -225,7 +306,14 @@ impl SymbolIndex {
         self.module_spans
             .insert(mod_name.to_string(), ir.span.clone());
         let file_key = normalize_file_key(Path::new(&ir.source_file));
-        let file_text = self.file_texts.get(&file_key).cloned().unwrap_or_default();
+        // All named bindings in a module share the same source. Avoid copying
+        // the buffer or splitting the entire file for every child instance.
+        let lines: Vec<_> = self
+            .file_texts
+            .get(&file_key)
+            .filter(|_| !ir.instances.is_empty())
+            .map(|source| source.lines().collect())
+            .unwrap_or_default();
 
         let port_map: BTreeMap<&str, _> =
             ir.ilm.ports.iter().map(|p| (p.name.as_str(), p)).collect();
@@ -246,6 +334,7 @@ impl SymbolIndex {
             *load_counts.entry(l.source_net.as_str()).or_insert(0) += 1;
         }
 
+        let mut paths = HashMap::new();
         for sym in &ir.symbols {
             let driver_count = driver_counts.get(sym.name.as_str()).copied().unwrap_or(0);
             let load_count = load_counts.get(sym.name.as_str()).copied().unwrap_or(0);
@@ -270,7 +359,10 @@ impl SymbolIndex {
             self.symbols
                 .entry((mod_name.to_string(), sym.name.clone()))
                 .or_insert_with(|| indexed.clone());
-            let sym_file_key = normalize_file_key(Path::new(&sym.span.file));
+            let sym_file_key = paths
+                .entry(&sym.span.file)
+                .or_insert_with(|| normalize_file_key(Path::new(&sym.span.file)))
+                .clone();
             self.file_symbols
                 .entry(sym_file_key)
                 .or_default()
@@ -278,7 +370,10 @@ impl SymbolIndex {
         }
 
         for r in &ir.references {
-            let ref_file_key = normalize_file_key(Path::new(&r.span.file));
+            let ref_file_key = paths
+                .entry(&r.span.file)
+                .or_insert_with(|| normalize_file_key(Path::new(&r.span.file)))
+                .clone();
             self.file_refs
                 .entry(ref_file_key)
                 .or_default()
@@ -292,7 +387,7 @@ impl SymbolIndex {
                 .push(inst.span.clone());
 
             let binding_spans = locate_named_port_spans(
-                &file_text,
+                &lines,
                 &ir.source_file,
                 &inst.instance_name,
                 inst.span.start_line,
@@ -350,18 +445,17 @@ pub fn normalize_file_key(path: &Path) -> String {
 /// Scans an instantiation in `source` near `inst_line` to find exact 1-based spans of every
 /// `.port_name` identifier in named port connections.
 fn locate_named_port_spans(
-    source: &str,
+    lines: &[&str],
     file_path: &str,
     instance_name: &str,
     inst_line: u32,
 ) -> BTreeMap<String, SourceSpan> {
     let f_low = file_path.to_ascii_lowercase();
     if f_low.ends_with(".vhd") || f_low.ends_with(".vhdl") {
-        return locate_vhdl_named_port_spans(source, file_path, instance_name, inst_line);
+        return locate_vhdl_named_port_spans(lines, file_path, instance_name, inst_line);
     }
 
     let mut map = BTreeMap::new();
-    let lines: Vec<&str> = source.lines().collect();
     if lines.is_empty() {
         return map;
     }
@@ -438,13 +532,12 @@ fn locate_named_port_spans(
 /// Scans a VHDL instantiation `port map (formal => actual, ...)` near `inst_line` to find exact
 /// 1-based spans of every named formal port identifier.
 fn locate_vhdl_named_port_spans(
-    source: &str,
+    lines: &[&str],
     file_path: &str,
     instance_name: &str,
     inst_line: u32,
 ) -> BTreeMap<String, SourceSpan> {
     let mut map = BTreeMap::new();
-    let lines: Vec<&str> = source.lines().collect();
     if lines.is_empty() {
         return map;
     }

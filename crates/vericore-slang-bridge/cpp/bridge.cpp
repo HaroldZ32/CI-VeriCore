@@ -297,14 +297,15 @@ void computeLintIlmHashes(FfiLintIlm& ilm) {
 }
 
 uint64_t computeSymbolId(std::string_view moduleName, FfiSymbolKind kind, std::string_view name,
-                         const FfiSourceSpan& span) {
+                         const FfiSourceSpan& span, uint32_t occurrence = 0) {
     Fnv1a64 h;
     h.updateStr(moduleName);
     h.updateU32(static_cast<uint32_t>(kind));
     h.updateStr(name);
     h.updateStr(toStdString(span.file));
-    h.updateU32(span.start_line);
-    h.updateU32(span.start_col);
+    // Absolute source coordinates move when an unrelated declaration grows.
+    // Disambiguate repeated names (e.g. generated scopes) in traversal order.
+    h.updateU32(occurrence);
     return h.finish();
 }
 
@@ -480,9 +481,17 @@ class StubHeaderExtractor final : public slang::syntax::SyntaxVisitor<StubHeader
             FfiModuleStub stub;
             stub.module_name = rust::String(std::string(modNameSv));
 
+            summary_->module_spans.push_back(makeRangeSpan(*sm_, node.sourceRange(), filePath_));
             extractStubParamsAndPorts(node, stub);
             buildRawHeaderSv(node, stub);
-            summary_->module_stubs.push_back(std::move(stub));
+            auto* previous = currentStub_;
+            currentStub_ = &stub;
+            const size_t index = summary_->module_stubs.size();
+            summary_->module_stubs.push_back(FfiModuleStub{});
+            visitDefault(node);
+            currentStub_ = previous;
+            summary_->module_stubs[index] = std::move(stub);
+            return;
         }
 
         visitDefault(node);
@@ -491,6 +500,9 @@ class StubHeaderExtractor final : public slang::syntax::SyntaxVisitor<StubHeader
     void handle(const slang::syntax::HierarchyInstantiationSyntax& node) {
         if (!node.type.isMissing()) {
             pushUnique(summary_->instantiated_modules, seenInstMods_, node.type.valueText());
+            if (currentStub_ != nullptr) {
+                currentStub_->children.push_back(rust::String(std::string(node.type.valueText())));
+            }
         }
         visitDefault(node);
     }
@@ -654,6 +666,7 @@ class StubHeaderExtractor final : public slang::syntax::SyntaxVisitor<StubHeader
     std::string_view filePath_;
     const std::vector<std::string>* unitImports_;
     FfiFileParseSummary* summary_;
+    FfiModuleStub* currentStub_ = nullptr;
 
     std::unordered_set<std::string> seenDeclMods_;
     std::unordered_set<std::string> seenDeclPkgs_;
@@ -1698,7 +1711,7 @@ class TopModuleExtractor final
         def.type_text = rust::String(std::string(typeText));
         def.resolved_width = width;
         def.span = span;
-        def.id = computeSymbolId(moduleName_, kind, name, span);
+        def.id = computeSymbolId(moduleName_, kind, name, span, occurrences_[std::string(name)]++);
         symbolIds_.try_emplace(std::string(name), def.id);
         out_->symbols.push_back(std::move(def));
     }
@@ -1971,6 +1984,7 @@ class TopModuleExtractor final
     std::string moduleName_;
 
     std::unordered_map<std::string, uint64_t> symbolIds_;
+    std::unordered_map<std::string, uint32_t> occurrences_;
     std::unordered_map<std::string, uint32_t> inputPorts_;
     std::unordered_map<std::string, uint32_t> outputPorts_;
     std::unordered_map<std::string, FfiClkRstRole> clkRstRoles_;

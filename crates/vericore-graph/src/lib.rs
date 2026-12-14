@@ -17,6 +17,7 @@ pub use model::{
 };
 pub use vcilm_compose::compose_hierarchical_vcilm;
 
+pub use comb_loop::IncrementalGraph;
 use comb_loop::InstNode;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use vericore_ir::{LintIlm, ModuleIr, SourceSpan};
@@ -36,6 +37,64 @@ pub struct DesignGraph {
 }
 
 impl DesignGraph {
+    /// Relocate diagnostic anchors after inserting or removing trivia. The
+    /// existing connectivity, SCCs and depth analysis remain valid.
+    pub fn relocate(&mut self, shift: vericore_ir::span::LineShift<'_>) {
+        relocate_fragment(
+            &mut self.edges,
+            &mut self.node_spans,
+            &mut self.issues,
+            shift,
+        );
+    }
+
+    /// Given identical IR, no parameter specialization and no case constraints,
+    /// test whether a source edit also preserves the text-derived graph inputs.
+    /// Only accept complete single-line continuous assignments. A changed wire
+    /// alias, clock expression or sequential assignment may change L3 results.
+    #[must_use]
+    pub fn unchanged_assignment_inputs(
+        before: &str,
+        after: &str,
+        line_has_finding: impl Fn(u32) -> bool,
+    ) -> bool {
+        fn assignment(line: &str) -> Option<(&str, u8, bool)> {
+            let code = line.split("//").next()?.trim_end();
+            let (lhs, rhs) = code.split_once('=')?;
+            let statement = lhs.rsplit(';').next()?.trim_start();
+            if !(statement.starts_with("assign ") || statement.starts_with("wire "))
+                || !rhs.ends_with(';')
+                || rhs.matches(';').count() != 1
+                || ["always", "if", "posedge", "negedge"]
+                    .iter()
+                    .any(|kw| code.contains(kw))
+                || code.contains(['@', '`', '"'])
+                || code.contains("/*")
+                || code.contains("<=")
+            {
+                return None;
+            }
+            Some((
+                lhs,
+                comb_loop::comb_assign_logic_weight(false, false, &[line], 1, 1),
+                clk_rst::has_multi_input_comb_op(line, &[]),
+            ))
+        }
+        let mut other = after.lines();
+        for (idx, old) in before.lines().enumerate() {
+            let Some(new) = other.next() else {
+                return false;
+            };
+            if old != new
+                && (line_has_finding(idx as u32 + 1)
+                    || assignment(old).is_none_or(|prev| Some(prev) != assignment(new)))
+            {
+                return false;
+            }
+        }
+        other.next().is_none()
+    }
+
     /// Builds a [`DesignGraph`] across all elaborated `irs` and `ilms` (including optional
     /// Liberty technology cells and SGDC/SDC constraints).
     #[must_use]
@@ -51,6 +110,7 @@ impl DesignGraph {
         let top_modules = resolve_top_modules(irs, constraints, explicit_tops);
         let instances = expand_hierarchy(&top_modules, irs);
 
+        let sources = &mut vericore_ir::span::SourceLines::new(sources);
         let mut edges = Vec::new();
         let mut node_spans = BTreeMap::new();
 
@@ -229,4 +289,38 @@ fn expand_recursive(
 #[must_use]
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
+}
+
+fn relocate_fragment(
+    edges: &mut [GraphEdge],
+    spans: &mut BTreeMap<(String, String), SourceSpan>,
+    issues: &mut GraphIssues,
+    shift: vericore_ir::span::LineShift<'_>,
+) {
+    for edge in edges {
+        shift.apply(&mut edge.span);
+    }
+    for span in spans.values_mut() {
+        shift.apply(span);
+    }
+    macro_rules! relocate_issues {
+            ($($field:ident),*) => { $(for issue in &mut issues.$field { shift.apply(&mut issue.span); })* };
+        }
+    relocate_issues!(
+        comb_loops,
+        hier_multi_driven,
+        undriven_in_terms,
+        unloaded_out_terms,
+        unresolved_bboxes,
+        dont_use_cells,
+        logic_depth,
+        clk_as_data,
+        rst_as_data,
+        gated_clk_non_icg,
+        ripple_clks,
+        rst_comb_glitches,
+        flops_without_reset,
+        mixed_rst_polarities,
+        const_flops
+    );
 }
