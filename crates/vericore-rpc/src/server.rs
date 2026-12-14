@@ -954,6 +954,9 @@ impl VeriCoreServer {
 
     fn refresh_evaluated_findings(&mut self, recompute_clusters: bool) {
         let mut all_findings: Vec<RuleFinding> = Vec::new();
+        if let Some(db) = &self.db {
+            all_findings.extend(db.skipped_sources().iter().map(RuleFinding::skipped_source));
+        }
         for list in self.module_findings.values() {
             all_findings.extend(list.iter().cloned());
         }
@@ -1077,6 +1080,13 @@ impl VeriCoreServer {
             .as_ref()
             .map(VeriCoreDb::file_paths)
             .unwrap_or_default();
+        if let Some(db) = &self.db {
+            files.extend(
+                db.skipped_sources()
+                    .iter()
+                    .map(|d| PathBuf::from(&d.span.file)),
+            );
+        }
         files.sort();
 
         // Bucket active diagnostics by canonical file key once in O(N) instead of O(files * N)

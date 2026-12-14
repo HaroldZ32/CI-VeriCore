@@ -67,6 +67,14 @@ libdb-compile: libraries=14 cells=3842 icgs=28 seq_ffs=612 macros=19 dont_use=14
 
 > **检查环境变量**：执行前确保 `.f` 中引用的 `$PROJ_ROOT` 等环境变量已在当前 Shell `export`。
 
+#### 与 SpyGlass 共用含加密 IP 的 filelist
+
+加密 IP 可以保留在原来的 `.f` 中，包括嵌套列表、`-v` 和 `-y` 引入的 Verilog / SystemVerilog 源文件。遇到非法 UTF-8、NUL、密集二进制控制字符，或整份文件由一对 `` `pragma protect begin_protected `` / `` `pragma protect end_protected `` 或 `` `protected `` / `` `endprotected `` 包裹时，工具跳过该文件，继续分析其他 RTL。含明文 RTL 的 UTF-8 混合保护文件仍由 Slang 解析。
+
+每个跳过的文件都会产生一条 `VC-L1-SOURCE-SKIPPED` 告警。请检查报告里的路径和原因，特别是采用其他文本编码的普通 RTL，必要时转换为 UTF-8 再分析。工具不解密 IP，无法检查被跳过的内部逻辑。`--fail-on-warning` 仍会把未豁免的告警计入失败条件。文件缺失、读取失败和普通 RTL 语法错误仍会报错。
+
+例如跳过 `SERDES_PHY.v` 后，如果找不到 `SERDES_PHY` 的定义，`check` 和 `ci-run` 会按未解析黑盒告警。同名的明文模块或接口模型仍优先使用。文件名去掉最后一个扩展名后须与模块名完全一致，区分大小写。若一个文件包含多个 IP 或文件名与模块名不同，可用下节的 SGDC 按模块声明黑盒，也可以在首轮摸底时启用 `--allow-blackbox`。后者会放宽所有未知模块的检查。
+
 ### 3.2 复用现有 `.sgdc` / `.sdc` 约束
 直接通过 `--sgdc`（可重复传入多个文件）喂入芯片现有 SGDC 或 SDC 文件即可：
 
