@@ -1,114 +1,158 @@
 use std::env;
-use std::fs;
+use std::error::Error;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-fn parse_versions_env(repo_root: &Path) -> (String, String) {
-    let env_path = repo_root.join("scripts/versions.env");
-    let contents = fs::read_to_string(&env_path).unwrap_or_else(|e| {
-        panic!("failed to read {}: {e}", env_path.display());
-    });
+const SLANG_ARCHIVE: &str = "lib/libsvlang.a";
 
-    let mut version = None;
-    let mut sha256 = None;
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            match k.trim() {
-                "SLANG_VERSION" => version = Some(val),
-                "SLANG_SHA256" => sha256 = Some(val),
-                _ => {}
-            }
-        }
-    }
-
-    let version = version.expect("SLANG_VERSION missing from scripts/versions.env");
-    let sha256 = sha256.expect("SLANG_SHA256 missing from scripts/versions.env");
-    (version, sha256)
-}
-
-fn resolve_slang_prefix(repo_root: &Path) -> PathBuf {
+fn resolve_slang_prefix(repo_root: &Path) -> Result<PathBuf, Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=VERICORE_SLANG_PREFIX");
-    println!("cargo:rerun-if-env-changed=VERICORE_SLANG_CACHE_DIR");
-
-    if let Ok(prefix) = env::var("VERICORE_SLANG_PREFIX") {
+    if let Some(prefix) = env::var_os("VERICORE_SLANG_PREFIX") {
         let path = PathBuf::from(prefix);
-        if path.join("lib/libsvlang.a").is_file() {
-            return path;
+        if path.join(SLANG_ARCHIVE).is_file() {
+            return Ok(path);
         }
-        panic!(
-            "VERICORE_SLANG_PREFIX={} does not contain lib/libsvlang.a",
+        return Err(format!(
+            "VERICORE_SLANG_PREFIX={} does not contain {SLANG_ARCHIVE}",
             path.display()
-        );
+        )
+        .into());
     }
 
-    let (version, sha256) = parse_versions_env(repo_root);
-    let short_sha: String = sha256.chars().take(12).collect();
-    let cache_base = env::var("VERICORE_SLANG_CACHE_DIR")
+    for key in [
+        "VERICORE_SLANG_CACHE_DIR",
+        "VERICORE_SLANG_TARBALL",
+        "PATH",
+        "CC",
+        "CXX",
+        "CFLAGS",
+        "CXXFLAGS",
+        "LDFLAGS",
+        "CMAKE_TOOLCHAIN_FILE",
+        "CMAKE_PREFIX_PATH",
+        "CMAKE_GENERATOR_PLATFORM",
+        "CMAKE_GENERATOR_TOOLSET",
+        "CMAKE_GENERATOR_INSTANCE",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    if let Some(path) = env::var_os("CMAKE_TOOLCHAIN_FILE").filter(|path| !path.is_empty()) {
+        println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
+    }
+
+    let fetch_script = repo_root.join("scripts/fetch-slang.sh");
+    let output = Command::new("bash")
+        .arg(&fetch_script)
+        .arg("--cargo-inputs")
+        .current_dir(repo_root)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| {
+            io::Error::other(format!("failed to run {}: {error}", fetch_script.display()))
+        })?;
+    if !output.status.success() {
+        return Err(format!("{} failed with {}", fetch_script.display(), output.status).into());
+    }
+    let stdout = String::from_utf8(output.stdout)?;
+    let mut lines = stdout.lines();
+    let prefix = lines
+        .next()
+        .filter(|line| !line.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| repo_root.join(".cache/slang"));
-    let prefix = cache_base
-        .join(format!("{version}-{short_sha}"))
-        .join("install");
-
-    if !prefix.join("lib/libsvlang.a").is_file() {
-        let fetch_script = repo_root.join("scripts/fetch-slang.sh");
-        let status = Command::new("bash")
-            .arg(&fetch_script)
-            .current_dir(repo_root)
-            .status()
-            .unwrap_or_else(|e| {
-                panic!(
-                    "failed to invoke {} to provision libsvlang.a: {e}",
-                    fetch_script.display()
-                )
-            });
-        if !status.success() {
-            panic!(
-                "scripts/fetch-slang.sh exited with status {status}; run `bash scripts/fetch-slang.sh` or set VERICORE_SLANG_PREFIX"
-            );
-        }
+        .ok_or("fetch-slang.sh returned no install prefix")?;
+    for path in lines {
+        println!("cargo:rerun-if-changed={path}");
     }
-
-    assert!(
-        prefix.join("lib/libsvlang.a").is_file(),
-        "libsvlang.a not found at {}",
-        prefix.join("lib/libsvlang.a").display()
-    );
-    prefix
+    for path in [
+        SLANG_ARCHIVE,
+        ".build-stamp",
+        "include/slang/analysis/AnalysisManager.h",
+    ] {
+        println!("cargo:rerun-if-changed={}", prefix.join(path).display());
+    }
+    Ok(prefix)
 }
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+fn validate_bridge_flags(helper: &Path) -> Result<(), Box<dyn Error>> {
+    let target = env::var("TARGET")?;
+    let kind = if target == env::var("HOST")? {
+        "HOST"
+    } else {
+        "TARGET"
+    };
+    let normalized_target = target.replace(['-', '.'], "_");
+    let mut has_overrides = false;
+    for base in ["CPPFLAGS", "CXXFLAGS", "CXX"] {
+        for key in [
+            format!("{base}_{target}"),
+            format!("{base}_{normalized_target}"),
+            format!("{kind}_{base}"),
+            base.to_owned(),
+        ] {
+            println!("cargo:rerun-if-env-changed={key}");
+            has_overrides |= env::var_os(key).is_some();
+        }
+    }
+    println!("cargo:rerun-if-env-changed=CC_SHELL_ESCAPED_FLAGS");
+    if has_overrides {
+        let status = Command::new("python3")
+            .arg(helper)
+            .arg("bridge")
+            .status()
+            .map_err(|error| {
+                io::Error::other(format!("failed to run {}: {error}", helper.display()))
+            })?;
+        if !status.success() {
+            return Err("x86-64 C++ bridge compiler flags could not be validated".into());
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let repo_root = manifest_dir
         .parent()
-        .and_then(|p| p.parent())
-        .expect("crate lives under <repo>/crates/<crate>")
-        .to_path_buf();
+        .and_then(Path::parent)
+        .ok_or("crate must live under <repo>/crates/<crate>")?;
+    let helper = repo_root.join("scripts/native-baseline.py");
 
-    println!(
-        "cargo:rerun-if-changed={}",
-        repo_root.join("scripts/versions.env").display()
-    );
-    println!("cargo:rerun-if-changed=src/ffi.rs");
-    println!("cargo:rerun-if-changed=cpp/bridge.hpp");
-    println!("cargo:rerun-if-changed=cpp/bridge.cpp");
+    for path in [
+        repo_root.join("scripts/versions.env"),
+        repo_root.join("scripts/fetch-slang.sh"),
+        helper.clone(),
+        PathBuf::from("src/ffi.rs"),
+        PathBuf::from("cpp/bridge.hpp"),
+        PathBuf::from("cpp/bridge.cpp"),
+    ] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 
-    let slang_prefix = resolve_slang_prefix(&repo_root);
+    let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
+    if x86_64 {
+        validate_bridge_flags(&helper)?;
+    }
+    let slang_prefix = resolve_slang_prefix(repo_root)?;
     let slang_include = slang_prefix.join("include");
     let slang_lib = slang_prefix.join("lib");
 
     println!("cargo:rustc-link-search=native={}", slang_lib.display());
     println!("cargo:rustc-link-lib=static=svlang");
 
-    cxx_build::bridge("src/ffi.rs")
+    let mut build = cxx_build::bridge("src/ffi.rs");
+    build
         .file("cpp/bridge.cpp")
         .std("c++20")
         .include(&slang_include)
-        .include("cpp")
-        .compile("vericore-slang-bridge-cpp");
+        .include("cpp");
+    if x86_64 {
+        // cc can inherit CPU features from Rust flags, which are independent of this C++ baseline.
+        build.inherit_rustflags(false);
+        if !build.try_get_compiler()?.is_like_msvc() {
+            build.flag("-march=x86-64").flag("-mtune=generic");
+        }
+    }
+    build.try_compile("vericore-slang-bridge-cpp")?;
+    Ok(())
 }

@@ -2,7 +2,7 @@
 
 use crate::catalog::RuleTier;
 use serde::{Deserialize, Serialize};
-use vericore_ir::{DiagSeverity, Fnv1a64, HierPath, SourceSpan};
+use vericore_ir::{DiagSeverity, Diagnostic, Fnv1a64, HierPath, SourceSpan};
 
 /// A single text edit targeting a source span (1-based inclusive line/col coordinates).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +32,31 @@ pub struct RuleFinding {
     pub ast_fingerprint: String,
     pub ref_tags: Vec<String>,
     pub quick_fix: Option<QuickFix>,
+}
+
+impl RuleFinding {
+    /// Input coverage warnings are file-scoped, even when no module could be parsed.
+    #[must_use]
+    pub fn skipped_source(diag: &Diagnostic) -> Self {
+        Self {
+            rule_id: diag.code.clone(),
+            rule_name: "Skipped Verilog source".to_owned(),
+            tier: RuleTier::L1,
+            severity: diag.severity,
+            message: diag.message.clone(),
+            span: diag.span.clone(),
+            hier_path: HierPath::new("<file>"),
+            signal: None,
+            ast_fingerprint: compute_ast_fingerprint(
+                &diag.code,
+                &diag.span.file,
+                None,
+                &diag.message,
+            ),
+            ref_tags: Vec::new(),
+            quick_fix: None,
+        }
+    }
 }
 
 /// Computes a deterministic 16-hex-character fingerprint that is invariant to line/column shifts

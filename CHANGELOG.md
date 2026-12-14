@@ -4,6 +4,14 @@ All notable changes to **CI-VeriCore** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.1.1] - 2026-12-14
+
+### Fixed
+
+- Shared Verilog and SystemVerilog filelists can include binary, non-UTF-8 and standalone protected IP files. The CLI and daemon report `VC-L1-SOURCE-SKIPPED` for each skipped file and continue analyzing the other sources. Unresolved modules matching a skipped filename stem are treated as blackboxes. Use an explicit model or SGDC declaration when names differ. [#19](https://github.com/HaroldZ32/CI-VeriCore/pull/19)
+- Opening, editing or saving a plaintext replacement for skipped IP now restores the module, refreshes its parents and clears stale diagnostics without a full workspace rebuild. [#19](https://github.com/HaroldZ32/CI-VeriCore/pull/19)
+- Linux x86-64 release packages now target the baseline instruction set across Rust and native dependencies. The release workflow checks the packaged CLI under QEMU with newer CPU extensions disabled. [#18](https://github.com/HaroldZ32/CI-VeriCore/pull/18)
+
 ## [v0.1.0] - 2026-12-10
 
 Initial public release of **CI-VeriCore**, a headless, multi-core, real-time incremental RTL Lint + native LSP 3.17 core engine for SystemVerilog, Verilog, and mixed-language VHDL designs (`vericore-cli` / `vericore-daemon`, Rust workspace + thin C++20 `libslang` v12.2 bridge, `GNU LGPL v2.1`).

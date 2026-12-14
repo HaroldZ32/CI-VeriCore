@@ -1,6 +1,16 @@
 # CI-VeriCore 内置规则目录（68 条 L1 / L2 / L3 / L4 核心规则）
 
-本目录与 `./target/release/vericore-cli rule-list --format markdown` 输出完全一致。所有规则均支持在 `.vericore.toml` 中按 `Rule ID` 单独启停或覆写严重度，并可通过 `ref_tags` 自动参与 `vericore-cli baseline-diff` 差分映射。
+运行 `vericore-cli rule-list --format markdown` 可查看与下表一致的 68 条规则。可在 `.vericore.toml` 中按规则 ID 设置策略，并通过 `ref_tags` 参与基线比对。
+
+## 报告中还会出现哪些诊断？
+
+| 诊断 ID | 来源与默认级别 | 处理建议 |
+| --- | --- | --- |
+| `VC-L1-SOURCE-SKIPPED` | 文件读取阶段的 Warning，每个跳过的源文件一条 | 检查路径、编码与 IP 模型。该文件内部没有被分析。 |
+| `VC-L1-SYNTAX-ERR` | CLI 保留的语法或展开 Error | 检查消息中的前端错误码，例如 `UnknownModule`。 |
+| `VC-L3-UNRESOLVED-BBOX` | 规则目录中的 L3 Warning | 核对例化名称、接口模型和黑盒配置。严格模式下还可能同时出现未知模块错误。 |
+
+前两项是独立的文件或前端诊断，不计入 68 条内置规则。`VC-L1-SOURCE-SKIPPED` 记录未分析的文件，`VC-L3-UNRESOLVED-BBOX` 标记引用位置，二者可能同时出现。详见[黑盒策略](CONFIGURATION-AND-WAIVERS.md)。
 
 ---
 

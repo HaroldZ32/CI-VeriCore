@@ -720,3 +720,96 @@ fn m4_rpc_export_ilm_vcilm_load_and_vhdl_toolchain_status() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn skipped_source_warning_is_published_and_cleared_on_rebuild() {
+    let dir = temp_dir("opaque_ip");
+    let ip = dir.join("ip.v");
+    let filelist = dir.join("chip.f");
+    fs::write(&ip, [0xff, 0x00]).unwrap();
+    fs::write(dir.join("top.sv"), "module top; ip u_ip(); endmodule\n").unwrap();
+    fs::write(&filelist, "ip.v\ntop.sv\n").unwrap();
+    let mut server = vericore_rpc::VeriCoreServer::new(ServerConfig {
+        filelist: Some(filelist),
+        ..ServerConfig::default()
+    });
+    for (modules, warnings) in [(1, 1), (2, 0)] {
+        let (messages, _) = server.handle_message(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "vericore/workspace/buildIndex"
+        }));
+        assert_eq!(messages[0]["result"]["total_modules"], modules);
+        let published = messages
+            .iter()
+            .find(|m| m["params"]["uri"] == path_to_uri(&ip))
+            .unwrap();
+        let diagnostics = published["params"]["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), warnings);
+        if warnings > 0 {
+            assert_eq!(diagnostics[0]["code"], "VC-L1-SOURCE-SKIPPED");
+            assert_eq!(diagnostics[0]["severity"], 2);
+        }
+        let (results, _) = server.handle_message(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "vericore/analysis/getDiagnostics",
+            "params": {"rule_id": "VC-L1-SOURCE-SKIPPED"}
+        }));
+        assert_eq!(results[0]["result"]["total"], warnings);
+        fs::write(&ip, "module ip; endmodule\n").unwrap();
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn editor_events_restore_skipped_ip_without_rebuilding_workspace() {
+    let dir = temp_dir("restore_ip");
+    let ip = dir.join("ip.v");
+    let top = dir.join("top.sv");
+    fs::write(&top, "module top; ip u_ip(); endmodule\n").unwrap();
+    let uri = path_to_uri(&ip);
+    let doc = json!({"uri": uri});
+    let stub = "module ip; endmodule\n";
+    for event in ["didOpen", "didChange", "didSave"] {
+        fs::write(&ip, [0xff, 0x00]).unwrap();
+        let mut server = vericore_rpc::VeriCoreServer::new(ServerConfig {
+            root_dir: Some(dir.clone()),
+            source_files: vec![ip.clone(), top.clone()],
+            ..ServerConfig::default()
+        });
+        assert_eq!(server.build_index().unwrap()["total_modules"], 1);
+        let params = match event {
+            "didOpen" => json!({"textDocument": {"uri": uri, "text": stub}}),
+            "didChange" => {
+                server.handle_message(json!({
+                    "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "text": "\0binary"}}
+                }));
+                json!({"textDocument": doc, "contentChanges": [{"text": stub}]})
+            }
+            _ => {
+                fs::write(&ip, stub).unwrap();
+                json!({"textDocument": doc})
+            }
+        };
+        let (updates, _) = server.handle_message(json!({
+            "jsonrpc": "2.0", "method": format!("textDocument/{event}"), "params": params
+        }));
+        for file in [&ip, &top] {
+            assert!(
+                updates
+                    .iter()
+                    .any(|m| m["params"]["uri"] == path_to_uri(file)
+                        && m["params"]["diagnostics"] == json!([])),
+                "{event}: {updates:?}"
+            );
+        }
+        let (ilm, _) = server.handle_message(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "vericore/hierarchy/getIlmSummary",
+            "params": {"module": "ip"}
+        }));
+        assert_eq!(ilm[0]["result"]["module_name"], "ip", "{event}");
+        let (diags, _) = server.handle_message(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "vericore/analysis/getDiagnostics"
+        }));
+        assert_eq!(diags[0]["result"]["total"], 0, "{event}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}

@@ -1,6 +1,6 @@
 # 原生 LSP 3.17 与 `vericore/*` JSON-RPC 2.0 协议手册
 
-`CI-VeriCore` 在**单条 JSON-RPC 2.0（标准 `Content-Length` 帧）通道**上同时提供完整的 **LSP 3.17 语言服务器** 与 **`vericore/*` EDA 深度扩展**，共享同一份热增量内存状态（`VeriCoreDb` + `SymbolIndex` + `DesignGraph`）。
+`CI-VeriCore` 在**单条 JSON-RPC 2.0（标准 `Content-Length` 帧）通道**上同时提供**LSP 3.17 语言服务** 与 **`vericore/*` EDA 深度扩展**，共享同一份热增量内存状态（`VeriCoreDb` + `SymbolIndex` + `DesignGraph`）。
 
 ---
 
@@ -56,14 +56,48 @@ ssh -N -L 9257:127.0.0.1:9257 user@eda-server
 
 ## 2. 标准 LSP 3.17 能力清单
 
-- **文档同步与实时推送**：`textDocument/didOpen`、`didChange`、`didSave`、`didClose` → 自动触发 Tier 0 / Tier 1 / Tier 2 增量重算并推送 `textDocument/publishDiagnostics`（每条诊断 `data` 携带 `tier`、`revision`、`hier_path`、`signal`、`ast_fingerprint`、`waived_by`、`cluster_id`）。
+- **文档同步**。`textDocument/didOpen`、`didChange` 和 `didSave` 可以触发增量分析并推送 `textDocument/publishDiagnostics`。服务端声明全文同步，`didChange` 需发送完整文档。`didClose` 释放编辑器缓冲区。
 - **跨工程导航与重构**：`textDocument/definition`、`declaration`、`references`、`rename`（重命名子模块端口时联动更新所有父模块 `.port(...)` 例化点）、`documentSymbol`、`workspace/symbol`。
 - **EDA 增强悬停与内联提示**：`textDocument/hover`（展示类型、展开后位宽、Clock/Reset 角色、驱动与负载数）、`textDocument/inlayHint`。
-- **抗残缺语法容错补全**：`textDocument/completion`（触发字符 `.` 与 `:`，即使当前行语法未写完也能在 <5 ms 内基于缓存 `Lint-ILM` 补全子模块未连端口、包成员与局部信号）。
+- **抗残缺语法容错补全**：`textDocument/completion`（触发字符 `.` 与 `:`，可在当前行尚未写完时基于缓存 `Lint-ILM` 补全子模块未连端口、包成员与局部信号）。
 - **快速修复与生成 Waiver**：`textDocument/codeAction`（支持确定性 Quick Fix 及一键生成对象级 `.vcw.toml` Waiver 片段）。
 - **外挂代码格式化（可选）**：`textDocument/formatting` 委托给外部可选子进程 `verible-verilog-format` 或 `slang-format`。发现优先级严格为：**`--formatter` / RPC 显式路径 > `bundled` > `local checkout` > `PATH` > `VERICORE_FORMATTER` 环境变量**。未安装时优雅返回空编辑数组，绝不报错；子进程超时或 `EPIPE` 时安全强杀并降级，绝不拖垮主进程。
 
 ---
+
+### 从被跳过的 IP 恢复到明文 Stub
+
+例如 `top.sv` 例化了 `ip`，而 `ip.v` 最初是二进制文件。daemon 保留这个路径，第一次收到同一路径的明文内容后即可进行增量分析。
+
+```mermaid
+sequenceDiagram
+    participant E as 编辑器
+    participant D as daemon
+    participant B as 工作区数据库
+    E->>D: workspace/buildIndex
+    D->>B: 读取 top.sv 和 ip.v
+    B-->>D: 记录 ip.v 跳过原因
+    D-->>E: 发布文件告警和未解析引用
+    E->>D: didChange 提交完整明文 Stub
+    D->>B: 解析 ip 并重新展开 top
+    B-->>D: 更新模块接口与依赖图
+    D-->>E: 刷新 ip.v 和 top.sv 的诊断
+```
+
+图中方法名省略了 `vericore/` 或 `textDocument/` 前缀。传入明文的 `didOpen` 或 `didSave` 也可触发恢复。保存事件若未附带文本，服务端优先使用已打开的缓冲区，其次读取磁盘。仅替换磁盘文件且没有编辑器事件时，请主动调用 `vericore/workspace/buildIndex`。
+
+用以下请求检查仍未分析的文件。为便于阅读，示例省略传输帧头。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "method": "vericore/analysis/getDiagnostics",
+  "params": { "rule_id": "VC-L1-SOURCE-SKIPPED", "include_waived": true }
+}
+```
+
+`result.total` 给出匹配数量，`result.items[].finding.span.file` 给出路径。有效的 Stub 可消除对应的未解析引用，但仅有接口定义时仍无法检查原 IP 的内部实现。
 
 ## 3. `vericore/*` JSON-RPC 2.0 扩展方法参考
 

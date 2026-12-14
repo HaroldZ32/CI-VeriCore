@@ -9,7 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-vericore-ir = { version = "0.1.0", path = "../vericore-ir" }
+vericore-ir = { version = "0.1.1", path = "../vericore-ir" }
 cxx.workspace = true
 thiserror.workspace = true
 serde.workspace = true
