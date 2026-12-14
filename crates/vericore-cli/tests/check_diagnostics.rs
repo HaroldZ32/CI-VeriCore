@@ -126,3 +126,102 @@ fn cli_check_fails_on_cold_and_warm_broken_rtl_and_zero_module_unparseable_rtl()
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn shared_filelist_skips_opaque_sources_and_preserves_real_errors() {
+    let ws = make_temp_dir("shared_filelist");
+    let filelist = ws.join("chip.f");
+    let report = ws.join("report.json");
+    let top = ws.join("top.sv");
+    fs::write(&top, "module top; ENC_IP u_ip(); endmodule\n").unwrap();
+    fs::write(ws.join("ENC_IP.v"), [0xff, 0xfe, 0x81]).unwrap();
+    fs::write(ws.join("nul.sv"), b"abc\0def").unwrap();
+    fs::write(ws.join("ip.f"), "-v ENC_IP.v\nnul.sv\n").unwrap();
+    fs::write(
+        ws.join("payload.v"),
+        "// vendor IP\n`pragma protect begin_protected\n@@@\n`pragma protect end_protected\n",
+    )
+    .unwrap();
+    let mut files = "top.sv\n-F ip.f\n./ENC_IP.v\npayload.v\n".to_owned();
+    // Exceed the parallel parsing threshold and place good files after the opaque inputs.
+    for i in 0..16 {
+        fs::write(
+            ws.join(format!("m{i}.v")),
+            format!("module m{i}; endmodule\n"),
+        )
+        .unwrap();
+        files.push_str(&format!("m{i}.v\n"));
+    }
+    fs::write(&filelist, &files).unwrap();
+    let run = |command: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vericore-cli"))
+            .args([command, "--filelist"])
+            .arg(&filelist)
+            .arg("--json-out")
+            .arg(&report)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (command, jobs) in [("check", "1"), ("ci-run", "4")] {
+        let out = run(command, &["--jobs", jobs]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(json["total_modules"], 17);
+        assert_eq!(json["active_errors"], 0);
+        let skipped: Vec<_> = json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["finding"])
+            .filter(|f| f["rule_id"] == "VC-L1-SOURCE-SKIPPED")
+            .collect();
+        assert_eq!(skipped.len(), 3);
+        for name in ["ENC_IP.v", "nul.sv", "payload.v"] {
+            assert!(skipped.iter().any(|f| f["severity"] == "Warning"
+                && f["span"]["file"].as_str().unwrap().ends_with(name)));
+        }
+    }
+
+    // Removing the IP from the filelist must restore strict unknown-module errors on warm cache.
+    fs::write(&filelist, "top.sv\n").unwrap();
+    let out = run("check", &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cache_hits=1"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("UnknownModule"));
+
+    fs::write(&filelist, &files).unwrap();
+    fs::write(&top, "module top; ENC_IP_typo u_ip(); endmodule\n").unwrap();
+    let out = run("check", &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("UnknownModule"));
+    assert!(run("check", &["--allow-blackbox"]).status.success());
+
+    // A real implementation wins over any inference from a skipped file's basename.
+    fs::write(&top, "module top; ENC_IP u_ip(); endmodule\n").unwrap();
+    fs::write(ws.join("model.sv"), "module ENC_IP; endmodule\n").unwrap();
+    fs::write(&filelist, format!("{files}model.sv\n")).unwrap();
+    let out = run("check", &[]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("modules=18"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("UNRESOLVED-BBOX"));
+    assert!(!run("check", &["--fail-on-warning"]).status.success());
+
+    fs::write(
+        ws.join("model.sv"),
+        "// `pragma protect begin_protected\nmodule ???\n",
+    )
+    .unwrap();
+    let out = run("check", &["--allow-blackbox"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("VC-L1-SYNTAX-ERR"));
+    fs::write(&filelist, "ENC_IP.v\nmissing.v\n").unwrap();
+    let out = run("check", &["--allow-blackbox"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing.v"));
+    let _ = fs::remove_dir_all(ws);
+}

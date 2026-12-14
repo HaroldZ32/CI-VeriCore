@@ -27,7 +27,8 @@ use std::thread;
 use std::time::Instant;
 use thiserror::Error;
 use vericore_ir::{
-    Diagnostic, LINT_ILM_SCHEMA_VERSION, LintIlm, ModuleIr, ModuleStub, VcIlmArchive, fnv1a_64,
+    DiagSeverity, Diagnostic, LINT_ILM_SCHEMA_VERSION, LintIlm, ModuleIr, ModuleStub, SourceSpan,
+    VcIlmArchive, fnv1a_64,
 };
 use vericore_libdb::LibDb;
 use vericore_sgdc::ConstraintSet;
@@ -178,6 +179,7 @@ pub struct VeriCoreDb {
     file_contents: BTreeMap<PathBuf, String>,
     dag: ModuleDag,
     file_records: BTreeMap<PathBuf, FileRecord>,
+    skipped_sources: Vec<Diagnostic>,
     path_aliases: HashMap<PathBuf, PathBuf>,
     package_to_file: BTreeMap<String, PathBuf>,
     module_stubs: BTreeMap<String, StoredStub>,
@@ -227,6 +229,7 @@ impl VeriCoreDb {
             file_contents: BTreeMap::new(),
             dag: ModuleDag::default(),
             file_records: BTreeMap::new(),
+            skipped_sources: Vec::new(),
             path_aliases: HashMap::new(),
             package_to_file: BTreeMap::new(),
             module_stubs: BTreeMap::new(),
@@ -281,43 +284,14 @@ impl VeriCoreDb {
 
         let use_parallel = eff_jobs > 1 && unique_files.len() >= PARALLEL_FILE_THRESHOLD;
 
-        if !use_parallel {
-            for canonical in unique_files {
-                let content = fs::read_to_string(&canonical).map_err(|source| DbError::Io {
-                    path: canonical.clone(),
-                    source,
-                })?;
-                let path_str = canonical.to_string_lossy().into_owned();
-                let summary = db
-                    .session
-                    .upsert_file(&path_str, &content, &inc_refs, &def_refs)?;
-                let content_hash = summary.content_hash;
-                db.main_session_files.insert(canonical.clone());
-                db.file_contents.insert(canonical.clone(), content);
-                db.update_stubs_from_summary(&summary);
-                db.file_records.insert(
-                    canonical,
-                    FileRecord {
-                        path_str,
-                        content_hash,
-                        summary,
-                    },
-                );
+        if use_parallel {
+            for source in parallel_parse_files(&unique_files, &inc_refs, &def_refs, eff_jobs)? {
+                db.register_source(source, false);
             }
         } else {
-            let parsed_files = parallel_parse_files(&unique_files, &inc_refs, &def_refs, eff_jobs)?;
-            for (canonical, path_str, content, summary) in parsed_files {
-                let content_hash = summary.content_hash;
-                db.file_contents.insert(canonical.clone(), content);
-                db.update_stubs_from_summary(&summary);
-                db.file_records.insert(
-                    canonical,
-                    FileRecord {
-                        path_str,
-                        content_hash,
-                        summary,
-                    },
-                );
+            for canonical in unique_files {
+                let source = parse_source(&mut db.session, canonical, &inc_refs, &def_refs)?;
+                db.register_source(source, true);
             }
         }
 
@@ -396,6 +370,33 @@ impl VeriCoreDb {
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         };
         Ok((db, report))
+    }
+
+    fn register_source(&mut self, source: ParsedSource, in_main_session: bool) {
+        match source {
+            ParsedSource::Skipped(warning) => self.skipped_sources.push(warning),
+            ParsedSource::Parsed(path, content, summary) => {
+                if in_main_session {
+                    self.main_session_files.insert(path.clone());
+                }
+                self.file_contents.insert(path.clone(), content);
+                self.update_stubs_from_summary(&summary);
+                self.file_records.insert(
+                    path,
+                    FileRecord {
+                        path_str: summary.path.clone(),
+                        content_hash: summary.content_hash,
+                        summary,
+                    },
+                );
+            }
+        }
+    }
+
+    /// One coverage warning per opaque Verilog source, in deduplicated filelist order.
+    #[must_use]
+    pub fn skipped_sources(&self) -> &[Diagnostic] {
+        &self.skipped_sources
     }
 
     fn inject_vcilm_archives(&mut self) {
@@ -1306,6 +1307,9 @@ impl VeriCoreDb {
             }
         };
 
+        for diag in &self.skipped_sources {
+            push_diag(diag);
+        }
         for rec in self.file_records.values() {
             for diag in &rec.summary.diagnostics {
                 push_diag(diag);
@@ -2067,7 +2071,85 @@ impl VeriCoreDb {
     }
 }
 
-type ParsedFileTuple = (PathBuf, String, String, FileParseSummary);
+enum ParsedSource {
+    Parsed(PathBuf, String, FileParseSummary),
+    Skipped(Diagnostic),
+}
+
+fn parse_source(
+    session: &mut SlangSession,
+    path: PathBuf,
+    inc_refs: &[&str],
+    def_refs: &[&str],
+) -> Result<ParsedSource, DbError> {
+    // Keep OS read failures fatal. Only content classification can skip a source.
+    let bytes = fs::read(&path).map_err(|source| DbError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let path_str = path.to_string_lossy();
+    let skip = |reason: &str| {
+        Ok(ParsedSource::Skipped(Diagnostic {
+            code: "VC-L1-SOURCE-SKIPPED".to_owned(),
+            severity: DiagSeverity::Warning,
+            message: format!(
+                "Skipped Verilog source ({reason}). Its contents were not analyzed. Supply a stub or SGDC blackbox for unresolved IP."
+            ),
+            span: SourceSpan::synthetic(path_str.as_ref()),
+            hier_path: None,
+            source: "vericore-db".to_owned(),
+        }))
+    };
+    let Ok(content) = String::from_utf8(bytes) else {
+        return skip("invalid UTF-8, possibly encrypted or using another encoding");
+    };
+    if looks_binary(content.as_bytes()) {
+        return skip("binary data, possibly encrypted");
+    }
+    if is_protected_file(&content) {
+        return skip("protected Verilog envelope");
+    }
+    let summary = session.upsert_file(&path_str, &content, inc_refs, def_refs)?;
+    Ok(ParsedSource::Parsed(path, content, summary))
+}
+
+fn looks_binary(bytes: &[u8]) -> bool {
+    // Slang must not receive embedded NULs. For other ASCII controls, require both
+    // a minimum count and density so a stray character won't hide a syntax error.
+    if bytes.contains(&0) {
+        return true;
+    }
+    let prefix = &bytes[..bytes.len().min(8192)];
+    let controls = prefix
+        .iter()
+        .filter(|b| matches!(b, 1..=8 | 14..=31 | 127))
+        .count();
+    controls >= 4 && controls * 20 >= prefix.len()
+}
+
+// Only skip a complete standalone envelope. Leave mixed plaintext/protected RTL to Slang.
+fn is_protected_file(content: &str) -> bool {
+    let mut lines = content
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"));
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let end: &[&str] = if first == "`protected" {
+        &["`endprotected"]
+    } else if first
+        .split_ascii_whitespace()
+        .eq(["`pragma", "protect", "begin_protected"])
+    {
+        &["`pragma", "protect", "end_protected"]
+    } else {
+        return false;
+    };
+    lines.any(|line| line.split_ascii_whitespace().eq(end.iter().copied()))
+        && lines.next().is_none()
+}
 
 fn collect_instance_paths_rec(
     hier: &str,
@@ -2127,31 +2209,26 @@ fn parallel_parse_files(
     inc_refs: &[&str],
     def_refs: &[&str],
     eff_jobs: usize,
-) -> Result<Vec<ParsedFileTuple>, DbError> {
+) -> Result<Vec<ParsedSource>, DbError> {
     let workers = eff_jobs.min(unique_files.len()).max(1);
     let chunk_size = unique_files.len().div_ceil(workers);
 
-    let chunk_results: Vec<Result<Vec<ParsedFileTuple>, DbError>> = thread::scope(|scope| {
+    let chunk_results: Vec<Result<Vec<ParsedSource>, DbError>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for chunk in unique_files.chunks(chunk_size) {
-            handles.push(
-                scope.spawn(move || -> Result<Vec<ParsedFileTuple>, DbError> {
-                    let mut session = SlangSession::new()?;
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for canonical in chunk {
-                        let content =
-                            fs::read_to_string(canonical).map_err(|source| DbError::Io {
-                                path: canonical.clone(),
-                                source,
-                            })?;
-                        let path_str = canonical.to_string_lossy().into_owned();
-                        let summary =
-                            session.upsert_file(&path_str, &content, inc_refs, def_refs)?;
-                        out.push((canonical.clone(), path_str, content, summary));
-                    }
-                    Ok(out)
-                }),
-            );
+            handles.push(scope.spawn(move || -> Result<Vec<ParsedSource>, DbError> {
+                let mut session = SlangSession::new()?;
+                let mut out = Vec::with_capacity(chunk.len());
+                for canonical in chunk {
+                    out.push(parse_source(
+                        &mut session,
+                        canonical.clone(),
+                        inc_refs,
+                        def_refs,
+                    )?);
+                }
+                Ok(out)
+            }));
         }
         handles
             .into_iter()
@@ -2233,6 +2310,27 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp workspace");
         dir
+    }
+
+    #[test]
+    fn opaque_source_detection_preserves_plaintext_and_mixed_rtl() {
+        assert!(looks_binary(b"\x01\x02\x03\x04abc"));
+        assert!(!looks_binary(
+            "// 中文注释\r\n\tmodule m; endmodule\n".as_bytes()
+        ));
+        assert!(!looks_binary(b"module m;\x01 endmodule"));
+        assert!(is_protected_file("`protected\nopaque\n`endprotected\n"));
+        let envelope = "`pragma  protect\tbegin_protected\nopaque\n`pragma protect end_protected";
+        assert!(is_protected_file(envelope));
+        assert!(!is_protected_file(&format!(
+            "module m;\n{envelope}\nendmodule"
+        )));
+        assert!(!is_protected_file(&format!(
+            "{envelope}\nmodule m; endmodule"
+        )));
+        assert!(!is_protected_file(
+            "`pragma protect begin_protected\nmodule ???"
+        ));
     }
 
     #[test]

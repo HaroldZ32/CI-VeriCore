@@ -1163,6 +1163,15 @@ fn evaluate_db_findings(
     );
     findings.extend(engine.evaluate_design_l3(&graph, &sources_map));
 
+    // Apply filename inference only to unresolved references at reporting time. Never replace
+    // a real module/model or cache a suppressed error when a filelist changes.
+    let skipped_names: HashSet<&str> = db
+        .skipped_sources()
+        .iter()
+        .filter_map(|d| Path::new(&d.span.file).file_stem()?.to_str())
+        .collect();
+    findings.extend(db.skipped_sources().iter().map(RuleFinding::skipped_source));
+
     // Preserve file-level parse errors (such as 0-module unparseable files) and strict elaboration
     // errors not already converted by RuleEngine.
     for diag in db.collect_diagnostics() {
@@ -1171,7 +1180,8 @@ fn evaluate_db_findings(
         }
         if diag.code == "UnknownModule" {
             if let Some(mod_ref) = extract_quoted_identifier(&diag.message)
-                && (policy.blackboxes.iter().any(|b| b == &mod_ref)
+                && (skipped_names.contains(mod_ref.as_str())
+                    || policy.blackboxes.iter().any(|b| b == &mod_ref)
                     || db.constraints().is_some_and(|c| c.is_blackbox(&mod_ref)))
             {
                 continue;
