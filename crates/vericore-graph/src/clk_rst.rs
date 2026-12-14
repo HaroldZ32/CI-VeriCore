@@ -17,7 +17,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
     ilms: &BTreeMap<String, LintIlm>,
     lib_db: Option<&LibDb>,
     constraints: Option<&ConstraintSet>,
-    sources: &BTreeMap<String, String>,
+    sources: &mut vericore_ir::span::SourceLines<'_>,
     issues: &mut GraphIssues,
 ) {
     let mut seen_unconstrained_mods: HashSet<&str> = HashSet::new();
@@ -35,11 +35,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
             continue;
         };
         let clean_mod = clean_module_name(&inst.module_name);
-        let src_text = sources
-            .get(&ir.source_file)
-            .map(String::as_str)
-            .unwrap_or("");
-        let src_lines: Vec<&str> = src_text.lines().collect();
+        let src_lines = sources.get(&ir.source_file);
 
         // 1. Seed clock & reset nets inside this module from:
         //    (a) SGDC `clock` / `reset`
@@ -101,7 +97,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
         scan_always_blocks_for_clk_rst(
             inst,
             ir,
-            src_text,
+            src_lines,
             &mut clock_nets,
             &mut nets_driving_clock_pins,
             &mut async_rst_low_nets,
@@ -392,7 +388,7 @@ pub(crate) fn analyze_clock_reset_hygiene(
 fn scan_always_blocks_for_clk_rst(
     inst: &InstNode,
     ir: &ModuleIr,
-    src_text: &str,
+    lines: &[&str],
     clock_nets: &mut HashSet<String>,
     nets_driving_clock_pins: &mut HashSet<String>,
     async_rst_low_nets: &mut HashSet<String>,
@@ -406,7 +402,7 @@ fn scan_always_blocks_for_clk_rst(
         scan_vhdl_processes_for_clk_rst(
             inst,
             ir,
-            src_text,
+            lines,
             clock_nets,
             nets_driving_clock_pins,
             async_rst_low_nets,
@@ -420,9 +416,16 @@ fn scan_always_blocks_for_clk_rst(
 
     // Locate this module's text slice (`module <name>` .. `endmodule`) so multi-module files
     // do not attribute blocks across modules.
-    let lines: Vec<&str> = src_text.lines().collect();
     let mut in_mod = false;
-    let mut i = 0usize;
+    let start = ir.span.start_line.saturating_sub(1) as usize;
+    let mut i = if lines
+        .get(start)
+        .is_some_and(|line| is_module_start(line.trim(), &ir.module_name))
+    {
+        start
+    } else {
+        0
+    };
 
     while i < lines.len() {
         let trimmed = lines[i].trim();
@@ -571,7 +574,7 @@ fn parse_edge_events(sens: &str) -> Vec<(String, String)> {
     out
 }
 
-fn has_multi_input_comb_op(line: &str, loads: &[&vericore_ir::BitLoadEdge]) -> bool {
+pub(super) fn has_multi_input_comb_op(line: &str, loads: &[&vericore_ir::BitLoadEdge]) -> bool {
     let distinct: HashSet<&str> = loads.iter().map(|l| l.source_net.as_str()).collect();
     if distinct.len() >= 2 {
         return true;
@@ -622,7 +625,7 @@ fn is_case_masked_line(line: &str, hier: &str, constraints: Option<&ConstraintSe
 fn scan_vhdl_processes_for_clk_rst(
     inst: &InstNode,
     ir: &ModuleIr,
-    src_text: &str,
+    lines: &[&str],
     clock_nets: &mut HashSet<String>,
     nets_driving_clock_pins: &mut HashSet<String>,
     async_rst_low_nets: &mut HashSet<String>,
@@ -639,7 +642,6 @@ fn scan_vhdl_processes_for_clk_rst(
         canon_by_lower.insert(n.name.to_ascii_lowercase(), n.name.clone());
     }
 
-    let lines: Vec<&str> = src_text.lines().collect();
     let target_ent = ir.module_name.to_ascii_lowercase();
     let mut in_arch = false;
     let mut arch_lines: Vec<(usize, &str)> = Vec::new();

@@ -66,6 +66,22 @@ pub fn apply_waivers(
     waiver_file: &WaiverFile,
     findings: &[RuleFinding],
 ) -> (Vec<EvaluatedFinding>, WaiverAuditReport) {
+    evaluate_waivers(waiver_file, findings.iter().cloned())
+}
+
+/// Consume a temporary batch without duplicating each finding and its edits.
+#[must_use]
+pub fn apply_waivers_owned(
+    waiver_file: &WaiverFile,
+    findings: Vec<RuleFinding>,
+) -> (Vec<EvaluatedFinding>, WaiverAuditReport) {
+    evaluate_waivers(waiver_file, findings.into_iter())
+}
+
+fn evaluate_waivers(
+    waiver_file: &WaiverFile,
+    findings: impl ExactSizeIterator<Item = RuleFinding>,
+) -> (Vec<EvaluatedFinding>, WaiverAuditReport) {
     let mut hit_counts = vec![0usize; waiver_file.waivers.len()];
     let mut evaluated = Vec::with_capacity(findings.len());
     let mut waived_findings = 0usize;
@@ -73,7 +89,7 @@ pub fn apply_waivers(
     for finding in findings {
         let mut matched_id: Option<String> = None;
         for (idx, waiver) in waiver_file.waivers.iter().enumerate() {
-            if waiver_matches_finding(waiver, finding) {
+            if waiver_matches_finding(waiver, &finding) {
                 hit_counts[idx] += 1;
                 if matched_id.is_none() {
                     matched_id = Some(waiver.id.clone());
@@ -84,7 +100,7 @@ pub fn apply_waivers(
             waived_findings += 1;
         }
         evaluated.push(EvaluatedFinding {
-            finding: finding.clone(),
+            finding,
             waived_by: matched_id,
         });
     }
@@ -104,7 +120,7 @@ pub fn apply_waivers(
         }
     }
 
-    let total_findings = findings.len();
+    let total_findings = evaluated.len();
     let report = WaiverAuditReport {
         total_findings,
         waived_findings,

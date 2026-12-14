@@ -225,3 +225,105 @@ fn shared_filelist_skips_opaque_sources_and_preserves_real_errors() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("missing.v"));
     let _ = fs::remove_dir_all(ws);
 }
+
+#[test]
+fn frontend_errors_reach_cli_rpc_and_editor_and_clear_on_repair() {
+    use serde_json::{Value, json};
+    use vericore_rpc::{ServerConfig, VeriCoreServer, path_to_uri};
+
+    const CLEAN: &str = "module leaf(\n  input logic a,\n  input logic b,\n  output logic y\n);\n  assign y = a & b;\nendmodule\n";
+    let dir = make_temp_dir("frontend");
+    let file = dir.join("leaf.sv");
+    let fl = dir.join("rtl.f");
+    fs::write(&fl, "leaf.sv\n").unwrap();
+    let uri = path_to_uri(&file);
+    let mut server = VeriCoreServer::new(ServerConfig {
+        filelist: Some(fl.clone()),
+        ..ServerConfig::default()
+    });
+    let doc = json!({"uri":uri});
+    let check = |server: &mut VeriCoreServer, messages: &[Value], expected: Option<&str>| {
+        let push = messages.iter().find(|m| m["params"]["uri"] == uri).unwrap();
+        let diags = push["params"]["diagnostics"].as_array().unwrap();
+        let (reply, _) = server.handle_message(json!({
+            "jsonrpc":"2.0","id":2,"method":"vericore/analysis/getDiagnostics",
+            "params":{"rule_id":"VC-L1-SYNTAX-ERR"}
+        }));
+        let items = reply[0]["result"]["items"].as_array().unwrap();
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d["code"] == "VC-L1-SYNTAX-ERR")
+            .collect();
+        assert_eq!(items.len(), errors.len(), "{diags:?} {items:?}");
+        if let Some(needle) = expected {
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d["message"].as_str().unwrap().contains(needle)),
+                "missing {needle} in {diags:?}"
+            );
+        } else {
+            assert!(errors.is_empty(), "{diags:?}");
+        }
+        for d in errors {
+            assert_eq!(d["severity"], 1);
+            let matching = items
+                .iter()
+                .filter(|item| {
+                    let f = &item["finding"];
+                    f["message"] == d["message"]
+                        && f["severity"] == "Error"
+                        && f["span"]["start_line"].as_u64().unwrap()
+                            == d["range"]["start"]["line"].as_u64().unwrap() + 1
+                        && f["span"]["start_col"].as_u64().unwrap()
+                            == d["range"]["start"]["character"].as_u64().unwrap() + 1
+                })
+                .count();
+            assert_eq!(matching, 1, "missing or duplicated {d}");
+        }
+    };
+    for (from, to, expected) in [
+        ("a,", "a", "expected ','"),
+        ("b,", "b", "expected ','"),
+        ("b;", "b", "expected ';'"),
+        (");", ")", "expected ';'"),
+        ("a & b", "a &", "expected expression"),
+        ("a & b", "(a & b", "expected ')'"),
+        ("a & b", "a & missing_sig", "undeclared identifier"),
+        ("endmodule", "", "endmodule"),
+        (CLEAN, "module ??? ;;; (((\n", "expected"),
+    ] {
+        let bad = CLEAN.replace(from, to);
+        fs::write(&file, &bad).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_vericore-cli"))
+            .args(["check", "--filelist"])
+            .arg(&fl)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{bad}\n{stderr}"
+        );
+        let (built, _) = server.handle_message(json!({
+            "jsonrpc":"2.0","id":1,"method":"vericore/workspace/buildIndex"
+        }));
+        check(&mut server, &built, Some(expected));
+        for (text, expectation) in [(CLEAN, None), (&bad, Some(expected)), (CLEAN, None)] {
+            let (changes, _) = server.handle_message(json!({
+                "jsonrpc":"2.0","method":"textDocument/didChange",
+                "params":{"textDocument":doc,"contentChanges":[{"text":text}]}
+            }));
+            check(&mut server, &changes, expectation);
+            fs::write(&file, text).unwrap();
+            let (saved, _) = server.handle_message(json!({
+                "jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":doc}
+            }));
+            check(&mut server, &saved, expectation);
+        }
+        server.handle_message(json!({
+            "jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":doc}
+        }));
+    }
+    let _ = fs::remove_dir_all(dir);
+}

@@ -56,7 +56,9 @@ ssh -N -L 9257:127.0.0.1:9257 user@eda-server
 
 ## 2. 标准 LSP 3.17 能力清单
 
-- **文档同步**。`textDocument/didOpen`、`didChange` 和 `didSave` 可以触发增量分析并推送 `textDocument/publishDiagnostics`。服务端声明全文同步，`didChange` 需发送完整文档。`didClose` 释放编辑器缓冲区。
+增量分析的实现边界和验证方法见[增量分析路线](INCREMENTAL-ROADMAP.md)。
+
+- **文档同步**使用 LSP 增量模式。服务端声明 `textDocumentSync.change = 2`、`openClose = true` 和 `save.includeText = false`。
 - **跨工程导航与重构**：`textDocument/definition`、`declaration`、`references`、`rename`（重命名子模块端口时联动更新所有父模块 `.port(...)` 例化点）、`documentSymbol`、`workspace/symbol`。
 - **EDA 增强悬停与内联提示**：`textDocument/hover`（展示类型、展开后位宽、Clock/Reset 角色、驱动与负载数）、`textDocument/inlayHint`。
 - **抗残缺语法容错补全**：`textDocument/completion`（触发字符 `.` 与 `:`，可在当前行尚未写完时基于缓存 `Lint-ILM` 补全子模块未连端口、包成员与局部信号）。
@@ -64,6 +66,32 @@ ssh -N -L 9257:127.0.0.1:9257 user@eda-server
 - **外挂代码格式化（可选）**：`textDocument/formatting` 委托给外部可选子进程 `verible-verilog-format` 或 `slang-format`。发现优先级严格为：**`--formatter` / RPC 显式路径 > `bundled` > `local checkout` > `PATH` > `VERICORE_FORMATTER` 环境变量**。未安装时优雅返回空编辑数组，绝不报错；子进程超时或 `EPIPE` 时安全强杀并降级，绝不拖垮主进程。
 
 ---
+
+### 编辑、保存和诊断的时序
+
+1. 打开文件时用 `textDocument/didOpen` 发送全文和版本号。每次 `didChange` 递增版本号。一个通知内的多处 `contentChanges` 按数组顺序应用，每一项的 `range` 基于前一项修改后的文本，行号从 0 开始，列按 UTF-16 码元计数。兼容旧客户端发送的无 `range` 全文替换。
+2. 编辑器按 URI 接收 `textDocument/publishDiagnostics`。同一版本可收到多次通知，先显示语法和局部检查，跨模块检查完成后再收到包含局部结果的完整列表。每次用整个数组替换，空数组清除诊断。丢弃早于本地文档版本的推送，同一版本按接收顺序更新。连续编辑时允许跳过中间版本，客户端无需等每次编辑的通知。
+3. 保存时发送 `didSave` 即可。若当前版本已在分析，保存会复用该任务。后台完成后可主动推送，客户端无需轮询。关闭时发送 `didClose` 释放缓冲区并清除当前诊断。
+4. 悬停、跳转和补全可以在跨模块检查完成前返回。RPC 请求按 `id` 匹配响应。需要工作区完整快照时可调用 `vericore/analysis/getDiagnostics` 或 `vericore/hierarchy/getTree`，它们可能等待最新编辑完成。可以通过标准 `$/cancelRequest` 取消仍在等待的请求。
+
+在第 2 行第 10 列前插入逗号的范围编辑示例如下。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "textDocument/didChange",
+  "params": {
+    "textDocument": { "uri": "file:///proj/leaf.sv", "version": 7 },
+    "contentChanges": [{
+      "range": {
+        "start": { "line": 1, "character": 9 },
+        "end": { "line": 1, "character": 9 }
+      },
+      "text": ","
+    }]
+  }
+}
+```
 
 ### 从被跳过的 IP 恢复到明文 Stub
 

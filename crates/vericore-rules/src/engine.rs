@@ -7,11 +7,13 @@ use crate::finding::{RuleFinding, compute_ast_fingerprint};
 use crate::l2_extra::evaluate_m2_l2_rules;
 use crate::l3_eval::evaluate_design_l3;
 use crate::slang_map::map_slang_diagnostic;
-use crate::sv_scan::{scan_file_l1, scan_module_procedural_and_ports};
+use crate::sv_scan::{
+    Token, scan_file_l1, scan_module_procedural_and_ports, scan_tokens_l1, tokenize_sv,
+};
 use crate::vhdl_scan::{is_vhdl_path, scan_vhdl_file_l1, scan_vhdl_module_procedural_and_ports};
 use std::collections::{BTreeMap, HashSet};
 use vericore_graph::DesignGraph;
-use vericore_ir::{HierPath, ModuleIr, SymbolKind};
+use vericore_ir::{DiagSeverity, Diagnostic, HierPath, ModuleIr, SymbolKind};
 
 /// Configurable lint rule engine for L1 and L2 checks.
 #[derive(Clone, Debug, Default)]
@@ -49,20 +51,78 @@ impl RuleEngine {
     /// when available).
     #[must_use]
     pub fn evaluate_module(&self, ir: &ModuleIr, source: Option<&str>) -> Vec<RuleFinding> {
+        let tokens = source
+            .filter(|_| !is_vhdl_path(&ir.source_file))
+            .map(tokenize_sv);
+        let lines: Vec<_> = source.unwrap_or_default().lines().collect();
+        self.evaluate_with_tokens(ir, source, &lines, tokens.as_deref(), Some(&ir.module_name))
+    }
+
+    /// Evaluate all modules sharing one source, scanning file-wide rules only once.
+    pub fn evaluate_file_modules(
+        &self,
+        modules: &[&ModuleIr],
+        source: Option<&str>,
+    ) -> BTreeMap<String, Vec<RuleFinding>> {
+        let tokens = source
+            .filter(|_| {
+                modules
+                    .first()
+                    .is_some_and(|ir| !is_vhdl_path(&ir.source_file))
+            })
+            .map(tokenize_sv);
+        let lines: Vec<_> = source.unwrap_or_default().lines().collect();
+        modules
+            .iter()
+            .enumerate()
+            .map(|(i, ir)| {
+                (
+                    ir.module_name.clone(),
+                    self.evaluate_with_tokens(
+                        ir,
+                        source,
+                        &lines,
+                        tokens.as_deref(),
+                        (i == 0).then_some(&ir.module_name),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// Evaluate one isolated SystemVerilog declaration, preserving the same
+    /// file-wide rule scope and fingerprints as evaluate_file_modules.
+    pub fn evaluate_sv_fragment(
+        &self,
+        ir: &ModuleIr,
+        source: &str,
+        file_owner: &str,
+    ) -> Vec<RuleFinding> {
+        let tokens = tokenize_sv(source);
+        let lines: Vec<_> = source.lines().collect();
+        self.evaluate_with_tokens(ir, Some(source), &lines, Some(&tokens), Some(file_owner))
+    }
+
+    fn evaluate_with_tokens(
+        &self,
+        ir: &ModuleIr,
+        source: Option<&str>,
+        source_lines: &[&str],
+        tokens: Option<&[Token]>,
+        file_owner: Option<&str>,
+    ) -> Vec<RuleFinding> {
         let mut findings = Vec::new();
-        let source_lines: Vec<&str> = source.map_or_else(Vec::new, |s| s.lines().collect());
 
         // 1. Map Slang frontend & DFA diagnostics to canonical VC-L1/VC-L2 rules.
         for diag in &ir.diagnostics {
-            if let Some(f) =
-                map_slang_diagnostic(diag, &ir.module_name, &source_lines, &self.policy)
+            if let Some(f) = map_slang_diagnostic(diag, &ir.module_name, source_lines, &self.policy)
             {
                 findings.push(f);
             }
         }
 
         // 2. ModuleIr semantic naming convention checks (`VC-L1-NAMING-CONVENTION`).
-        self.check_naming_conventions(ir, &source_lines, &mut findings);
+        self.check_naming_conventions(ir, source_lines, &mut findings);
 
         // 3. Source-backed L1 lexical/style + L2 procedural/case/positional-port + M2 X-prop rules
         //    (dispatched equivalently for Verilog/SystemVerilog and VHDL-2008).
@@ -75,20 +135,83 @@ impl RuleEngine {
                     &self.policy,
                 ));
                 findings.extend(scan_vhdl_module_procedural_and_ports(ir, src, &self.policy));
-            } else {
-                findings.extend(scan_file_l1(
-                    &ir.source_file,
-                    src,
-                    Some(&ir.module_name),
+            } else if let Some(tokens) = tokens {
+                if let Some(owner) = file_owner {
+                    findings.extend(scan_tokens_l1(
+                        &ir.source_file,
+                        src,
+                        Some(owner),
+                        &self.policy,
+                        tokens,
+                    ));
+                }
+                findings.extend(scan_module_procedural_and_ports(
+                    tokens,
+                    ir,
+                    source_lines,
                     &self.policy,
                 ));
-                findings.extend(scan_module_procedural_and_ports(ir, src, &self.policy));
             }
         }
-        evaluate_m2_l2_rules(ir, source, &self.policy, &mut findings);
+        evaluate_m2_l2_rules(ir, source, source_lines, &self.policy, &mut findings);
 
         dedup_and_sort(&mut findings);
         findings
+    }
+
+    /// Retain frontend errors even when no lint rule or module matched. Both the CLI
+    /// and the language server use the same blackbox policy and source locations.
+    pub fn append_frontend_errors<'a>(
+        &self,
+        findings: &mut Vec<RuleFinding>,
+        diagnostics: impl Iterator<Item = &'a Diagnostic>,
+        skipped: &[Diagnostic],
+        constraints: Option<&vericore_sgdc::ConstraintSet>,
+    ) {
+        let mut errors = BTreeMap::new();
+        for d in diagnostics.filter(|d| d.severity == DiagSeverity::Error) {
+            if d.code == "UnknownModule" {
+                if self.policy.allow_unresolved_blackbox {
+                    continue;
+                }
+                if let Some(name) = crate::extract_quoted_identifier(&d.message)
+                    && (self.policy.blackboxes.contains(&name)
+                        || constraints.is_some_and(|c| c.is_blackbox(&name))
+                        || skipped.iter().any(|file| {
+                            std::path::Path::new(&file.span.file)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                == Some(&name)
+                        }))
+                {
+                    continue;
+                }
+            }
+            errors
+                .entry((
+                    &d.span.file,
+                    d.span.start_line,
+                    d.span.start_col,
+                    &d.message,
+                ))
+                .or_insert(d);
+        }
+        if errors.is_empty() {
+            return;
+        }
+        for f in findings.iter() {
+            errors.remove(&(
+                &f.span.file,
+                f.span.start_line,
+                f.span.start_col,
+                &f.message,
+            ));
+        }
+        let missing: Vec<_> = errors
+            .into_values()
+            .map(RuleFinding::syntax_error)
+            .collect();
+        findings.extend(missing);
     }
 
     /// Evaluates all enabled L3 structural rules against a built [`DesignGraph`].

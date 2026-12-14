@@ -17,6 +17,7 @@ pub fn evaluate_design_l3(
 ) -> Vec<RuleFinding> {
     let mut out = Vec::new();
     let issues = &graph.issues;
+    let sources = &mut vericore_ir::span::SourceLines::new(sources);
 
     // 41. VC-L3-COMB-LOOP
     if let Some(meta) = enabled_meta(policy, "VC-L3-COMB-LOOP") {
@@ -341,11 +342,12 @@ fn push_l3(
     signal: Option<String>,
     message: String,
     span: SourceSpan,
-    sources: &BTreeMap<String, String>,
+    sources: &mut vericore_ir::span::SourceLines<'_>,
 ) {
     let snippet = sources
         .get(&span.file)
-        .and_then(|s| s.lines().nth(span.start_line.saturating_sub(1) as usize))
+        .get(span.start_line.saturating_sub(1) as usize)
+        .copied()
         .unwrap_or(&message);
     let fp = compute_ast_fingerprint(meta.id, module_name, signal.as_deref(), snippet);
     out.push(RuleFinding {

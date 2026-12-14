@@ -799,6 +799,7 @@ fn render_yosys_script(
 
     let _ = writeln!(ys, "hierarchy -check -top {module_name}");
     ys.push_str("proc\n");
+    ys.push_str("tribuf -formal\n");
     ys.push_str("opt\n");
     if cfg.blackbox_memories {
         ys.push_str("memory -nomap\n");
@@ -1087,6 +1088,18 @@ fn synth_div_and_overflow(
         }
         for n in &ir.nets {
             widths.insert(n.name.clone(), n.width);
+        }
+    } else if enable_overflow {
+        // Source-only requests have no ILM. Use explicit unsigned widths only.
+        let params = BTreeMap::new();
+        for line in stripped.lines() {
+            if let Some(decl) = parse_array_or_vec_decl(line, &params)
+                && decl.unpacked.is_none()
+                && !decl.is_signed
+                && let Some(width) = decl.packed_width
+            {
+                widths.insert(decl.name, width);
+            }
         }
     }
 

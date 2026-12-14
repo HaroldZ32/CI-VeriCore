@@ -135,3 +135,37 @@ pub struct ModuleIr {
     pub references: Vec<SymbolRef>,
     pub diagnostics: Vec<Diagnostic>,
 }
+
+impl ModuleIr {
+    /// Rebase positions without changing the symbol/reference identity or topology.
+    pub fn relocate(&mut self, shift: crate::span::LineShift<'_>) {
+        shift.apply(&mut self.span);
+        for port in &mut self.ilm.ports {
+            shift.apply(&mut port.span);
+        }
+        for inst in &mut self.instances {
+            shift.apply(&mut inst.span);
+            for conn in &mut inst.connections {
+                shift.apply(&mut conn.span);
+            }
+        }
+        for net in &mut self.nets {
+            shift.apply(&mut net.span);
+        }
+        for drv in &mut self.drivers {
+            shift.apply(&mut drv.span);
+        }
+        for load in &mut self.loads {
+            shift.apply(&mut load.span);
+        }
+        for sym in &mut self.symbols {
+            shift.apply(&mut sym.span);
+        }
+        for reference in &mut self.references {
+            shift.apply(&mut reference.span);
+        }
+        for diag in &mut self.diagnostics {
+            shift.apply(&mut diag.span);
+        }
+    }
+}

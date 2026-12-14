@@ -41,7 +41,7 @@ struct ProcInit {
     hi: u32,
 }
 
-fn comb_assign_logic_weight(
+pub(super) fn comb_assign_logic_weight(
     is_procedural: bool,
     is_vhdl: bool,
     src_lines: &[&str],
@@ -250,19 +250,42 @@ pub(crate) fn analyze_comb_loops_and_depth(
     irs: &BTreeMap<String, ModuleIr>,
     ilms: &BTreeMap<String, LintIlm>,
     constraints: Option<&ConstraintSet>,
-    sources: &BTreeMap<String, String>,
+    sources: &mut vericore_ir::span::SourceLines<'_>,
     opts: &GraphBuildOptions,
     word_edges: &mut Vec<GraphEdge>,
     node_spans: &mut BTreeMap<(String, String), SourceSpan>,
 ) -> (Vec<CombLoopIssue>, Vec<LogicDepthIssue>) {
     let mut graph = BitGraph::new();
-    let mut bit_spans: HashMap<(String, String), SourceSpan> = HashMap::new();
-    let mut hier_to_module: HashMap<String, String> = HashMap::new();
+    add_instances(
+        instances,
+        irs,
+        ilms,
+        constraints,
+        sources,
+        opts,
+        word_edges,
+        node_spans,
+        &mut graph,
+    );
+    let hier_to_module = instances
+        .iter()
+        .map(|inst| (inst.hier.clone(), clean_module_name(&inst.module_name)))
+        .collect();
+    solve(graph, &hier_to_module, node_spans, opts.max_logic_depth)
+}
 
-    for inst in instances {
-        hier_to_module.insert(inst.hier.clone(), clean_module_name(&inst.module_name));
-    }
-
+#[allow(clippy::too_many_arguments)]
+fn add_instances(
+    instances: &[InstNode],
+    irs: &BTreeMap<String, ModuleIr>,
+    ilms: &BTreeMap<String, LintIlm>,
+    constraints: Option<&ConstraintSet>,
+    sources: &mut vericore_ir::span::SourceLines<'_>,
+    opts: &GraphBuildOptions,
+    word_edges: &mut Vec<GraphEdge>,
+    node_spans: &mut BTreeMap<(String, String), SourceSpan>,
+    graph: &mut BitGraph,
+) {
     // 1. Add intra-module combinational edges & cross-module port bindings + child feedthroughs.
     for inst in instances {
         let Some(ir) = irs.get(&inst.module_name) else {
@@ -272,10 +295,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
             let fl = ir.source_file.to_ascii_lowercase();
             fl.ends_with(".vhd") || fl.ends_with(".vhdl")
         };
-        let src_lines: Vec<&str> = sources
-            .get(&ir.source_file)
-            .map(|s| s.lines().collect())
-            .unwrap_or_default();
+        let src_lines = sources.get(&ir.source_file);
 
         // Group loads by `consumer` sorted by `start_line` to match single- and multi-line assigns.
         let mut loads_by_consumer: HashMap<&str, Vec<&BitLoadEdge>> = HashMap::new();
@@ -330,25 +350,16 @@ pub(crate) fn analyze_comb_loops_and_depth(
             node_spans
                 .entry((inst.hier.clone(), p.name.clone()))
                 .or_insert_with(|| p.span.clone());
-            bit_spans
-                .entry((inst.hier.clone(), p.name.clone()))
-                .or_insert_with(|| p.span.clone());
         }
         for n in &ir.nets {
             width_map.insert(n.name.as_str(), n.width.max(1));
             node_spans
                 .entry((inst.hier.clone(), n.name.clone()))
                 .or_insert_with(|| n.span.clone());
-            bit_spans
-                .entry((inst.hier.clone(), n.name.clone()))
-                .or_insert_with(|| n.span.clone());
         }
 
         // Intra-module assignments (combinational for loops/depth, sequential recorded in word_edges for RCA).
         for drv in &ir.drivers {
-            bit_spans
-                .entry((inst.hier.clone(), drv.target_net.clone()))
-                .or_insert_with(|| drv.span.clone());
             node_spans
                 .entry((inst.hier.clone(), drv.target_net.clone()))
                 .or_insert_with(|| drv.span.clone());
@@ -435,12 +446,12 @@ pub(crate) fn analyze_comb_loops_and_depth(
                     let weight = comb_assign_logic_weight(
                         is_procedural,
                         is_vhdl,
-                        &src_lines,
+                        src_lines,
                         drv.span.start_line,
                         drv.span.end_line,
                     );
                     add_bit_edges(
-                        &mut graph,
+                        graph,
                         src_sig_id,
                         load.msb,
                         load.lsb,
@@ -488,9 +499,6 @@ pub(crate) fn analyze_comb_loops_and_depth(
                             (w.saturating_sub(1), 0)
                         }
                     };
-                    bit_spans
-                        .entry((child_hier.clone(), conn.port_name.clone()))
-                        .or_insert_with(|| conn.span.clone());
                     node_spans
                         .entry((child_hier.clone(), conn.port_name.clone()))
                         .or_insert_with(|| conn.span.clone());
@@ -512,7 +520,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 label: format!("{}.{}", child.instance_name, conn.port_name),
                             });
                             add_bit_edges(
-                                &mut graph,
+                                graph,
                                 parent_sig_id,
                                 eff_msb,
                                 eff_lsb,
@@ -538,7 +546,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 label: format!("{}.{}", child.instance_name, conn.port_name),
                             });
                             add_bit_edges(
-                                &mut graph,
+                                graph,
                                 child_sig_id,
                                 p_msb,
                                 0,
@@ -551,7 +559,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                         }
                         PortDirection::Inout => {
                             add_bit_edges(
-                                &mut graph,
+                                graph,
                                 parent_sig_id,
                                 eff_msb,
                                 eff_lsb,
@@ -562,7 +570,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                                 INOUT_BIND_EDGE,
                             );
                             add_bit_edges(
-                                &mut graph,
+                                graph,
                                 child_sig_id,
                                 p_msb,
                                 0,
@@ -610,7 +618,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
                         .unwrap_or(1)
                         .clamp(1, 127);
                     add_bit_edges(
-                        &mut graph,
+                        graph,
                         in_sig_id,
                         ft.in_msb,
                         ft.in_lsb,
@@ -624,9 +632,15 @@ pub(crate) fn analyze_comb_loops_and_depth(
             }
         }
     }
+}
 
+fn solve(
+    mut graph: BitGraph,
+    hier_to_module: &HashMap<String, String>,
+    bit_spans: &BTreeMap<(String, String), SourceSpan>,
+    budget: u32,
+) -> (Vec<CombLoopIssue>, Vec<LogicDepthIssue>) {
     graph.finalize();
-
     // 2. Run Tarjan's SCC over compact integer graph to find all true bit-level combinational loops.
     let sccs = tarjan_scc(&graph);
     let mut loop_issues = Vec::new();
@@ -711,13 +725,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
     }
 
     // 3. Estimate longest acyclic combinational depth per net using Kahn's topological order.
-    let depth_issues = compute_logic_depth(
-        &graph,
-        &is_loop_vid,
-        &hier_to_module,
-        &bit_spans,
-        opts.max_logic_depth,
-    );
+    let depth_issues = compute_logic_depth(&graph, &is_loop_vid, hier_to_module, bit_spans, budget);
 
     (loop_issues, depth_issues)
 }
@@ -1073,7 +1081,7 @@ fn compute_logic_depth(
     graph: &BitGraph,
     is_loop_vid: &[bool],
     hier_to_module: &HashMap<String, String>,
-    bit_spans: &HashMap<(String, String), SourceSpan>,
+    bit_spans: &BTreeMap<(String, String), SourceSpan>,
     budget: u32,
 ) -> Vec<LogicDepthIssue> {
     if budget == 0 {
@@ -1159,4 +1167,290 @@ fn compute_logic_depth(
             }
         })
         .collect()
+}
+
+// Per-instance extraction and per-connected-region SCC/depth cache. Keep all
+// bits of a net together because loop anchors and maximum depths are per net.
+struct Part {
+    id: u64,
+    vertices: Vec<usize>,
+}
+struct InstanceGraph {
+    module: String,
+    bits: BitGraph,
+    parts: Vec<Part>,
+    edges: Vec<GraphEdge>,
+    spans: BTreeMap<(String, String), SourceSpan>,
+    local: crate::GraphIssues,
+}
+
+#[derive(Default)]
+struct Regions(Vec<usize>);
+impl Regions {
+    fn add(&mut self) -> usize {
+        let id = self.0.len();
+        self.0.push(id);
+        id
+    }
+    fn root(&mut self, mut n: usize) -> usize {
+        while self.0[n] != n {
+            self.0[n] = self.0[self.0[n]];
+            n = self.0[n];
+        }
+        n
+    }
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.root(a), self.root(b));
+        self.0[a.max(b)] = a.min(b);
+    }
+}
+
+impl BitGraph {
+    fn parts(&self, next: &mut u64) -> Vec<Part> {
+        let mut regions = Regions((0..self.sigs.len()).collect());
+        for (i, edges) in self.adj.iter().enumerate() {
+            for &(j, _) in edges {
+                regions.join(self.bits[i].0 as usize, self.bits[j as usize].0 as usize);
+            }
+        }
+        let mut by_root = BTreeMap::new();
+        for (i, &(signal, _)) in self.bits.iter().enumerate() {
+            let part = by_root
+                .entry(regions.root(signal as usize))
+                .or_insert_with(|| {
+                    *next += 1;
+                    Part {
+                        id: *next,
+                        vertices: Vec::new(),
+                    }
+                });
+            part.vertices.push(i);
+        }
+        by_root.into_values().collect()
+    }
+
+    fn append_part(&mut self, source: &Self, part: &Part, remap: &mut Vec<u32>) {
+        if remap.len() < source.bits.len() {
+            remap.resize(source.bits.len(), 0);
+        }
+        for &vertex in &part.vertices {
+            let (hier, net, bit) = source.node_sig(vertex as u32);
+            let sig = self.intern_sig(hier, net);
+            remap[vertex] = self.intern_bit(sig, bit);
+        }
+        for &vertex in &part.vertices {
+            for &(v, w) in &source.adj[vertex] {
+                self.add_edge(remap[vertex], remap[v as usize], w);
+            }
+        }
+    }
+}
+
+type RegionIssues = (Vec<CombLoopIssue>, Vec<LogicDepthIssue>);
+
+/// Persistent graph for a single workspace, policy, library and constraint
+/// configuration. Callers must invalidate modules changed since the last update.
+#[derive(Default)]
+pub struct IncrementalGraph {
+    instances: HashMap<String, InstanceGraph>,
+    solved: HashMap<Vec<u64>, RegionIssues>,
+    next: u64,
+}
+
+impl IncrementalGraph {
+    /// Move spans in unchanged fragments before replacing the edited module.
+    pub fn relocate(&mut self, shift: vericore_ir::span::LineShift<'_>) {
+        for fragment in self.instances.values_mut() {
+            crate::relocate_fragment(
+                &mut fragment.edges,
+                &mut fragment.spans,
+                &mut fragment.local,
+                shift,
+            );
+        }
+        for (loops, depths) in self.solved.values_mut() {
+            for issue in loops {
+                shift.apply(&mut issue.span);
+            }
+            for issue in depths {
+                shift.apply(&mut issue.span);
+            }
+        }
+    }
+
+    /// Replace dirty instance fragments and reconnect at shared nets. Components
+    /// that split or merge get different keys, so their old results cannot leak.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        irs: &BTreeMap<String, ModuleIr>,
+        ilms: &BTreeMap<String, LintIlm>,
+        library: Option<&vericore_libdb::LibDb>,
+        constraints: Option<&ConstraintSet>,
+        sources: &BTreeMap<String, String>,
+        tops: &[String],
+        opts: &GraphBuildOptions,
+        dirty: &std::collections::BTreeSet<String>,
+        obsolete: impl Fn() -> bool,
+    ) -> Option<crate::DesignGraph> {
+        let top_modules = crate::resolve_top_modules(irs, constraints, tops);
+        let nodes = crate::expand_hierarchy(&top_modules, irs);
+        let mut lines = vericore_ir::span::SourceLines::new(sources);
+        let mut result = crate::DesignGraph {
+            top_modules,
+            ..Default::default()
+        };
+        let mut active = HashMap::new();
+        let mut seen = HashSet::new();
+        for inst in &nodes {
+            if obsolete() {
+                return None;
+            }
+            let Some(ir) = irs.get(&inst.module_name) else {
+                continue;
+            };
+            let cached = self.instances.remove(&inst.hier).filter(|old| {
+                old.module == inst.module_name
+                    && !dirty.contains(&inst.module_name)
+                    && !ir.instances.iter().any(|c| dirty.contains(&c.module_name))
+            });
+            let fragment = if let Some(cached) = cached {
+                cached
+            } else {
+                let mut bits = BitGraph::new();
+                let mut spans = BTreeMap::new();
+                let mut edges = vec![];
+                let one = std::slice::from_ref(inst);
+                add_instances(
+                    one,
+                    irs,
+                    ilms,
+                    constraints,
+                    &mut lines,
+                    opts,
+                    &mut edges,
+                    &mut spans,
+                    &mut bits,
+                );
+                let parts = bits.parts(&mut self.next);
+                let mut local = crate::GraphIssues::default();
+                if constraints.is_none() {
+                    crate::connectivity::analyze_connectivity(
+                        one, irs, ilms, library, None, &mut lines, &mut local,
+                    );
+                    crate::clk_rst::analyze_clock_reset_hygiene(
+                        one, irs, ilms, library, None, &mut lines, &mut local,
+                    );
+                }
+                InstanceGraph {
+                    module: inst.module_name.clone(),
+                    bits,
+                    parts,
+                    spans,
+                    edges,
+                    local,
+                }
+            };
+            result.edges.extend_from_slice(&fragment.edges);
+            for (key, span) in &fragment.spans {
+                result
+                    .node_spans
+                    .entry(key.clone())
+                    .or_insert_with(|| span.clone());
+            }
+            if constraints.is_none() && seen.insert(&inst.module_name) {
+                macro_rules! append {
+                    ($($field:ident),*)=>{$(result.issues.$field.extend_from_slice(&fragment.local.$field);)*};
+                }
+                append!(
+                    hier_multi_driven,
+                    undriven_in_terms,
+                    unloaded_out_terms,
+                    unresolved_bboxes,
+                    dont_use_cells,
+                    clk_as_data,
+                    rst_as_data,
+                    gated_clk_non_icg,
+                    ripple_clks,
+                    rst_comb_glitches,
+                    flops_without_reset,
+                    mixed_rst_polarities,
+                    const_flops
+                );
+            }
+            active.insert(inst.hier.clone(), fragment);
+        }
+        self.instances = active;
+        if constraints.is_some() {
+            crate::connectivity::analyze_connectivity(
+                &nodes,
+                irs,
+                ilms,
+                library,
+                constraints,
+                &mut lines,
+                &mut result.issues,
+            );
+            crate::clk_rst::analyze_clock_reset_hygiene(
+                &nodes,
+                irs,
+                ilms,
+                library,
+                constraints,
+                &mut lines,
+                &mut result.issues,
+            );
+        }
+        let mut regions = Regions::default();
+        let mut boundary = HashMap::new();
+        let mut parts = Vec::new();
+        let mut names = HashMap::new();
+        for inst in &nodes {
+            let Some(fragment) = self.instances.get(&inst.hier) else {
+                continue;
+            };
+            names.insert(inst.hier.clone(), clean_module_name(&inst.module_name));
+            for part in &fragment.parts {
+                let key = regions.add();
+                for &v in &part.vertices {
+                    let sig = &fragment.bits.sigs[fragment.bits.bits[v].0 as usize];
+                    if let Some(other) = boundary.insert(sig, key) {
+                        regions.join(key, other);
+                    }
+                }
+                parts.push((&fragment.bits, part));
+            }
+        }
+        let mut groups = BTreeMap::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            groups
+                .entry(regions.root(i))
+                .or_insert_with(Vec::new)
+                .push(part);
+        }
+        let mut solved = HashMap::new();
+        let mut remap = Vec::new();
+        for group in groups.into_values() {
+            if obsolete() {
+                return None;
+            }
+            let key: Vec<_> = group.iter().map(|(_, p)| p.id).collect();
+            let issues = self.solved.remove(&key).unwrap_or_else(|| {
+                let mut bits = BitGraph::new();
+                for (source, part) in group {
+                    bits.append_part(source, part, &mut remap);
+                }
+                solve(bits, &names, &result.node_spans, opts.max_logic_depth)
+            });
+            result.issues.comb_loops.extend_from_slice(&issues.0);
+            result.issues.logic_depth.extend_from_slice(&issues.1);
+            solved.insert(key, issues);
+        }
+        self.solved = solved;
+        result
+            .issues
+            .logic_depth
+            .sort_by(|a, b| a.hier_path.cmp(&b.hier_path));
+        Some(result)
+    }
 }

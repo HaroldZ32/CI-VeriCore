@@ -499,14 +499,12 @@ impl FormalEngine {
                         toolchain,
                         sandbox.path(),
                         properties,
-                        &instrumented_properties,
+                        parse_solver_verdicts(stdout, stderr, &instrumented_properties, *exit_code),
                         &omitted_reasons,
                         fsms,
                         refutations,
                         &solver_refute_map,
                         stdout,
-                        stderr,
-                        *exit_code,
                         notes,
                     );
                 }
@@ -548,16 +546,51 @@ impl FormalEngine {
             );
         };
         let sk = solver_kind.unwrap_or(FormalSolverKind::Custom);
-        let solver_args = build_solver_args(sk, self.config.max_depth);
-
-        let solver_outcome = run_isolated_command(
-            &solver_bin,
-            &solver_args,
-            sandbox.path(),
-            timeout,
-            self.config.max_mem_mb,
-            None,
-        );
+        // smtbmc checks assertions and covers in separate modes. A PASS in
+        // assertion mode says nothing about the reachability of a cover.
+        let solver_start = Instant::now();
+        let run_solver = |cover: bool| {
+            let mut args = build_solver_args(sk, self.config.max_depth);
+            if cover {
+                args.insert(0, "-c".into());
+                // A reached cover is not an assertion counterexample.
+                args.retain(|a| a != "--dump-vcd" && a != "cex.vcd");
+            }
+            run_isolated_command(
+                &solver_bin,
+                &args,
+                sandbox.path(),
+                timeout.saturating_sub(solver_start.elapsed()),
+                self.config.max_mem_mb,
+                None,
+            )
+        };
+        let mut parsed = BTreeMap::new();
+        let mut solver_outcome = None;
+        if sk == FormalSolverKind::YosysSmtbmc {
+            let (covers, assertions): (Vec<_>, Vec<_>) = instrumented_properties
+                .into_iter()
+                .partition(|p| p.check_mode == PropertyCheckMode::ReachabilityCover);
+            instrumented_properties = assertions;
+            if !covers.is_empty() {
+                let outcome = run_solver(true);
+                if let SubprocessOutcome::Exited {
+                    stdout,
+                    stderr,
+                    exit_code,
+                    ..
+                } = &outcome
+                {
+                    parsed = parse_solver_verdicts(stdout, stderr, &covers, *exit_code);
+                }
+                if instrumented_properties.is_empty()
+                    || !matches!(outcome, SubprocessOutcome::Exited { .. })
+                {
+                    solver_outcome = Some(outcome);
+                }
+            }
+        }
+        let solver_outcome = solver_outcome.unwrap_or_else(|| run_solver(false));
 
         match solver_outcome {
             SubprocessOutcome::TimedOut { elapsed_ms, .. } => {
@@ -612,22 +645,30 @@ impl FormalEngine {
                 stdout,
                 stderr,
                 ..
-            } => self.finalize_solver_output(
-                req,
-                start,
-                toolchain,
-                sandbox.path(),
-                properties,
-                &instrumented_properties,
-                &omitted_reasons,
-                fsms,
-                refutations,
-                &solver_refute_map,
-                &stdout,
-                &stderr,
-                exit_code,
-                notes,
-            ),
+            } => {
+                if !instrumented_properties.is_empty() {
+                    parsed.extend(parse_solver_verdicts(
+                        &stdout,
+                        &stderr,
+                        &instrumented_properties,
+                        exit_code,
+                    ));
+                }
+                self.finalize_solver_output(
+                    req,
+                    start,
+                    toolchain,
+                    sandbox.path(),
+                    properties,
+                    parsed,
+                    &omitted_reasons,
+                    fsms,
+                    refutations,
+                    &solver_refute_map,
+                    &stdout,
+                    notes,
+                )
+            }
         }
     }
 
@@ -639,17 +680,14 @@ impl FormalEngine {
         toolchain: crate::config::FormalToolchainReport,
         sandbox_dir: &Path,
         properties: Vec<SynthesizedProperty>,
-        instrumented_properties: &[SynthesizedProperty],
+        mut parsed: BTreeMap<String, ParsedPropOutcome>,
         omitted_reasons: &BTreeMap<String, String>,
         fsms: Vec<crate::fsm::FsmDescriptor>,
         mut refutations: Vec<FormalRefutation>,
         solver_refute_map: &BTreeMap<String, usize>,
         stdout: &str,
-        stderr: &str,
-        exit_code: Option<i32>,
         mut notes: Vec<String>,
     ) -> FormalRunReport {
-        let mut parsed = parse_solver_verdicts(stdout, stderr, instrumented_properties, exit_code);
         let mut vcd_artifacts: Vec<VcdCounterexampleSummary> = Vec::new();
         let run_seq = FORMAL_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
 

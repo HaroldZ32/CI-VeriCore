@@ -8,10 +8,11 @@ use crate::config::{
     FormalConfig, FormalFrontendKind, FormalSolverKind, FormalToolStatus, FormalToolchainReport,
     FormalToolchainSource,
 };
+use crate::runner::{SubprocessOutcome, run_isolated_command};
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const FRONTEND_CANDIDATES: &[&str] = &["yosys", "sby"];
 const SOLVER_CANDIDATES: &[&str] = &["rIC3", "ric3", "btormc", "bitwuzla", "yosys-smtbmc", "z3"];
@@ -312,17 +313,16 @@ fn detect_yosys_slang_plugin(yosys_bin: &Path) -> bool {
     if fname != "yosys" {
         return false;
     }
-    let out = Command::new(yosys_bin)
-        .args(["-q", "-m", "slang", "-p", "help read_slang"])
-        .current_dir(env::temp_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).contains("read_slang"),
-        _ => false,
-    }
+    // Toolchain discovery runs on the same RPC thread as workspace queries.
+    probe_yosys_slang(yosys_bin, Duration::from_secs(2))
+}
+
+fn probe_yosys_slang(bin: &Path, timeout: Duration) -> bool {
+    let args = ["-q", "-m", "slang", "-p", "help read_slang"].map(String::from);
+    matches!(
+        run_isolated_command(bin, &args, &env::temp_dir(), timeout, crate::DEFAULT_MAX_MEM_MB, None),
+        SubprocessOutcome::Exited { exit_code: Some(0), stdout, .. } if stdout.contains("read_slang")
+    )
 }
 
 /// Classifies a resolved formal solver binary name.
@@ -396,6 +396,19 @@ mod tests {
             fs::set_permissions(&p, perms).expect("chmod");
         }
         p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn yosys_probe_requires_success_within_deadline() {
+        let dir = crate::SandboxDir::create("yosys_probe").unwrap();
+        let bin = make_fake_exec(dir.path(), "yosys");
+        fs::write(&bin, "#!/bin/sh\necho read_slang\n").unwrap();
+        assert!(probe_yosys_slang(&bin, Duration::from_secs(2)));
+        fs::write(&bin, "#!/bin/sh\necho read_slang\nexec sleep 5\n").unwrap();
+        let start = std::time::Instant::now();
+        assert!(!probe_yosys_slang(&bin, Duration::from_millis(100)));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

@@ -1,5 +1,32 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+
+/// Lazily split each source once per analysis, even when many instances,
+/// graph passes or diagnostic fingerprints reference the same file.
+pub struct SourceLines<'a> {
+    files: &'a BTreeMap<String, String>,
+    lines: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> SourceLines<'a> {
+    #[must_use]
+    pub fn new(files: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            files,
+            lines: HashMap::new(),
+        }
+    }
+
+    pub fn get(&mut self, path: &str) -> &[&'a str] {
+        let Some((key, text)) = self.files.get_key_value(path) else {
+            return &[];
+        };
+        self.lines
+            .entry(key)
+            .or_insert_with(|| text.lines().collect())
+    }
+}
 
 /// Error returned when constructing a [`SourceSpan`] with an invalid range.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,5 +186,29 @@ impl From<String> for HierPath {
 impl fmt::Display for HierPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Relocate cached positions after a complete line insertion or deletion.
+/// Source filenames are the original Slang spelling or the canonical path.
+#[derive(Clone, Copy, Debug)]
+pub struct LineShift<'a> {
+    pub file: &'a str,
+    pub canonical: &'a str,
+    pub after: u32,
+    pub delta: i32,
+}
+
+impl LineShift<'_> {
+    pub fn apply(self, span: &mut SourceSpan) {
+        if span.file != self.file && span.file != self.canonical {
+            return;
+        }
+        if span.start_line > self.after {
+            span.start_line = span.start_line.saturating_add_signed(self.delta);
+        }
+        if span.end_line > self.after {
+            span.end_line = span.end_line.saturating_add_signed(self.delta);
+        }
     }
 }

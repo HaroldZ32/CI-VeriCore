@@ -65,7 +65,7 @@ pub fn compose_hierarchical_vcilm(
         irs,
         ilms,
         constraints,
-        sources,
+        &mut vericore_ir::span::SourceLines::new(sources),
         opts,
         &mut word_edges,
         &mut node_spans,
