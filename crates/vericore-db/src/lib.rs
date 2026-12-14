@@ -915,14 +915,15 @@ impl VeriCoreDb {
             return self.apply_vhdl_file_edit(&canonical, new_content, start);
         }
 
-        let new_hash = fnv1a_64(new_content.as_bytes());
-        let old_record = self
-            .file_records
-            .get(&canonical)
-            .ok_or_else(|| DbError::UnknownFile(path.to_path_buf()))?
-            .clone();
-
-        if new_hash == old_record.content_hash {
+        // A registered Verilog file can lack a parse record when its initial contents
+        // were opaque. Keep its warning until the editor supplies parseable text.
+        let old_record = self.file_records.get(&canonical);
+        let was_skipped = old_record.is_none();
+        let unchanged = match old_record {
+            Some(record) => fnv1a_64(new_content.as_bytes()) == record.content_hash,
+            None => looks_binary(new_content.as_bytes()) || is_protected_file(new_content),
+        };
+        if unchanged {
             return Ok(EditReport {
                 tier: EditTier::NoOp,
                 reelaborated_modules: Vec::new(),
@@ -933,15 +934,26 @@ impl VeriCoreDb {
 
         let inc_refs: Vec<&str> = self.include_dir_strs.iter().map(String::as_str).collect();
         let def_refs: Vec<&str> = self.config.defines.iter().map(String::as_str).collect();
-        let new_summary =
-            self.session
-                .upsert_file(&old_record.path_str, new_content, &inc_refs, &def_refs)?;
+        let path_str = canonical.to_string_lossy();
+        let new_summary = self
+            .session
+            .upsert_file(&path_str, new_content, &inc_refs, &def_refs)?;
+        if was_skipped {
+            self.skipped_sources
+                .retain(|diag| diag.span.file != path_str);
+        }
         self.main_session_files.insert(canonical.clone());
         self.file_contents
             .insert(canonical.clone(), new_content.to_string());
 
-        let old_declared_modules = old_record.summary.declared_modules.clone();
-        let old_declared_packages = old_record.summary.declared_packages.clone();
+        let (old_declared_modules, old_declared_packages) = old_record
+            .map(|record| {
+                (
+                    record.summary.declared_modules.clone(),
+                    record.summary.declared_packages.clone(),
+                )
+            })
+            .unwrap_or_default();
         let new_declared_modules = new_summary.declared_modules.clone();
         let new_declared_packages = new_summary.declared_packages.clone();
 
@@ -973,7 +985,7 @@ impl VeriCoreDb {
         self.file_records.insert(
             canonical.clone(),
             FileRecord {
-                path_str: old_record.path_str,
+                path_str: path_str.into_owned(),
                 content_hash: new_summary.content_hash,
                 summary: new_summary,
             },
@@ -1000,7 +1012,8 @@ impl VeriCoreDb {
             });
         }
 
-        let declared_changed = old_declared_modules != new_declared_modules;
+        // Even a replacement with no declarations must refresh file-level findings.
+        let declared_changed = was_skipped || old_declared_modules != new_declared_modules;
         if new_declared_modules.is_empty() {
             let reelaborated = if old_parents_of_removed.is_empty() {
                 Vec::new()
@@ -1262,7 +1275,7 @@ impl VeriCoreDb {
         out
     }
 
-    /// Returns canonical paths of all files registered in the database (SV/Verilog + VHDL).
+    /// Returns canonical paths of loaded sources, excluding opaque files with no source text.
     #[must_use]
     pub fn file_paths(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = self.file_records.keys().cloned().collect();
@@ -1359,33 +1372,26 @@ impl VeriCoreDb {
     }
 
     fn resolve_registered_path(&self, path: &Path) -> Option<PathBuf> {
-        let is_registered = |p: &PathBuf| {
-            self.file_records.contains_key(p) || self.vhdl_file_hashes.contains_key(p)
-        };
-        if let Some(canon) = self.path_aliases.get(path)
-            && is_registered(canon)
-        {
+        // Aliases include every configured source and its canonical path, even if
+        // the source was skipped before a parse record could be created.
+        if let Some(canon) = self.path_aliases.get(path) {
             return Some(canon.clone());
         }
 
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let root_dir = resolve_base_dir(&cwd, &self.config.root_dir);
         let candidate = resolve_against_root(&cwd, &root_dir, path);
-        if is_registered(&candidate) {
-            return Some(candidate);
+        if let Some(canon) = self.path_aliases.get(&candidate) {
+            return Some(canon.clone());
         }
 
         let cwd_cand = canonical_or_lexical(&absolutize_with_base(&cwd, path));
-        if is_registered(&cwd_cand) {
-            return Some(cwd_cand);
+        if let Some(canon) = self.path_aliases.get(&cwd_cand) {
+            return Some(canon.clone());
         }
 
         let root_cand = canonical_or_lexical(&absolutize_with_base(&root_dir, path));
-        if is_registered(&root_cand) {
-            return Some(root_cand);
-        }
-
-        None
+        self.path_aliases.get(&root_cand).cloned()
     }
 
     fn apply_vhdl_file_edit(
@@ -2331,6 +2337,47 @@ mod tests {
         assert!(!is_protected_file(
             "`pragma protect begin_protected\nmodule ???"
         ));
+    }
+
+    #[test]
+    fn skipped_source_recovers_in_memory_and_reelaborates_parent() {
+        let ws = temp_workspace("recover_ip");
+        let ip = ws.join("ip.v");
+        fs::write(&ip, [0xff, 0x00]).unwrap();
+        fs::write(ws.join("other.v"), [0xff]).unwrap();
+        fs::write(ws.join("top.sv"), "module top; ip u_ip(); endmodule\n").unwrap();
+        let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+            root_dir: ws.clone(),
+            cache_dir: ws.join(".cache"),
+            source_files: vec![ip.clone(), ws.join("other.v"), ws.join("top.sv")],
+            ..DbConfig::default()
+        })
+        .unwrap();
+        let alias = Path::new("ip.v");
+        assert_eq!(db.resolve_path(alias), Some(ip.clone()));
+        assert_eq!(db.file_content(alias), None);
+        for opaque in ["\0binary", "`protected\nopaque\n`endprotected\n"] {
+            assert_eq!(
+                db.apply_file_edit(alias, opaque).unwrap().tier,
+                EditTier::NoOp
+            );
+            assert_eq!(db.skipped_sources().len(), 2);
+        }
+
+        let stub = "module ip; endmodule\n";
+        let edit = db.apply_file_edit(alias, stub).unwrap();
+        assert_eq!(edit.tier, EditTier::Tier2InterfaceChange);
+        assert_eq!(edit.reelaborated_modules, ["ip", "top"]);
+        assert_eq!(db.file_content(&ip), Some(stub));
+        assert_eq!(db.skipped_sources().len(), 1);
+        assert!(db.skipped_sources()[0].span.file.ends_with("other.v"));
+        assert!(
+            !db.collect_diagnostics()
+                .iter()
+                .any(|d| d.code == "UnknownModule")
+        );
+        assert_eq!(db.apply_file_edit(&ip, stub).unwrap().tier, EditTier::NoOp);
+        let _ = fs::remove_dir_all(ws);
     }
 
     #[test]
