@@ -1,0 +1,36 @@
+advisories ok, bans ok, licenses ok
+     Summary [   1.330s] 169 tests run: 169 passed, 0 skipped
+bench-m0: modules=100 cold_ms=23.115 warm_hits=100/100 warm_ms=7.633 tier1_iters=25 tier1_p50_ms=0.264 tier1_p95_ms=0.345 tier1_max_ms=0.499 tier2_reelab=2 pkg_reelab=100
+==> verify-incremental PASSED
+==> gate 'all' PASSED
+ci-vericore-v0.1.2-linux-x86_64.tar.gz: OK
+version=v0.1.2
+commit=e13db30bc54ec87aaf2aaeb954182f60b2a8d78b
+isa=x86-64-baseline
+LINT_RTL 45 enabled of 68
+LINT_RTL_ENHANCED 60 enabled of 68
+LINT_FUNCTIONAL_RTL 8 enabled of 68
+ci-run: modules=5 abstracted=0 vhdl=0 cache_hits=0 cache_misses=5 errors=0 warnings=3 waived=0 elapsed_ms=2.293
+0.003 1 workspace/configure {}
+0.103 2 workspace/buildIndex {'state': 'running', 'job_id': 1, 'phase': 'inputs'}
+0.103 3 workspace/buildIndex {'state': 'running', 'job_id': 1, 'phase': 'inputs'}
+0.103 4 analysis/getDiagnostics {'code': -32002}
+10.104 10 workspace/analysisStatus {'state': 'running', 'job_id': 1, 'phase': 'inputs'}
+20.104 11 workspace/analysisStatus {'state': 'running', 'job_id': 1, 'phase': 'inputs'}
+30.105 12 workspace/analysisStatus {'state': 'running', 'job_id': 1, 'phase': 'inputs'}
+40.106 13 workspace/analysisStatus {'state': 'running', 'job_id': 1, 'phase': 'inputs'}
+50.106 14 workspace/analysisStatus {'state': 'running', 'job_id': 1, 'phase': 'inputs'}
+60.106 15 workspace/analysisStatus {'state': 'running', 'job_id': 1, 'phase': 'inputs'}
+65.027 vericore/workspace/analysisFinished completed
+65.027 textDocument/publishDiagnostics None
+65.027 5 analysis/getDiagnostics {'total': 1, 'revision': 1}
+65.127 2 analysis/runLint {'state': 'running', 'job_id': 2, 'phase': 'inputs'}
+65.127 3 analysis/runLint {'state': 'running', 'job_id': 2, 'phase': 'inputs'}
+65.128 4 analysis/getDiagnostics {'code': -32002}
+66.212 vericore/workspace/analysisFinished completed
+66.212 textDocument/publishDiagnostics None
+66.212 5 analysis/getDiagnostics {'total': 1, 'revision': 2}
+66.213 6 workspace/reloadConstraints {'state': 'running', 'job_id': 3, 'phase': 'queued'}
+66.233 vericore/workspace/analysisFinished completed
+66.233 textDocument/publishDiagnostics None
+66.233 7 workspace/analysisStatus {'state': 'completed', 'job_id': 3, 'phase': 'diagnostics'}
