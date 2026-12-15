@@ -16,6 +16,7 @@ use vericore_ir::{HierPath, LogicValueKind, ModuleIr, SourceSpan};
 pub(crate) fn evaluate_m2_l2_rules(
     ir: &ModuleIr,
     source: Option<&str>,
+    src_lines: &[&str],
     policy: &PolicyConfig,
     out: &mut Vec<RuleFinding>,
 ) {
@@ -23,7 +24,6 @@ pub(crate) fn evaluate_m2_l2_rules(
     if let Some(meta) = lookup_rule("VC-L2-TWO-STATE-PORT")
         && policy.is_rule_enabled(meta)
     {
-        let src_lines: Vec<&str> = source.map_or_else(Vec::new, |s| s.lines().collect());
         for port in &ir.ilm.ports {
             if port.logic_kind == LogicValueKind::TwoState {
                 let snippet = src_lines
@@ -61,7 +61,7 @@ pub(crate) fn evaluate_m2_l2_rules(
         return;
     }
 
-    let mod_lines = extract_module_lines(src, &ir.module_name);
+    let mod_lines = extract_module_lines(src_lines, ir);
 
     // 56. VC-L2-SYNTH-OFF-PRAGMA: detect translate_off / synthesis off / full_case / parallel_case.
     if let Some(meta) = lookup_rule("VC-L2-SYNTH-OFF-PRAGMA")
@@ -355,10 +355,20 @@ fn split_assignment_rhs(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn extract_module_lines<'a>(src: &'a str, module_name: &str) -> Vec<(u32, &'a str)> {
+fn extract_module_lines<'a>(lines: &[&'a str], ir: &ModuleIr) -> Vec<(u32, &'a str)> {
     let mut out = Vec::new();
     let mut in_mod = false;
-    for (idx, line) in src.lines().enumerate() {
+    let module_name = &ir.module_name;
+    let first = ir.span.start_line.saturating_sub(1) as usize;
+    let start = if lines
+        .get(first)
+        .is_some_and(|line| is_module_decl(line.trim(), module_name))
+    {
+        first
+    } else {
+        0
+    };
+    for (idx, &line) in lines.iter().enumerate().skip(start) {
         let line_no = (idx + 1) as u32;
         let trimmed = strip_line_comment(line).trim();
         if !in_mod {

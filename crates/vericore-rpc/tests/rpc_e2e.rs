@@ -375,6 +375,120 @@ endmodule
 }
 
 #[test]
+fn hierarchy_counts_and_diagnostic_pages_follow_waiver_changes() {
+    let dir = temp_dir("rpc_pages");
+    let mut files = Vec::new();
+    for module in ["alu", "alu2", "alu3"] {
+        let path = dir.join(format!("{module}.sv"));
+        fs::write(
+            &path,
+            format!("module {module}(input logic [7:0] a, output logic [3:0] y);\nassign y = a;\nendmodule\n"),
+        )
+        .unwrap();
+        files.push(path);
+    }
+    let mut server = vericore_rpc::VeriCoreServer::new(ServerConfig {
+        root_dir: Some(dir.clone()),
+        source_files: files,
+        ..ServerConfig::default()
+    });
+    server.build_index().unwrap();
+    let mut call = |method: &str, params: Value| {
+        let (mut replies, _) = server.handle_message(json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }));
+        assert!(replies[0].get("error").is_none(), "{replies:?}");
+        replies[0]["result"].take()
+    };
+    let tree = "vericore/hierarchy/getTree";
+    let diagnostics = "vericore/analysis/getDiagnostics";
+    let before = call(tree, json!({}));
+    let modules = before["modules"].as_array().unwrap();
+    assert_eq!(modules.len(), 3);
+    assert_eq!(modules[0]["module"], "alu");
+    assert_eq!(
+        call(tree, json!({"module": "alu"}))["modules"],
+        json!([modules[0]])
+    );
+    assert_eq!(call(tree, json!({"module": "al"}))["modules"], json!([]));
+
+    let widths = json!({"rule_id": "VC-L2-WIDTH-TRUNC", "hier_prefix": "alu"});
+    let all_widths = call(diagnostics, widths.clone());
+    assert_eq!(all_widths["total"], 3);
+    let first = &all_widths["items"][0]["finding"];
+    let action_params = |name: &str| {
+        json!({
+            "textDocument":{"uri":path_to_uri(&dir.join(format!("{name}.sv")))},
+            "range":{"start":{"line":0,"character":0},"end":{"line":2,"character":0}}
+        })
+    };
+    let actions = "textDocument/codeAction";
+    let fixes = call(actions, action_params("alu"));
+    assert!(fixes.to_string().contains("VC-L2-WIDTH-TRUNC"));
+    assert!(!fixes.to_string().contains("alu2"));
+    let audit = call(
+        "vericore/waiver/add",
+        json!({
+            "id": "ignore-first", "rule_id": first["rule_id"], "hier_path": first["hier_path"],
+            "ast_fingerprint": first["ast_fingerprint"], "author": "test", "reason": "intentional",
+        }),
+    );
+    assert_eq!(audit["waived_findings"], 1);
+    assert!(
+        !call(actions, action_params("alu"))
+            .to_string()
+            .contains("VC-L2-WIDTH-TRUNC")
+    );
+    assert!(
+        call(actions, action_params("alu2"))
+            .to_string()
+            .contains("VC-L2-WIDTH-TRUNC")
+    );
+    let after = call(tree, json!({}));
+    assert_eq!(
+        after["modules"][0]["active_findings"].as_u64().unwrap() + 1,
+        modules[0]["active_findings"].as_u64().unwrap()
+    );
+    assert_eq!(after["modules"][1], modules[1]);
+    let all = call(diagnostics, json!({"include_waived": true}));
+    let active: Vec<_> = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["waived_by"].is_null())
+        .collect();
+    assert_eq!(active.len() + 1, all["total"]);
+    assert_eq!(
+        after["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["active_findings"].as_u64().unwrap())
+            .sum::<u64>(),
+        active.len() as u64
+    );
+    let page = call(diagnostics, json!({"offset": 1, "limit": 1}));
+    assert_eq!(page["total"], active.len());
+    assert_eq!(page["items"], json!([active[1]]));
+    let mut query = widths;
+    query["offset"] = json!(1);
+    query["limit"] = json!(1);
+    let filtered = call(diagnostics, query);
+    assert_eq!(filtered["total"], 2);
+    assert_eq!(filtered["items"], json!([all_widths["items"][2]]));
+    for params in [json!({"limit": 0}), json!({"offset": u64::MAX})] {
+        let empty = call(diagnostics, params);
+        assert_eq!(empty["total"], active.len());
+        assert_eq!(empty["items"], json!([]));
+    }
+    call("vericore/waiver/remove", json!({"id": "ignore-first"}));
+    assert_eq!(call(actions, action_params("alu")), fixes);
+    assert_eq!(call(tree, json!({})), before);
+    assert_eq!(call(diagnostics, json!({}))["total"], all["total"]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn tier1_did_change_updates_l1_l2_fast_and_did_save_refreshes_l3() {
     let dir = temp_dir("tier1_save");
     let child_path = dir.join("leaf.sv");
@@ -812,4 +926,441 @@ fn editor_events_restore_skipped_ip_without_rebuilding_workspace() {
         assert_eq!(diags[0]["result"]["total"], 0, "{event}");
     }
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn multi_module_edits_preserve_sibling_diagnostics_and_flush_latest_version() {
+    let dir = temp_dir("multi_edit");
+    let path = dir.join("pipeline.sv");
+    let uri = path_to_uri(&path);
+    let clean = "module child(input logic a, output logic y);\nassign y = a;\nendmodule\n\
+                 module parent(input logic b, output logic z);\nchild u(.a(b), .y(z));\nendmodule\n\
+                 module sibling(input logic [7:0] d, output logic q);\nassign q = d;\nendmodule\n";
+    fs::write(&path, clean).unwrap();
+    let mut server = vericore_rpc::VeriCoreServer::new(ServerConfig {
+        root_dir: Some(dir.clone()),
+        source_files: vec![path.clone()],
+        ..ServerConfig::default()
+    });
+    let broken = clean.replace("= a;", "= a");
+    // Editors can open a dirty buffer before the workspace is built.
+    let (open, _) = server.handle_message(json!({
+        "method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri, "version":1, "text":broken}}
+    }));
+    assert!(open[0].to_string().contains("expected ';'"));
+    server.build_index().unwrap();
+    let mut change = |version, text: &str, expected: Option<(&str, u64)>| {
+        let sibling_line = text
+            .lines()
+            .position(|line| line == "assign q = d;")
+            .unwrap();
+        let (push, _) = server.handle_message(json!({
+            "method":"textDocument/didChange",
+            "params":{"textDocument":{"uri":uri, "version":version}, "contentChanges":[{"text":text}]}
+        }));
+        assert_eq!(push[0]["params"]["version"], version);
+        let diags = push[0]["params"]["diagnostics"].as_array().unwrap();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d["code"] == "VC-L2-WIDTH-TRUNC"
+                    && d["range"]["start"]["line"] == sibling_line),
+            "{diags:?}"
+        );
+        let errors: Vec<_> = diags.iter().filter(|d| d["severity"] == 1).collect();
+        if let Some((msg, line)) = expected {
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d["message"].as_str().unwrap().contains(msg)
+                        && d["range"]["start"]["line"] == line),
+                "{errors:?}"
+            );
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    };
+    change(2, &clean.replace("assign y", "// note\nassign y"), None);
+    change(3, clean, None);
+    change(
+        4,
+        &clean.replace("a, output", "a output"),
+        Some(("expected ','", 0)),
+    );
+    change(
+        5,
+        &clean.replace("= a;", "= missing;"),
+        Some(("missing", 1)),
+    );
+    change(
+        6,
+        &clean.replace(".y(z));", ".y(z))"),
+        Some(("expected ';'", 4)),
+    );
+    let (results, _) = server.handle_message(json!({
+        "id":10,"method":"vericore/analysis/getDiagnostics","params":{"rule_id":"VC-L1-SYNTAX-ERR"}
+    }));
+    let items = results[0]["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["finding"]["span"]["start_line"], 5);
+    let (saved, _) = server.handle_message(json!({
+        "method":"textDocument/didSave","params":{"textDocument":{"uri":uri},"text":clean}
+    }));
+    assert!(!saved[0].to_string().contains("VC-L1-SYNTAX-ERR"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn macro_edits_paste_save_and_discard_match_cold_diagnostics() {
+    use vericore_rpc::VeriCoreServer;
+    let dir = temp_dir("macro_paste");
+    let file = dir.join("blocks.sv");
+    let uri = path_to_uri(&file);
+    let original = "`define SIGNAL a\nmodule z(input logic a,b, output logic y);\nassign y = `SIGNAL & b;\nendmodule\nmodule other(input logic [7:0] d, output logic q);\nassign q = d;\nendmodule\n";
+    fs::write(&file, original).unwrap();
+    let build = |cache: &str| {
+        let mut server = VeriCoreServer::new(ServerConfig {
+            root_dir: Some(dir.clone()),
+            source_files: vec![file.clone()],
+            cache_dir: Some(dir.join(cache)),
+            ..ServerConfig::default()
+        });
+        server.build_index().unwrap();
+        server
+    };
+    let mut srv = build("live");
+    let snapshot = |server: &mut VeriCoreServer| {
+        let (messages, _) = server.handle_message(
+            json!({"method":"vericore/analysis/getDiagnostics", "id":1, "params":{}}),
+        );
+        messages[0]["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["finding"].clone())
+            .collect::<Vec<_>>()
+    };
+    let edit = |server: &mut VeriCoreServer, version: u32, text: &str| {
+        let (push, _) = server.handle_message(json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]
+        }}));
+        assert_eq!(push[0]["params"]["version"], version);
+        push[0]["params"]["diagnostics"].clone()
+    };
+    let changed = original.replace(" & b;", " ^ b;\t");
+    let broken = original.replace(" & b;", " & b");
+    assert!(
+        edit(&mut srv, 2, &broken)
+            .to_string()
+            .contains("expected ';'")
+    );
+    let diags = edit(&mut srv, 3, &changed);
+    assert!(!diags.to_string().contains("expected ';'"));
+    let _ = srv.handle_message(json!({"id":3, "method":"textDocument/hover", "params":{"textDocument":{"uri":uri},"position":{"line":2,"character":7}}}));
+    fs::write(&file, &changed).unwrap();
+    srv.handle_message(
+        json!({"method":"textDocument/didSave", "params":{"textDocument":{"uri":uri}}}),
+    );
+    assert_eq!(snapshot(&mut srv), snapshot(&mut build("cold_valid")));
+    let pasted = changed.replace("assign y", "wire loop;\nassign loop = ~loop;\nassign y");
+    let push = edit(&mut srv, 4, &pasted);
+    assert!(
+        push.as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "VC-L2-WIDTH-TRUNC" && d["range"]["start"]["line"] == 7)
+    );
+    fs::write(&file, &pasted).unwrap();
+    srv.handle_message(
+        json!({"method":"textDocument/didSave", "params":{"textDocument":{"uri":uri}}}),
+    );
+    let live = snapshot(&mut srv);
+    assert!(live.iter().any(|f| f["rule_id"] == "VC-L3-COMB-LOOP"));
+    assert_eq!(live, snapshot(&mut build("cold_paste")));
+    let modified = pasted.replace("SIGNAL a", "SIGNAL missing_macro_input");
+    assert!(
+        edit(&mut srv, 5, &modified)
+            .to_string()
+            .contains("missing_macro_input")
+    );
+    srv.handle_message(
+        json!({"method":"textDocument/didClose", "params":{"textDocument":{"uri":uri}}}),
+    );
+    assert_eq!(snapshot(&mut srv), live);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn stream_publishes_versioned_complete_diagnostics_while_idle_and_matches_cold() {
+    use std::time::Duration;
+    let dir = temp_dir("batches");
+    let file = dir.join("unit.sv");
+    let uri = path_to_uri(&file);
+    let src = "module z(input logic a,b, output logic y);\nassign y = a & b;\nendmodule\nmodule other(input logic [7:0] d, output logic q);\nassign q = d;\nendmodule\n";
+    fs::write(&file, src).unwrap();
+    let cfg = ServerConfig {
+        root_dir: Some(dir.clone()),
+        source_files: vec![file.clone()],
+        cache_dir: Some(dir.join("live")),
+        ..Default::default()
+    };
+    let handle = ServerHandle::spawn(cfg.clone()).unwrap();
+    let (server, mut writer) = UnixStream::pair().unwrap();
+    writer
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(writer.try_clone().unwrap());
+    let task =
+        thread::spawn(move || serve_stream(server.try_clone().unwrap(), server, handle).unwrap());
+    let mut send = |msg| write_frame(&mut writer, &msg).unwrap();
+    let mut next = || read_frame(&mut reader).unwrap().unwrap();
+    send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    assert_eq!(
+        next()["result"]["capabilities"]["textDocumentSync"]["change"],
+        2
+    );
+    send(json!({"id":2,"method":"vericore/workspace/buildIndex","params":{}}));
+    while next()["id"] != 2 {}
+    send(
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":src,"version":1}}}),
+    );
+    while next()["params"]["version"] != 1 {}
+    let paste = "wire loop;\nassign loop = ~loop;\n";
+    let pos = json!({"line":1,"character":0});
+    send(
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},
+        "contentChanges":[{"range":{"start":pos,"end":pos},"text":paste}]}}),
+    );
+    let quick = next();
+    assert_eq!(quick["params"]["version"], 2);
+    assert!(!quick.to_string().contains("VC-L3-COMB-LOOP"));
+    assert!(quick.to_string().contains("VC-L2-WIDTH-TRUNC"));
+    // No save or additional request should be necessary to receive L3.
+    loop {
+        let push = next();
+        assert_eq!(push["params"]["version"], 2);
+        if push.to_string().contains("VC-L3-COMB-LOOP") {
+            assert!(
+                push["params"]["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["code"] == "VC-L2-WIDTH-TRUNC" && d["range"]["start"]["line"] == 6)
+            );
+            break;
+        }
+    }
+    let text = src.replace("assign y", &format!("{paste}assign y"));
+    fs::write(&file, &text).unwrap();
+    let mut cold = vericore_rpc::VeriCoreServer::new(ServerConfig {
+        cache_dir: Some(dir.join("cold")),
+        ..cfg
+    });
+    cold.build_index().unwrap();
+    for (i, method) in [
+        "vericore/analysis/getDiagnostics",
+        "vericore/hierarchy/getTree",
+        "textDocument/definition",
+        "textDocument/references",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let msg = json!({"id":10+i,"method":method,"params":{"textDocument":{"uri":uri},"position":{"line":6,"character":11},"context":{"includeDeclaration":true}}});
+        send(msg.clone());
+        let actual = next();
+        let expected = cold.handle_message(msg).0;
+        assert_eq!(actual["id"], 10 + i);
+        assert!(actual.get("error").is_none());
+        if i == 0 {
+            assert_eq!(actual["result"]["items"], expected[0]["result"]["items"]);
+        } else {
+            assert_eq!(actual["result"], expected[0]["result"]);
+        }
+    }
+    send(
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":src.replace(" & b;"," & missing;")}]}}),
+    );
+    send(
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":4},"contentChanges":[{"text":src}]}}),
+    );
+    send(json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":uri}}}));
+    send(json!({"id":20,"method":"vericore/analysis/getDiagnostics","params":{}}));
+    let mut newest = false;
+    loop {
+        let msg = next();
+        if msg["id"] == 20 {
+            assert!(newest);
+            assert!(!msg.to_string().contains("VC-L3-COMB-LOOP"));
+            break;
+        }
+        newest |= msg["params"]["version"] == 4;
+        if newest {
+            assert_eq!(msg["params"]["version"], 4);
+            assert!(!msg.to_string().contains("missing"));
+        }
+    }
+    send(json!({"method":"exit"}));
+    task.join().unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn parameter_graph_survives_unrelated_edits_and_tracks_override_removal() {
+    use vericore_rpc::{VeriCoreServer, serve_stream_local};
+    let dir = temp_dir("parameter_graph");
+    let child = dir.join("pipe.sv");
+    let top = dir.join("top.sv");
+    let other = dir.join("other.sv");
+    let pipe = "module pipe #(parameter bit BYPASS=1)(input logic clk,a,output logic y);\nif (BYPASS) assign y=a; else always_ff @(posedge clk) y<=a;\nendmodule\n";
+    let source = "module top(input logic clk,a,output logic y);\nwire x; assign x = a ^ y;\npipe #(.BYPASS(0)) u(.clk(clk),.a(x),.y(y));\nendmodule\n";
+    let unrelated = "module other(input logic a,b,output logic y);\nassign y = a;\nendmodule\n";
+    fs::write(&child, pipe).unwrap();
+    fs::write(&top, source).unwrap();
+    fs::write(&other, unrelated).unwrap();
+    let config = ServerConfig {
+        root_dir: Some(dir.clone()),
+        source_files: vec![child.clone(), top.clone(), other.clone()],
+        cache_dir: Some(dir.join("live")),
+        ..Default::default()
+    };
+    let mut live = VeriCoreServer::new(config.clone());
+    live.build_stream_index().unwrap();
+    let request =
+        json!({"id":7,"method":"vericore/analysis/getDiagnostics","params":{"limit":1000}});
+    for (index, (path, text, has_loop)) in [
+        (&other, unrelated.replace("= a;", "= b;"), false),
+        (&top, source.replace("BYPASS(0)", "BYPASS(1)"), true),
+        (&other, unrelated.to_string(), true),
+        (&child, pipe.replace("if (BYPASS)", "if (!BYPASS)"), false),
+        (&child, pipe.to_string(), true),
+        (&top, source.replace(" #(.BYPASS(0))", ""), true),
+        (&other, unrelated.replace("= a;", "= b;"), true),
+        (&top, source.to_string(), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(path, &text).unwrap();
+        let mut input = Vec::new();
+        write_frame(&mut input,&json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":path_to_uri(path),"version":index+1},"contentChanges":[{"text":text}]
+        }})).unwrap();
+        write_frame(&mut input, &request).unwrap();
+        let mut output = Vec::new();
+        serve_stream_local(std::io::Cursor::new(input), &mut output, &mut live).unwrap();
+        let mut frames = &output[..];
+        let actual = loop {
+            let msg = read_frame(&mut frames).unwrap().unwrap();
+            if msg["id"] == 7 {
+                break msg["result"]["items"].clone();
+            }
+        };
+        let mut cold = VeriCoreServer::new(ServerConfig {
+            cache_dir: Some(dir.join(format!("cold{index}"))),
+            ..config.clone()
+        });
+        cold.build_index().unwrap();
+        let expected = cold.handle_message(request.clone()).0;
+        assert_eq!(actual, expected[0]["result"]["items"], "edit {index}");
+        assert_eq!(
+            actual.to_string().contains("VC-L3-COMB-LOOP"),
+            has_loop,
+            "edit {index}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn full_analysis_jobs_and_atomic_policy_reload() {
+    let dir = temp_dir("policy_jobs");
+    let source = dir.join("top.sv");
+    let policy = dir.join(".vericore.toml");
+    fs::write(
+        &source,
+        "module top(input logic [7:0] a,output logic [3:0] y); assign y=a; endmodule\n",
+    )
+    .unwrap();
+    fs::write(
+        &policy,
+        r#"profile="LINT_RTL"
+[analysis]
+rpc_wait_ms=0
+[rules.VC-L2-WIDTH-TRUNC]
+severity="error"
+"#,
+    )
+    .unwrap();
+    let handle = ServerHandle::spawn(ServerConfig::default()).unwrap();
+    let call = |method: &str, params: Value| {
+        let mut input = vec![];
+        write_frame(
+            &mut input,
+            &json!({"jsonrpc":"2.0","method":method,"id":1,"params":params}),
+        )
+        .unwrap();
+        let mut out = vec![];
+        serve_stream(std::io::Cursor::new(input), &mut out, handle.clone()).unwrap();
+        let mut slice = &out[..];
+        let mut frames = vec![];
+        while let Some(msg) = read_frame(&mut slice).unwrap() {
+            frames.push(msg);
+        }
+        assert_eq!(frames.iter().filter(|m| m.get("id").is_some()).count(), 1);
+        frames
+    };
+    assert_eq!(
+        call(
+            "vericore/workspace/configure",
+            json!({"root_dir":dir,"source_files":[source]})
+        )[0]["result"]["ok"],
+        true
+    );
+    let get_policy = || call("vericore/workspace/getPolicy", json!({}))[0]["result"].clone();
+    let before = get_policy();
+    assert_eq!(before["policy"]["profile"], "LINT_RTL");
+    let built = call("vericore/workspace/buildIndex", json!({}));
+    assert_eq!(built[0]["result"]["state"], "running");
+    assert_eq!(built[1]["method"], "vericore/workspace/analysisFinished");
+    assert_eq!(built[1]["params"]["state"], "completed");
+    assert_eq!(built[1]["params"]["job_id"], built[0]["result"]["job_id"]);
+    assert_eq!(built[2]["params"]["diagnostics"][0]["severity"], 1);
+    let diagnostics = || {
+        call(
+            "vericore/analysis/getDiagnostics",
+            json!({"rule_id":"VC-L2-WIDTH-TRUNC"}),
+        )[0]["result"]
+            .clone()
+    };
+    let first = diagnostics();
+    assert_eq!(first["items"][0]["finding"]["severity"], "Error");
+    fs::write(&policy, "[rules.VC-L2-TYPO]\nenabled=false\n").unwrap();
+    let failure = call("vericore/workspace/reloadConstraints", json!({}));
+    assert_eq!(failure[1]["params"]["state"], "failed");
+    assert_eq!(failure[1]["params"]["error"]["code"], -32602);
+    assert_eq!(get_policy(), before);
+    assert_eq!(diagnostics(), first);
+    fs::write(&policy, "[categories.ExpressionWidth]\nenabled=false\n").unwrap();
+    let reload = call(
+        "vericore/workspace/reloadConstraints",
+        json!({"wait_ms":null}),
+    );
+    assert_eq!(reload[0]["result"]["ok"], true);
+    assert_eq!(diagnostics()["total"], 0);
+    assert_eq!(get_policy()["policy"]["profile"], "LINT_RTL_ENHANCED");
+    fs::remove_file(&policy).unwrap();
+    let run = call("vericore/analysis/runLint", json!({}));
+    assert_eq!(run[0]["result"]["total_modules"], 1);
+    assert_eq!(diagnostics()["items"][0]["finding"]["severity"], "Warning");
+    let status = call("vericore/workspace/analysisStatus", json!({}));
+    assert_eq!(status[0]["result"]["state"], "completed");
+    assert_eq!(status[0]["result"]["result"], run[0]["result"]);
+    assert_eq!(
+        call("vericore/workspace/buildIndex", json!({"wait_ms":-1}))[0]["error"]["code"],
+        -32602
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

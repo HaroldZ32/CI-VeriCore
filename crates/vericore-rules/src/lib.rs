@@ -14,8 +14,8 @@ pub mod vhdl_scan;
 
 pub use catalog::{ALL_RULES, RuleCategory, RuleMetadata, RuleTier, lookup_rule};
 pub use config::{
-    ConfigError, ConfigSeverity, DEFAULT_CONFIG_FILENAME, PolicyConfig, RuleOverride,
-    StyleThresholds, discover_config, discover_config_with_home,
+    AnalysisConfig, ConfigError, ConfigSeverity, DEFAULT_CONFIG_FILENAME, LintProfile,
+    PolicyConfig, RuleOverride, StyleThresholds, discover_config, discover_config_with_home,
 };
 pub use engine::RuleEngine;
 pub use finding::{QuickFix, RuleFinding, TextEdit, compute_ast_fingerprint};

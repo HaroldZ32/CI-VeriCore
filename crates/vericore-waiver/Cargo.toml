@@ -9,11 +9,11 @@ rust-version.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
-vericore-ir = { version = "0.1.1", path = "../vericore-ir" }
-vericore-rules = { version = "0.1.1", path = "../vericore-rules" }
+vericore-ir = { version = "0.1.2", path = "../vericore-ir" }
+vericore-rules = { version = "0.1.2", path = "../vericore-rules" }
 
 [dev-dependencies]
-vericore-slang-bridge = { version = "0.1.1", path = "../vericore-slang-bridge" }
+vericore-slang-bridge = { version = "0.1.2", path = "../vericore-slang-bridge" }
 
 [lints]
 workspace = true

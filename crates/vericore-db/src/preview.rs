@@ -1,0 +1,563 @@
+//! Isolated editor analysis. Only commit a module if the rest of the compilation
+//! unit still has the same context, dependencies and source positions.
+use super::{
+    ChildStubInput, ModuleIr, Path, SandboxElabRequest, SlangSession, SourceSpan, VeriCoreDb,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct ModulePreview {
+    pub previous: SourceSpan,
+    pub line_delta: i32,
+    pub source: String,
+    pub ir: ModuleIr,
+    baseline: u64,
+    candidate: Option<u64>,
+    end: SourceSpan,
+    pub trivia_after: Option<u32>,
+}
+
+impl ModulePreview {
+    pub fn shift(&self) -> vericore_ir::span::LineShift<'_> {
+        vericore_ir::span::LineShift {
+            file: &self.previous.file,
+            canonical: &self.ir.source_file,
+            after: self.trivia_after.unwrap_or(self.previous.end_line),
+            delta: self.line_delta,
+        }
+    }
+}
+
+// Only permit complete comment/blank lines. Never classify directives in
+// comments as inert; lint and synthesis pragmas have observable effects.
+fn trivia_change(before: &str, after: &str) -> Option<u32> {
+    let (long, short) = if before.len() > after.len() {
+        (before, after)
+    } else {
+        (after, before)
+    };
+    let mut offset = 0;
+    let mut shared = 0;
+    for (a, b) in long.split_inclusive('\n').zip(short.split_inclusive('\n')) {
+        if a != b {
+            break;
+        }
+        offset += a.len();
+        shared += 1;
+    }
+    let extra = long[offset..].strip_suffix(&short[offset..])?;
+    if !extra.ends_with('\n') || !trivia(extra) || extra.contains(['`', '\\']) {
+        return None;
+    }
+    let lower = extra.to_ascii_lowercase();
+    (![
+        "pragma",
+        "synthesis",
+        "translate",
+        "vericore",
+        "lint",
+        "synopsys",
+        "full_case",
+        "parallel_case",
+    ]
+    .iter()
+    .any(|k| lower.contains(k)))
+    .then_some(shared)
+}
+
+fn trivia(text: &str) -> bool {
+    text.lines().all(|line| {
+        let trimmed = line.trim();
+        trimmed.is_empty() || trimmed.starts_with("//")
+    })
+}
+
+// Replay complete, unchanged file directives before the isolated module.
+// Conditional compilation spanning declarations and multiline macros require
+// the original compilation unit.
+fn preamble(text: &str) -> bool {
+    text.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty()
+            || line.starts_with("//")
+            || (!line.ends_with('\\')
+                && !line.contains("/*")
+                && matches!(
+                    line.split_whitespace().next(),
+                    Some("`define" | "`timescale" | "`default_nettype" | "`include" | "`undef")
+                ))
+    })
+}
+
+fn local_macros(text: &str) -> bool {
+    // A macro *use* can be replayed. Never omit a directive that may change
+    // the interpretation of another declaration.
+    !text.contains('`')
+        || text.split('`').skip(1).all(|tail| {
+            let word = tail
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next();
+            !matches!(
+                word,
+                Some(
+                    "define"
+                        | "undef"
+                        | "undefineall"
+                        | "include"
+                        | "ifdef"
+                        | "ifndef"
+                        | "elsif"
+                        | "else"
+                        | "endif"
+                        | "timescale"
+                        | "default_nettype"
+                        | "line"
+                        | "pragma"
+                        | "resetall"
+                        | "celldefine"
+                        | "endcelldefine"
+                        | "begin_keywords"
+                        | "end_keywords"
+                        | "unconnected_drive"
+                        | "nounconnected_drive"
+                )
+            )
+        })
+}
+
+fn ends_module(text: &str) -> bool {
+    text.lines().next_back().is_some_and(|line| {
+        line.split("//")
+            .next()
+            .is_some_and(|code| code.trim_end().ends_with("endmodule"))
+    })
+}
+
+impl VeriCoreDb {
+    /// For edits inside one independent declaration, use its real line numbers and
+    /// the indexed headers of its children. Fall back to the full compilation unit
+    /// if text outside a module could affect name lookup or preprocessing.
+    pub fn preview_module_edit(&self, path: &Path, text: &str) -> Option<ModulePreview> {
+        self.preview_module_edit_cancellable(path, text, &AtomicBool::new(false))
+    }
+
+    /// Slang calls run to completion. Check for superseding input between stages.
+    pub fn preview_module_edit_cancellable(
+        &self,
+        path: &Path,
+        text: &str,
+        cancelled: &AtomicBool,
+    ) -> Option<ModulePreview> {
+        let record = self.file_records.get(path)?;
+        let summary = &record.summary;
+        let original = self.file_contents.get(path)?;
+        if summary.module_spans.len() < 2
+            || summary.module_spans.len() != summary.declared_modules.len()
+            || !summary.declared_packages.is_empty()
+            || !summary.referenced_packages.is_empty()
+            || original == text
+            || cancelled.load(Ordering::Acquire)
+        {
+            return None;
+        }
+
+        let mut lines = vec![0];
+        lines.extend(original.match_indices('\n').map(|(idx, _)| idx + 1));
+        lines.push(original.len());
+        let first = summary.module_spans.first()?.start_line.checked_sub(1)? as usize;
+        let prefix = original.get(..*lines.get(first)?)?;
+        if !preamble(prefix) {
+            return None;
+        }
+        let mut previous_end = prefix.len();
+        let mut changed = None;
+        for (span, stub) in summary.module_spans.iter().zip(&summary.module_stubs) {
+            let start = *lines.get(span.start_line.checked_sub(1)? as usize)?;
+            let end = *lines.get(span.end_line as usize)?;
+            if !trivia(original.get(previous_end..start)?) {
+                return None;
+            }
+            let block = original.get(start..end)?;
+            if !block.trim_start().starts_with("module ")
+                || !ends_module(block)
+                || !local_macros(block)
+            {
+                return None;
+            }
+            previous_end = end;
+            if changed.is_none() && text.get(start..end) != Some(block) {
+                let suffix = &original[end..];
+                let body = text
+                    .strip_prefix(&original[..start])?
+                    .strip_suffix(suffix)?;
+                if !body.trim_start().starts_with("module ")
+                    || !ends_module(body)
+                    || !local_macros(body)
+                    || (end < original.len() && !body.ends_with('\n'))
+                {
+                    return None;
+                }
+                changed = Some((span, stub, body));
+            }
+        }
+        if !trivia(&original[previous_end..]) {
+            return None;
+        }
+        let (span, stub, body) = changed?;
+        // A new preprocessor use needs a known environment. Unknown uses
+        // require normal compilation-unit diagnostics.
+        if body.contains('`') && !prefix.contains('`') && self.config.defines.is_empty() {
+            return None;
+        }
+        let name = &stub.module_name;
+        // Slang attaches leading comments to the first rendered stub. Keep
+        // these comments on the original first declaration only.
+        let mut source = String::new();
+        for line in prefix.split_inclusive('\n') {
+            if span.start_line as usize > first + 1 && line.trim_start().starts_with("//") {
+                source.push('\n');
+            } else {
+                source.push_str(line);
+            }
+        }
+        source.push_str(&"\n".repeat((span.start_line as usize - 1).checked_sub(first)?));
+        source.push_str(body);
+        let mut session = SlangSession::new().ok()?;
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let dirs: Vec<_> = self.include_dir_strs.iter().map(String::as_str).collect();
+        let defs: Vec<_> = self.config.defines.iter().map(String::as_str).collect();
+        let parsed = session
+            .upsert_file(&record.path_str, &source, &dirs, &defs)
+            .ok()?;
+        if cancelled.load(Ordering::Acquire)
+            || parsed.declared_modules.as_slice() != std::slice::from_ref(name)
+            || !parsed.referenced_packages.is_empty()
+            || !parsed.declared_packages.is_empty()
+            || parsed.module_spans.first()?.end_line as usize != source.lines().count()
+        {
+            return None;
+        }
+        let children: Vec<_> = parsed
+            .instantiated_modules
+            .iter()
+            .filter(|child| *child != name)
+            .filter_map(|child| self.module_stubs.get(child))
+            .map(|stub| ChildStubInput {
+                module_name: &stub.module_name,
+                stub_text: &stub.stub_text,
+                stub_text_hash: stub.stub_text_hash,
+            })
+            .collect();
+        let mut ir = session
+            .elaborate_module_sandbox(SandboxElabRequest {
+                target_module: name,
+                target_file: &record.path_str,
+                package_files: &[],
+                child_stubs: &children,
+                param_overrides: &[],
+            })
+            .ok()?;
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let end = parsed.module_spans.first()?;
+        let delta = end.end_line as i32 - span.end_line as i32;
+        // A line-dependent built-in (possibly hidden in a macro expansion)
+        // or an included source requires a fresh compilation unit.
+        let movable = delta == 0
+            || (!original.contains("`__LINE__")
+                && !prefix.contains("`include")
+                && self.config.defines.iter().all(|d| !d.contains("`__LINE__"))
+                && summary
+                    .declared_modules
+                    .iter()
+                    .all(|m| self.irs.contains_key(m)));
+        let trivia_after = (delta != 0 && movable)
+            .then(|| trivia_change(original, text))
+            .flatten();
+        let stable = movable
+            && end.start_line == span.start_line
+            && parsed.module_stubs.as_slice() == std::slice::from_ref(stub)
+            && summary.module_children.get(name) == parsed.module_children.get(name)
+            && summary.diagnostics.is_empty()
+            && parsed.diagnostics.is_empty()
+            && self
+                .irs
+                .get(name)
+                .is_some_and(|old| old.ilm == ir.ilm && old.diagnostics == ir.diagnostics)
+            && self.dag.module_to_file.get(name).is_some_and(|p| p == path)
+            // A parent in this compilation unit can carry its own diagnostics
+            // at the child's source location. Preserve their hierarchy.
+            && !summary.declared_modules.iter().filter(|m| *m != name)
+                .filter_map(|m| self.irs.get(m)).flat_map(|m| &m.diagnostics)
+                .any(|d| (span.start_line..=span.end_line).contains(&d.span.start_line))
+            && !self
+                .file_diagnostics(path)
+                .any(|d| d.severity == super::DiagSeverity::Error)
+            && !ir
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == super::DiagSeverity::Error);
+        for diag in parsed.diagnostics {
+            if !ir.diagnostics.contains(&diag) {
+                ir.diagnostics.push(diag);
+            }
+        }
+        self.filter_blackbox_diagnostics(&mut ir);
+        Some(ModulePreview {
+            previous: span.clone(),
+            baseline: record.content_hash,
+            candidate: stable.then(|| super::fnv1a_64(text.as_bytes())),
+            end: end.clone(),
+            line_delta: delta,
+            trivia_after,
+            source,
+            ir,
+        })
+    }
+
+    /// Reuse an isolated elaboration without installing its partial syntax tree.
+    /// Lazily reload the complete text if a later elaboration needs that tree.
+    pub fn commit_module_preview(
+        &mut self,
+        path: &Path,
+        text: &str,
+        preview: &ModulePreview,
+    ) -> bool {
+        let Some(hash) = preview.candidate else {
+            return false;
+        };
+        let Some(record) = self.file_records.get_mut(path) else {
+            return false;
+        };
+        if record.content_hash != preview.baseline
+            || super::fnv1a_64(text.as_bytes()) != hash
+            || preview.ir.source_file != record.path_str
+        {
+            return false;
+        }
+        let Some(span) = record
+            .summary
+            .module_spans
+            .iter_mut()
+            .find(|s| **s == preview.previous)
+        else {
+            return false;
+        };
+        if preview.line_delta != 0 {
+            let shift = preview.shift();
+            for (decl, stub) in record
+                .summary
+                .module_spans
+                .iter_mut()
+                .zip(&mut record.summary.module_stubs)
+            {
+                let name = &stub.module_name;
+                if name == &preview.ir.module_name {
+                    *decl = preview.end.clone();
+                    continue;
+                }
+                shift.apply(decl);
+                for port in &mut stub.ports {
+                    shift.apply(&mut port.span);
+                }
+                if let Some(stored) = self.module_stubs.get_mut(name) {
+                    stored.stub = stub.clone();
+                }
+                if let Some(ir) = self.irs.get_mut(name) {
+                    ir.relocate(shift);
+                    self.ilms.insert(name.clone(), ir.ilm.clone());
+                }
+                self.cached_diagnostics.remove(name);
+            }
+            self.specialized_irs
+                .retain(|(name, _), _| !record.summary.declared_modules.contains(name));
+        } else {
+            *span = preview.end.clone();
+        }
+        record.content_hash = hash;
+        record.summary.content_hash = hash;
+        self.file_contents.insert(path.to_owned(), text.to_owned());
+        self.main_session_files.remove(path);
+        self.unsaved_files.insert(path.to_owned());
+        let name = &preview.ir.module_name;
+        self.specialized_irs.retain(|(m, _), _| m != name);
+        self.cached_diagnostics.remove(name);
+        if self.irs.get(name) != Some(&preview.ir) {
+            self.irs.insert(name.clone(), preview.ir.clone());
+        }
+        true
+    }
+}
+
+/// Editor compilation prepared away from the database owner. It cannot
+/// mutate the live DAG, IR or caches until the owner accepts its generation.
+pub struct PreparedEdit {
+    pub(super) baseline: u64,
+    pub(super) summary: super::FileParseSummary,
+    pub(super) modules: std::collections::BTreeMap<String, ModuleIr>,
+}
+
+impl PreparedEdit {
+    /// An ordered, complete file is required for file-scoped scans. A
+    /// partial dependency cone must be combined with the live siblings first.
+    pub fn complete_modules(&self) -> Option<Vec<&ModuleIr>> {
+        (self.modules.len() == self.summary.declared_modules.len())
+            .then(|| self.modules.values().collect())
+    }
+}
+
+impl VeriCoreDb {
+    /// Snapshot only the compilation unit and its imported stubs. Create the
+    /// FFI session on the worker; no Slang object crosses a thread boundary.
+    pub fn prepare_editor_edit(
+        &self,
+        path: &Path,
+        text: String,
+        preview: &ModulePreview,
+    ) -> Option<impl FnOnce(&AtomicBool) -> Option<PreparedEdit> + Send + 'static> {
+        let record = self.file_records.get(path)?;
+        let old = record.summary.clone();
+        let baseline = record.content_hash;
+        let target = preview.ir.module_name.clone();
+        let task = self.prepare_parallel_elab_task(&target, path).ok()?;
+        if !task.package_files.is_empty() {
+            return None;
+        }
+        let dirs = self.include_dir_strs.clone();
+        let defs = self.config.defines.clone();
+        let mut affected = std::collections::BTreeSet::new();
+        let mut work = vec![target];
+        while let Some(name) = work.pop() {
+            if affected.insert(name.clone())
+                && let Some(parents) = self.dag.parents.get(&name)
+            {
+                work.extend(
+                    parents
+                        .iter()
+                        .filter(|m| old.declared_modules.contains(m))
+                        .cloned(),
+                );
+            }
+        }
+        let movable = !text.contains("`__LINE__")
+            && !text.contains("`include")
+            && !defs.iter().any(|s| s.contains("`__LINE__"));
+        let jobs = match self.config.jobs {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            n => n,
+        }
+        .min(4);
+        Some(move |cancelled: &AtomicBool| {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            let mut session = SlangSession::new().ok()?;
+            let dirs: Vec<_> = dirs.iter().map(String::as_str).collect();
+            let defs: Vec<_> = defs.iter().map(String::as_str).collect();
+            let summary = session
+                .upsert_file(&task.target_path_str, &text, &dirs, &defs)
+                .ok()?;
+            if old.declared_modules != summary.declared_modules
+                || summary.instantiated_modules != old.instantiated_modules
+                || !summary.declared_packages.is_empty()
+                || !summary.referenced_packages.is_empty()
+            {
+                return None;
+            }
+            let local = movable
+                && old.diagnostics.is_empty()
+                && summary.diagnostics.is_empty()
+                && old.module_children == summary.module_children
+                && old.module_stubs.len() == summary.module_stubs.len()
+                && old
+                    .module_stubs
+                    .iter()
+                    .zip(&summary.module_stubs)
+                    .all(|(a, b)| {
+                        a.module_name == b.module_name
+                            && a.raw_header_sv.is_some()
+                            && a.raw_header_sv == b.raw_header_sv
+                    });
+            let children: Vec<_> = task
+                .child_stubs
+                .iter()
+                .map(|(module_name, stub_text, hash)| ChildStubInput {
+                    module_name,
+                    stub_text,
+                    stub_text_hash: *hash,
+                })
+                .collect();
+            let names: Vec<_> = summary
+                .declared_modules
+                .iter()
+                .filter(|name| !local || affected.contains(*name))
+                .collect();
+            // Interleave ancestors of different depths. Keep a single parse
+            // per lane and stop between calls into the non-interruptible FFI.
+            let lanes = jobs.min((names.len() / 4).max(1));
+            let run = |session: &mut SlangSession, lane| {
+                let mut modules = std::collections::BTreeMap::new();
+                for name in names.iter().skip(lane).step_by(lanes).copied() {
+                    if cancelled.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let ir = session
+                        .elaborate_module_sandbox(SandboxElabRequest {
+                            target_module: name,
+                            target_file: &task.target_path_str,
+                            package_files: &[],
+                            child_stubs: &children,
+                            param_overrides: &[],
+                        })
+                        .ok()?;
+                    modules.insert(name.clone(), ir);
+                }
+                Some(modules)
+            };
+            let modules = std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for lane in 1..lanes {
+                    let compile = || {
+                        if cancelled.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let mut session = SlangSession::new().ok()?;
+                        session
+                            .upsert_file(&task.target_path_str, &text, &dirs, &defs)
+                            .ok()?;
+                        Some(session)
+                    };
+                    let run = &run;
+                    workers.push(
+                        std::thread::Builder::new()
+                            .name("vericore-ancestor".into())
+                            .spawn_scoped(scope, move || run(&mut compile()?, lane))
+                            .ok()?,
+                    );
+                }
+                let mut modules = run(&mut session, 0)?;
+                for worker in workers {
+                    modules.extend(worker.join().ok()??);
+                }
+                Some(modules)
+            })?;
+            Some(PreparedEdit {
+                baseline,
+                summary,
+                modules,
+            })
+        })
+    }
+
+    pub fn accept_editor_edit(
+        &mut self,
+        path: &Path,
+        text: &str,
+        prepared: PreparedEdit,
+        persist: bool,
+    ) -> Result<super::EditReport, super::DbError> {
+        self.apply_edit(path, text, persist, None, Some(prepared))
+    }
+}

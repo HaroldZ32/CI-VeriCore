@@ -28,7 +28,7 @@ pub(crate) fn analyze_connectivity(
     ilms: &BTreeMap<String, LintIlm>,
     lib_db: Option<&LibDb>,
     constraints: Option<&ConstraintSet>,
-    sources: &BTreeMap<String, String>,
+    sources: &mut vericore_ir::span::SourceLines<'_>,
     issues: &mut GraphIssues,
 ) {
     let mut seen_unconstrained_mods: HashSet<&str> = HashSet::new();
@@ -387,13 +387,10 @@ fn check_const_flops(
     inst: &InstNode,
     ir: &ModuleIr,
     const_nets: &HashMap<String, String>,
-    sources: &BTreeMap<String, String>,
+    sources: &mut vericore_ir::span::SourceLines<'_>,
     issues: &mut GraphIssues,
 ) {
-    let src_lines: Vec<&str> = sources
-        .get(&ir.source_file)
-        .map(|s| s.lines().collect())
-        .unwrap_or_default();
+    let src_lines = sources.get(&ir.source_file);
 
     // Group sequential drivers by target_net.
     let mut seq_by_target: BTreeMap<&str, Vec<&vericore_ir::BitDriverEdge>> = BTreeMap::new();

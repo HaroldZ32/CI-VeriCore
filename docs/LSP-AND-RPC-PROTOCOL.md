@@ -56,7 +56,9 @@ ssh -N -L 9257:127.0.0.1:9257 user@eda-server
 
 ## 2. 标准 LSP 3.17 能力清单
 
-- **文档同步**。`textDocument/didOpen`、`didChange` 和 `didSave` 可以触发增量分析并推送 `textDocument/publishDiagnostics`。服务端声明全文同步，`didChange` 需发送完整文档。`didClose` 释放编辑器缓冲区。
+增量分析的实现边界和验证方法见[增量分析路线](INCREMENTAL-ROADMAP.md)。
+
+- **文档同步**使用 LSP 增量模式。服务端声明 `textDocumentSync.change = 2`、`openClose = true` 和 `save.includeText = false`。
 - **跨工程导航与重构**：`textDocument/definition`、`declaration`、`references`、`rename`（重命名子模块端口时联动更新所有父模块 `.port(...)` 例化点）、`documentSymbol`、`workspace/symbol`。
 - **EDA 增强悬停与内联提示**：`textDocument/hover`（展示类型、展开后位宽、Clock/Reset 角色、驱动与负载数）、`textDocument/inlayHint`。
 - **抗残缺语法容错补全**：`textDocument/completion`（触发字符 `.` 与 `:`，可在当前行尚未写完时基于缓存 `Lint-ILM` 补全子模块未连端口、包成员与局部信号）。
@@ -64,6 +66,32 @@ ssh -N -L 9257:127.0.0.1:9257 user@eda-server
 - **外挂代码格式化（可选）**：`textDocument/formatting` 委托给外部可选子进程 `verible-verilog-format` 或 `slang-format`。发现优先级严格为：**`--formatter` / RPC 显式路径 > `bundled` > `local checkout` > `PATH` > `VERICORE_FORMATTER` 环境变量**。未安装时优雅返回空编辑数组，绝不报错；子进程超时或 `EPIPE` 时安全强杀并降级，绝不拖垮主进程。
 
 ---
+
+### 编辑、保存和诊断的时序
+
+1. 打开文件时用 `textDocument/didOpen` 发送全文和版本号。每次 `didChange` 递增版本号。一个通知内的多处 `contentChanges` 按数组顺序应用，每一项的 `range` 基于前一项修改后的文本，行号从 0 开始，列按 UTF-16 码元计数。兼容旧客户端发送的无 `range` 全文替换。
+2. 编辑器按 URI 接收 `textDocument/publishDiagnostics`。同一版本可收到多次通知，先显示语法和局部检查，跨模块检查完成后再收到包含局部结果的完整列表。每次用整个数组替换，空数组清除诊断。丢弃早于本地文档版本的推送，同一版本按接收顺序更新。连续编辑时允许跳过中间版本，客户端无需等每次编辑的通知。
+3. 保存时发送 `didSave` 即可。若当前版本已在分析，保存会复用该任务。后台完成后可主动推送，客户端无需轮询。关闭时发送 `didClose` 释放缓冲区并清除当前诊断。
+4. 悬停、跳转和补全可以在跨模块检查完成前返回。RPC 请求按 `id` 匹配响应。需要工作区完整快照时可调用 `vericore/analysis/getDiagnostics` 或 `vericore/hierarchy/getTree`，它们可能等待最新编辑完成。可以通过标准 `$/cancelRequest` 取消仍在等待的请求。
+
+在第 2 行第 10 列前插入逗号的范围编辑示例如下。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "textDocument/didChange",
+  "params": {
+    "textDocument": { "uri": "file:///proj/leaf.sv", "version": 7 },
+    "contentChanges": [{
+      "range": {
+        "start": { "line": 1, "character": 9 },
+        "end": { "line": 1, "character": 9 }
+      },
+      "text": ","
+    }]
+  }
+}
+```
 
 ### 从被跳过的 IP 恢复到明文 Stub
 
@@ -101,13 +129,30 @@ sequenceDiagram
 
 ## 3. `vericore/*` JSON-RPC 2.0 扩展方法参考
 
+### 全工程任务与等待时间
+
+通过 daemon 的 stdio、TCP 或 Unix socket 调用 `vericore/workspace/buildIndex`、`vericore/analysis/runLint`、`vericore/workspace/reloadConstraints` 时，可以选择后台执行。默认保留同步返回行为，不设引擎总时限。对只理解同步响应的客户端，请保留默认值。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"vericore/workspace/buildIndex","params":{"wait_ms":1000}}
+```
+
+- `wait_ms` 为非负整数，优先于当前已加载配置中的 `[analysis].rpc_wait_ms`。传 `null` 本次同步等待，传 `0` 立即返回任务号。正数表示最多同步等待的毫秒数。未超过等待时间时仍返回原始结果。
+- 超过等待时间时，响应中的 `result` 包含 `state: "running"`、`job_id`、`method`、`phase`、`elapsed_ms`。该响应只确认任务已接收。不要重复建索引或把任务接收当成检查通过。
+- 调用 `vericore/workspace/analysisStatus` 查询最近一次任务。状态为 `idle`、`running`、`completed` 或 `failed`。阶段依次可见 `queued`、`inputs`、`index`、`symbols`、`modules`、`design`、`diagnostics`，刷新可能只经过部分阶段。时间为整个任务经过的毫秒数，阶段长时间不变时仍可查询。
+- 后台任务结束后，发起连接收到一次 `vericore/workspace/analysisFinished` 通知。`params` 包含同一任务号和最终状态，成功时 `params.result` 是原始摘要，随后推送文件诊断。失败时读取 `params.error`。按任务号关联通知，状态查询只保留最新任务。
+- 运行期间，相同方法及相同参数的重复请求复用该任务，比较时忽略 `wait_ms`。其他需要工作区的请求返回 `-32002`，`error.data` 包含进度。请等任务完成再查询诊断。发起连接的文档通知会排队，队列有界。分析仍由工作区线程执行，进度查询独立于该线程。
+- 启动命令指定 `--filelist` 时，预加载在 RPC 会话建立前同步执行。需要观察首次加载进度时，先启动空 daemon，再调用 `configure` 和 `buildIndex`。嵌入式同步 API 不会提前返回任务号。外部宿主的请求超时由宿主自行控制。
+
 ### 3.1 工作区与工艺库管理（`vericore/workspace/*`）
 
 | 方法 | 请求参数关键字段 | 返回说明 |
 | :--- | :--- | :--- |
 | `vericore/workspace/configure` | `root_dir`, `cache_dir`, `filelist`, `source_files`, `vhdl_files`, `include_dirs`, `defines`, `lib_files`, `lib_dirs`, `libdb_files`, `sgdc_files`, `vcilm_files`, `vcilm_dirs`, `top_modules`, `jobs`, `allow_blackbox`, `policy_path`, `waiver_path`, `formatter_bin`, `yosys_bin`, `formal_solver_bin`, `formal_max_depth`, `formal_timeout_sec`, `formal_max_mem_mb`, `formal_artifact_dir`, `formal_on_save`, `vhdl_worker_bin`, `ghdl_bin`, `vhdl_std`, `vhdl_timeout_sec` | `{ "ok": true }` |
-| `vericore/workspace/buildIndex` | `{}` | 触发全工程冷/热索引并推送全部文件诊断，返回 `{ total_modules, cache_hits, cache_misses, abstracted_modules, vhdl_entities, vhdl_backend, elapsed_ms, active_findings, waived_findings, clusters, lib_cells, revision }` |
-| `vericore/workspace/reloadConstraints` | `policy_path`, `waiver_path`, `sgdc_files` | 热重载策略、Waiver 与 SGDC 约束并重算推送诊断 |
+| `vericore/workspace/getPolicy` | `{}` | 当前工程 `policy` 和所有规则的生效开关、严重度 `rules` |
+| `vericore/workspace/analysisStatus` | `{}` | 最近一次全工程任务的状态与进度 |
+| `vericore/workspace/buildIndex` | `wait_ms`（可选） | 触发全工程冷/热索引并推送全部文件诊断，返回 `{ total_modules, cache_hits, cache_misses, abstracted_modules, vhdl_entities, vhdl_backend, elapsed_ms, active_findings, waived_findings, clusters, lib_cells, revision }` |
+| `vericore/workspace/reloadConstraints` | `wait_ms`, `policy_path`（传 `null` 恢复自动发现）, `waiver_path`, `sgdc_files` | 热重载策略、Waiver 与 SGDC 约束并重算推送诊断 |
 | `vericore/workspace/compileLibdb` | `lib_files`, `lib_dirs`, `output_path` | 编译 `.lib` 为 `.libdb` 并立即加载进当前会话，返回 `{ ok, stats }` |
 | `vericore/workspace/exportIlm` | `module`, `output_path`（可选）, `include_waivers`（默认 `true`） | 对已展开子系统合成跨层级 `.vcilm` 抽象模型（含传递性穿透矩阵、时钟复位角色、常量输出、逻辑深度与内嵌 Waiver）并可选落盘，返回 `{ ok, module_name, output_path, ports, feedthroughs, clock_reset_roles, const_outputs, embedded_waivers, abstracted_module_count, max_internal_comb_depth, interface_hash, summary_hash }` |
 | `vericore/workspace/toolchainStatus` | `{}` | 汇报可选外挂工具（Formatter / Formal Worker + `formal_detail` / VHDL Worker + `vhdl_detail`）发现来源与可用状态（严格按 `explicit > bundled > local checkout > PATH > env`） |
@@ -124,6 +169,7 @@ sequenceDiagram
 
 | 方法 | 请求参数关键字段 | 返回说明 |
 | :--- | :--- | :--- |
+| `vericore/analysis/runLint` | `wait_ms`（可选） | 重新读取工程输入，应用未保存缓冲区并执行全工程静态 Lint，返回与 `buildIndex` 相同的摘要 |
 | `vericore/analysis/getDiagnostics` | `include_waived`, `rule_id`, `hier_prefix`, `offset`, `limit` | 分页拉取诊断列表（适配大规模工程虚拟滚动表格） |
 | `vericore/analysis/getRootCauseClusters` | `{}` | 返回 Graph-RCA 折叠后的全部 `RootCauseCluster`（含根因诊断索引、衍生索引与波及模块） |
 | `vericore/analysis/getConeOfInfluence` | `hier_path`, `direction` (`"fanin"`/`"fanout"`/`"both"`/`"loop"`), `max_depth`, `max_nodes` | 返回带源码 `SourceSpan` 的轻量化局部逻辑锥 `{ anchor, direction, nodes, edges }`，供外部原理图或 LLM 插件消费 |

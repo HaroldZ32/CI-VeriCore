@@ -79,7 +79,31 @@ fn build_graph_with_opts(
         irs.insert((*mod_name).to_string(), ir);
     }
 
-    DesignGraph::build(&irs, &ilms, lib_db, constraints, &sources, tops, opts)
+    let cold = DesignGraph::build(&irs, &ilms, lib_db, constraints, &sources, tops, opts);
+    let mut cache = vericore_graph::IncrementalGraph::default();
+    for dirty in [
+        Default::default(),
+        std::collections::BTreeSet::from([modules[0].0.to_owned()]),
+        Default::default(),
+    ] {
+        let live = cache
+            .update(
+                &irs,
+                &ilms,
+                lib_db,
+                constraints,
+                &sources,
+                tops,
+                opts,
+                &dirty,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(live.edges, cold.edges);
+        assert_eq!(live.node_spans, cold.node_spans);
+        assert_eq!(live.issues, cold.issues);
+    }
+    cold
 }
 
 #[test]
@@ -1003,4 +1027,81 @@ endmodule
         "standard cell marked dont_use must still fire DontUseCell: {:?}",
         g_bad.issues.dont_use_cells
     );
+}
+
+#[test]
+fn cached_scc_split_merge_and_interrupted_update_match_cold_build() {
+    let mut session = SlangSession::new().unwrap();
+    let mut cache = vericore_graph::IncrementalGraph::default();
+    let opts = GraphBuildOptions {
+        max_logic_depth: 1,
+        ..Default::default()
+    };
+    let mut irs = BTreeMap::new();
+    let mut ilms = BTreeMap::new();
+    let mut sources = BTreeMap::new();
+    for (step, rhs) in ["a", "z", "b", "z", "a"].into_iter().enumerate() {
+        for name in ["edited", "independent"] {
+            if step > 0 && name == "independent" {
+                continue;
+            }
+            let file = format!("{name}.sv");
+            let src = format!(
+                "module {name}(input logic a,b,output logic y,z);\nassign y = ~{rhs};\nassign z = y & b;\nendmodule\n"
+            );
+            session.upsert_file(&file, &src, &[], &[]).unwrap();
+            let ir = session
+                .elaborate_module_sandbox(SandboxElabRequest {
+                    target_module: name,
+                    target_file: &file,
+                    package_files: &[],
+                    child_stubs: &[],
+                    param_overrides: &[],
+                })
+                .unwrap();
+            ilms.insert(name.to_owned(), ir.ilm.clone());
+            irs.insert(name.to_owned(), ir);
+            sources.insert(file, src);
+        }
+        let dirty = std::collections::BTreeSet::from(["edited".to_string()]);
+        if step == 2 {
+            let calls = std::cell::Cell::new(0);
+            assert!(
+                cache
+                    .update(
+                        &irs,
+                        &ilms,
+                        None,
+                        None,
+                        &sources,
+                        &[],
+                        &opts,
+                        &dirty,
+                        || {
+                            calls.set(calls.get() + 1);
+                            calls.get() > 1
+                        }
+                    )
+                    .is_none()
+            );
+        }
+        let live = cache
+            .update(
+                &irs,
+                &ilms,
+                None,
+                None,
+                &sources,
+                &[],
+                &opts,
+                &dirty,
+                || false,
+            )
+            .unwrap();
+        let cold = DesignGraph::build(&irs, &ilms, None, None, &sources, &[], &opts);
+        assert_eq!(!live.issues.comb_loops.is_empty(), rhs == "z");
+        assert_eq!(live.issues, cold.issues);
+        assert_eq!(live.edges, cold.edges);
+        assert_eq!(live.node_spans, cold.node_spans);
+    }
 }

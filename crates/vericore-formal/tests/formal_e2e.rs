@@ -228,10 +228,11 @@ exit 0\n",
     };
     let sat_engine = FormalEngine::new(sat_cfg);
 
-    // 1..4: Safety checks (OOB, DivByZero, CaseFullParallel, TristateContention) via rIC3 BTOR2 witness -> VCD.
+    // Safety checks (OOB, DivByZero, overflow, CaseFullParallel, TristateContention) via rIC3 BTOR2 witness -> VCD.
     for (mod_name, file, expected_rule) in [
         ("oob_bug", "oob_bug.sv", "VC-L4-DYNAMIC-OOB"),
         ("div_bug", "div_bug.sv", "VC-L4-DIV-BY-ZERO"),
+        ("overflow_bug", "overflow_bug.sv", "VC-L4-ARITH-OVERFLOW"),
         ("case_bug", "case_bug.sv", "VC-L4-CASE-FULL-PARALLEL"),
         (
             "tristate_bug",
@@ -274,11 +275,12 @@ exit 0\n",
         assert!(vcd_raw.contains("$scope module"));
     }
 
-    // 5: Dead branch reachability cover (`VC-L4-DEAD-BRANCH`) via yosys-smtbmc named cover log.
+    // Dead branch reachability cover (`VC-L4-DEAD-BRANCH`) via yosys-smtbmc named cover log.
     let fake_smtbmc = write_exec_script(
         &dir,
         "yosys-smtbmc",
         "#!/bin/sh\n\
+[ \"$1\" = -c ] || exit 2\n\
 echo 'Unreached cover statement in dead_branch_bug: vc_prop_dead_0'\n\
 exit 1\n",
     );
@@ -309,7 +311,7 @@ exit 1\n",
         dead_rep.findings
     );
 
-    // Negative fixtures: clean OOB and clean Div produce zero synthesized hazard properties -> 0 findings!
+    // Negative fixtures must keep clean designs silent.
     let fake_ric3_unsat = write_exec_script(&dir, "rIC3_unsat", "#!/bin/sh\necho unsat\nexit 0\n");
     let clean_cfg = FormalConfig {
         explicit_yosys: Some(fake_yosys),
@@ -319,7 +321,11 @@ exit 1\n",
         ..FormalConfig::default()
     };
     let clean_engine = FormalEngine::new(clean_cfg);
-    for (mod_name, file) in [("oob_clean", "oob_clean.sv"), ("div_clean", "div_clean.sv")] {
+    for (mod_name, file) in [
+        ("oob_clean", "oob_clean.sv"),
+        ("div_clean", "div_clean.sv"),
+        ("overflow_clean", "overflow_clean.sv"),
+    ] {
         let (path, src) = load_fixture(file);
         let rep = clean_engine.run_module_formal(&FormalModuleRequest {
             module_name: mod_name.to_string(),

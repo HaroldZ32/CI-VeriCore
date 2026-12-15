@@ -8,10 +8,10 @@
 
 ### 1.1 下载与校验
 
-从 [v0.1.1 发布页](https://github.com/HaroldZ32/CI-VeriCore/releases/tag/v0.1.1) 下载 Linux x86-64 压缩包和同名 `.sha256` 文件，在下载目录运行以下命令。后续示例假设已经把解压目录下的 `bin` 加入 `PATH`。
+从 [v0.1.2 发布页](https://github.com/HaroldZ32/CI-VeriCore/releases/tag/v0.1.2) 下载 Linux x86-64 压缩包和同名 `.sha256` 文件，在下载目录运行以下命令。后续示例假设已经把解压目录下的 `bin` 加入 `PATH`。
 
 ```bash
-pkg=ci-vericore-v0.1.1-linux-x86_64
+pkg=ci-vericore-v0.1.2-linux-x86_64
 sha256sum -c "$pkg.tar.gz.sha256" && tar -xzf "$pkg.tar.gz"
 export PATH="$PWD/$pkg/bin:$PATH"
 cat "$pkg/MANIFEST.txt"
@@ -21,7 +21,7 @@ vericore-cli rule-list --format text
 
 ### 1.2 核对 CPU 和系统运行库
 
-发布包的 `MANIFEST.txt` 应包含 `version=v0.1.1` 和 `isa=x86-64-baseline`。Rust、C++ 桥接层和 libslang 均按基线指令集构建。发布工作流用 QEMU 关闭 AVX 等扩展后运行帮助命令和最小 RTL 检查。
+发布包的 `MANIFEST.txt` 应包含 `version=v0.1.2` 和 `isa=x86-64-baseline`。Rust、C++ 桥接层和 libslang 均按基线指令集构建。发布工作流用 QEMU 关闭 AVX 等扩展后运行帮助命令和最小 RTL 检查。
 
 如果启动时提示缺少 `GLIBC_*` 或 `GLIBCXX_*`，请用 `ldd "$pkg/bin/vericore-cli"` 核对动态库，并使用兼容的容器或平台运行时。CPU 兼容性与系统库版本需要分别确认。自行打包时请使用第 7.3 节的脚本，`--skip-build` 会把指令集标记为 `unverified`。
 
@@ -251,10 +251,10 @@ vericore-cli ci-run \
 
 在 Linux x86-64 构建机的仓库根目录执行以下命令。最后一步需要安装 qemu-user。
 ```bash
-bash scripts/package-release.sh --version v0.1.1 --out-dir dist
-bash scripts/check-release-x86-64.sh dist/ci-vericore-v0.1.1-linux-x86_64.tar.gz
+bash scripts/package-release.sh --version v0.1.2 --out-dir dist
+bash scripts/check-release-x86-64.sh dist/ci-vericore-v0.1.2-linux-x86_64.tar.gz
 ```
-产出 `dist/ci-vericore-v0.1.1-linux-x86_64.tar.gz`（含 `$ORIGIN/../lib` 相对 RPATH、`bin/vericore-cli`、`bin/vericore-daemon` 包装脚本）、`.sha256` 校验文件及 `dist/evidence/v0.1.1/AC-MATRIX.md`。
+产出 `dist/ci-vericore-v0.1.2-linux-x86_64.tar.gz`（含 `$ORIGIN/../lib` 相对 RPATH、`bin/vericore-cli`、`bin/vericore-daemon` 包装脚本）、`.sha256` 校验文件及 `dist/evidence/v0.1.2/AC-MATRIX.md`。
 
 ---
 

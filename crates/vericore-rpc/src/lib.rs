@@ -2,9 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod analysis;
 pub mod framing;
+mod jobs;
 pub mod sarif;
 pub mod server;
+mod text_sync;
 pub mod transport;
 
 pub use framing::{read_frame, write_frame};

@@ -225,3 +225,229 @@ fn shared_filelist_skips_opaque_sources_and_preserves_real_errors() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("missing.v"));
     let _ = fs::remove_dir_all(ws);
 }
+
+#[test]
+fn frontend_errors_reach_cli_rpc_and_editor_and_clear_on_repair() {
+    use serde_json::{Value, json};
+    use vericore_rpc::{ServerConfig, VeriCoreServer, path_to_uri};
+
+    const CLEAN: &str = "module leaf(\n  input logic a,\n  input logic b,\n  output logic y\n);\n  assign y = a & b;\nendmodule\n";
+    let dir = make_temp_dir("frontend");
+    let file = dir.join("leaf.sv");
+    let fl = dir.join("rtl.f");
+    fs::write(&fl, "leaf.sv\n").unwrap();
+    let uri = path_to_uri(&file);
+    let mut server = VeriCoreServer::new(ServerConfig {
+        filelist: Some(fl.clone()),
+        ..ServerConfig::default()
+    });
+    let doc = json!({"uri":uri});
+    let check = |server: &mut VeriCoreServer, messages: &[Value], expected: Option<&str>| {
+        let push = messages.iter().find(|m| m["params"]["uri"] == uri).unwrap();
+        let diags = push["params"]["diagnostics"].as_array().unwrap();
+        let (reply, _) = server.handle_message(json!({
+            "jsonrpc":"2.0","id":2,"method":"vericore/analysis/getDiagnostics",
+            "params":{"rule_id":"VC-L1-SYNTAX-ERR"}
+        }));
+        let items = reply[0]["result"]["items"].as_array().unwrap();
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d["code"] == "VC-L1-SYNTAX-ERR")
+            .collect();
+        assert_eq!(items.len(), errors.len(), "{diags:?} {items:?}");
+        if let Some(needle) = expected {
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d["message"].as_str().unwrap().contains(needle)),
+                "missing {needle} in {diags:?}"
+            );
+        } else {
+            assert!(errors.is_empty(), "{diags:?}");
+        }
+        for d in errors {
+            assert_eq!(d["severity"], 1);
+            let matching = items
+                .iter()
+                .filter(|item| {
+                    let f = &item["finding"];
+                    f["message"] == d["message"]
+                        && f["severity"] == "Error"
+                        && f["span"]["start_line"].as_u64().unwrap()
+                            == d["range"]["start"]["line"].as_u64().unwrap() + 1
+                        && f["span"]["start_col"].as_u64().unwrap()
+                            == d["range"]["start"]["character"].as_u64().unwrap() + 1
+                })
+                .count();
+            assert_eq!(matching, 1, "missing or duplicated {d}");
+        }
+    };
+    for (from, to, expected) in [
+        ("a,", "a", "expected ','"),
+        ("b,", "b", "expected ','"),
+        ("b;", "b", "expected ';'"),
+        (");", ")", "expected ';'"),
+        ("a & b", "a &", "expected expression"),
+        ("a & b", "(a & b", "expected ')'"),
+        ("a & b", "a & missing_sig", "undeclared identifier"),
+        ("endmodule", "", "endmodule"),
+        (CLEAN, "module ??? ;;; (((\n", "expected"),
+    ] {
+        let bad = CLEAN.replace(from, to);
+        fs::write(&file, &bad).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_vericore-cli"))
+            .args(["check", "--filelist"])
+            .arg(&fl)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{bad}\n{stderr}"
+        );
+        let (built, _) = server.handle_message(json!({
+            "jsonrpc":"2.0","id":1,"method":"vericore/workspace/buildIndex"
+        }));
+        check(&mut server, &built, Some(expected));
+        for (text, expectation) in [(CLEAN, None), (&bad, Some(expected)), (CLEAN, None)] {
+            let (changes, _) = server.handle_message(json!({
+                "jsonrpc":"2.0","method":"textDocument/didChange",
+                "params":{"textDocument":doc,"contentChanges":[{"text":text}]}
+            }));
+            check(&mut server, &changes, expectation);
+            fs::write(&file, text).unwrap();
+            let (saved, _) = server.handle_message(json!({
+                "jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":doc}
+            }));
+            check(&mut server, &saved, expectation);
+        }
+        server.handle_message(json!({
+            "jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":doc}
+        }));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn profiles_file_category_rule_cli_and_formal_overrides() {
+    let bin = env!("CARGO_BIN_EXE_vericore-cli");
+    let ws = make_temp_dir("lint_profiles");
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (name, tiers) in [
+        ("LINT_RTL", &["L1", "L2"][..]),
+        ("LINT_RTL_ENHANCED", &["L1", "L2", "L3"][..]),
+        ("LINT_FUNCTIONAL_RTL", &["L4"][..]),
+    ] {
+        let template = run(&["rule-list", "--profile", name, "--format", "toml"]);
+        assert!(template.status.success());
+        fs::write(ws.join("policy.toml"), template.stdout).unwrap();
+        let list = run(&["rule-list", "--config", "policy.toml", "--format", "json"]);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout).unwrap();
+        assert_eq!(rows.len(), vericore_rules::ALL_RULES.len());
+        for row in rows {
+            assert_eq!(
+                row["enabled"],
+                tiers.contains(&row["tier"].as_str().unwrap()),
+                "{} in {}",
+                row["id"],
+                name
+            );
+        }
+    }
+    fs::write(
+        ws.join("top.sv"),
+        "module top(input logic [7:0] a, output logic [3:0] y); assign y=a; endmodule\n",
+    )
+    .unwrap();
+    fs::write(ws.join("top.f"), "top.sv\n").unwrap();
+    fs::write(
+        ws.join(".vericore.toml"),
+        r#"profile = "LINT_RTL"
+[categories.ExpressionWidth]
+enabled = false
+[rules.VC-L2-WIDTH-TRUNC]
+enabled = true
+severity = "error"
+"#,
+    )
+    .unwrap();
+    let out = run(&["check", "--filelist", "top.f"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("error[VC-L2-WIDTH-TRUNC]"));
+    let out = run(&[
+        "ci-run",
+        "--filelist",
+        "top.f",
+        "--rule",
+        "VC-L2-WIDTH-TRUNC=off",
+    ]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("VC-L2-WIDTH-TRUNC"));
+    let out = run(&["rule-list", "--rule", "VC-L2-TYPO=off"]);
+    assert!(!out.status.success());
+    fs::write(ws.join("deep.sv"),"module deep(input logic a,output logic y);\nlogic w1,w2,w3;\nassign w1=~a;\nassign w2=~w1;\nassign w3=~w2;\nassign y=~w3;\nendmodule\n").unwrap();
+    fs::write(ws.join("deep.f"), "deep.sv\n").unwrap();
+    fs::write(
+        ws.join("deep.toml"),
+        "max_logic_depth=2\n[rules.VC-L3-LOGIC-DEPTH]\nseverity='error'\n",
+    )
+    .unwrap();
+    for name in ["LINT_RTL", "LINT_RTL_ENHANCED"] {
+        let out = run(&[
+            "check",
+            "--filelist",
+            "deep.f",
+            "--profile",
+            name,
+            "--config",
+            "deep.toml",
+        ]);
+        assert_eq!(out.status.success(), name == "LINT_RTL");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).contains("error[VC-L3-LOGIC-DEPTH]"),
+            name == "LINT_RTL_ENHANCED"
+        );
+    }
+    let rtl = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/formal-smoke/oob_bug.sv");
+    fs::copy(rtl, ws.join("oob_bug.sv")).unwrap();
+    fs::write(ws.join("oob.f"), "oob_bug.sv\n").unwrap();
+    for (flag, enabled) in [
+        ("VC-L4-DYNAMIC-OOB=on", true),
+        ("VC-L4-DYNAMIC-OOB=off", false),
+    ] {
+        let out = run(&[
+            "formal",
+            "--profile",
+            "LINT_FUNCTIONAL_RTL",
+            "--filelist",
+            "oob.f",
+            "--module",
+            "oob_bug",
+            "--yosys",
+            "./unavailable",
+            "--rule",
+            flag,
+            "--json-out",
+            "formal.json",
+        ]);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(ws.join("formal.json")).unwrap()).unwrap();
+        assert_eq!(
+            report["synthesized_properties"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["rule_id"] == "VC-L4-DYNAMIC-OOB"),
+            enabled
+        );
+    }
+    fs::remove_dir_all(ws).unwrap();
+}
