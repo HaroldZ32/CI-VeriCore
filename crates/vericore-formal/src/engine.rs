@@ -623,15 +623,16 @@ impl FormalEngine {
                 &req.module_name,
                 &instrumented_properties,
                 &self.config,
+                &mut parsed,
             ) {
-                Ok(verdicts) => {
+                Ok(()) => {
                     return self.finalize_solver_output(
                         req,
                         start,
                         toolchain,
                         sandbox.path(),
                         properties,
-                        verdicts,
+                        parsed,
                         &omitted_reasons,
                         fsms,
                         refutations,
@@ -667,54 +668,28 @@ impl FormalEngine {
         }
         let solver_outcome = solver_outcome.unwrap_or_else(|| run_solver(false));
 
-        match solver_outcome {
-            SubprocessOutcome::TimedOut { elapsed_ms, .. } => {
-                notes.push(format!(
+        let (status, verdict, detail) = match solver_outcome {
+            SubprocessOutcome::TimedOut { elapsed_ms, .. } => (
+                FormalRunStatus::TimedOut,
+                FormalVerdict::UnknownTimeout,
+                format!(
                     "Formal solver timed out after {elapsed_ms:.0}ms (limit {}s); worker terminated safely.",
                     self.config.timeout_sec
-                ));
-                self.circuit_breaker_report(
-                    req,
-                    start,
-                    toolchain,
-                    properties,
-                    fsms,
-                    refutations,
-                    notes,
-                    FormalRunStatus::TimedOut,
-                    FormalVerdict::UnknownTimeout,
-                )
-            }
-            SubprocessOutcome::ResourceLimit { elapsed_ms, .. } => {
-                notes.push(format!(
+                ),
+            ),
+            SubprocessOutcome::ResourceLimit { elapsed_ms, .. } => (
+                FormalRunStatus::ResourceLimit,
+                FormalVerdict::ResourceLimit,
+                format!(
                     "Formal solver exceeded memory limit ({} MiB) after {elapsed_ms:.0}ms; worker degraded safely.",
                     self.config.max_mem_mb
-                ));
-                self.circuit_breaker_report(
-                    req,
-                    start,
-                    toolchain,
-                    properties,
-                    fsms,
-                    refutations,
-                    notes,
-                    FormalRunStatus::ResourceLimit,
-                    FormalVerdict::ResourceLimit,
-                )
-            }
-            SubprocessOutcome::SpawnError(msg) => {
-                notes.push(format!("Formal solver spawn failed: {msg}"));
-                self.error_report(
-                    req,
-                    start,
-                    toolchain,
-                    properties,
-                    fsms,
-                    refutations,
-                    notes,
-                    FormalRunStatus::Error,
-                )
-            }
+                ),
+            ),
+            SubprocessOutcome::SpawnError(msg) => (
+                FormalRunStatus::Error,
+                FormalVerdict::Error,
+                format!("Formal solver spawn failed: {msg}"),
+            ),
             SubprocessOutcome::Exited {
                 exit_code,
                 stdout,
@@ -729,7 +704,7 @@ impl FormalEngine {
                         exit_code,
                     ));
                 }
-                self.finalize_solver_output(
+                return self.finalize_solver_output(
                     req,
                     start,
                     toolchain,
@@ -742,9 +717,56 @@ impl FormalEngine {
                     &solver_refute_map,
                     &stdout,
                     notes,
-                )
+                );
             }
+        };
+
+        if parsed.is_empty() {
+            notes.push(detail);
+            return self.circuit_breaker_report(
+                req,
+                start,
+                toolchain,
+                properties,
+                fsms,
+                refutations,
+                notes,
+                status,
+                verdict,
+            );
         }
+
+        // A later process can exhaust the shared budget after an earlier
+        // check has produced a witness. Persist those traces before the
+        // sandbox is dropped, and mark only outstanding targets interrupted.
+        for prop in &properties {
+            parsed
+                .entry(prop.id.clone())
+                .or_insert_with(|| ParsedPropOutcome {
+                    verdict,
+                    detail: detail.clone(),
+                    vcd_file: None,
+                });
+        }
+        let mut report = self.finalize_solver_output(
+            req,
+            start,
+            toolchain,
+            sandbox.path(),
+            properties,
+            parsed,
+            &omitted_reasons,
+            fsms,
+            refutations,
+            &solver_refute_map,
+            "",
+            notes,
+        );
+        report.status = status;
+        if report.notes.first() != Some(&detail) {
+            report.notes.insert(0, detail);
+        }
+        report
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1022,10 +1044,10 @@ fn run_ric3(
     module: &str,
     properties: &[SynthesizedProperty],
     config: &FormalConfig,
-) -> Result<BTreeMap<String, ParsedPropOutcome>, SubprocessOutcome> {
+    results: &mut BTreeMap<String, ParsedPropOutcome>,
+) -> Result<(), SubprocessOutcome> {
     let start = Instant::now();
     let timeout = Duration::from_secs(config.timeout_sec.max(1));
-    let mut results = BTreeMap::new();
     for (file, mode) in [
         ("assertions.btor2", PropertyCheckMode::SafetyAssert),
         ("covers.btor2", PropertyCheckMode::ReachabilityCover),
@@ -1136,7 +1158,7 @@ fn run_ric3(
                 },
             );
             if verdict == FormalVerdict::Error {
-                return Ok(results);
+                return Ok(());
             }
         }
         for name in expected.keys() {
@@ -1149,7 +1171,7 @@ fn run_ric3(
                 });
         }
     }
-    Ok(results)
+    Ok(())
 }
 
 fn build_solver_args(solver_kind: FormalSolverKind, max_depth: u32) -> Vec<String> {
