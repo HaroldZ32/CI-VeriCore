@@ -117,6 +117,9 @@ impl Default for FormalCheckSelection {
 /// Configuration for optional Tier-3 process-isolated formal verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormalConfig {
+    /// Per-project switches and severity overrides for L4.
+    #[serde(default)]
+    pub policy: vericore_rules::PolicyConfig,
     /// Explicit CLI/RPC path to `yosys` (or `sby`).
     pub explicit_yosys: Option<PathBuf>,
     /// Explicit CLI/RPC path to formal solver (`rIC3`, `btormc`, `bitwuzla`, `yosys-smtbmc`, `z3`).
@@ -144,6 +147,7 @@ pub struct FormalConfig {
 impl Default for FormalConfig {
     fn default() -> Self {
         Self {
+            policy: vericore_rules::PolicyConfig::default(),
             explicit_yosys: None,
             explicit_solver: None,
             workspace_root: None,

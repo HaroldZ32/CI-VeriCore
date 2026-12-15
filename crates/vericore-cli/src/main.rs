@@ -27,9 +27,11 @@ use vericore_rca::{RootCauseCluster, cluster_findings};
 #[cfg(unix)]
 use vericore_rpc::serve_unix;
 use vericore_rpc::{
-    ServerConfig, ServerHandle, VeriCoreServer, export_sarif_with_clusters, serve_stdio, serve_tcp,
+    ServerConfig, ServerHandle, export_sarif_with_clusters, serve_stream, serve_tcp,
 };
-use vericore_rules::{ALL_RULES, PolicyConfig, RuleEngine, RuleFinding, discover_config};
+use vericore_rules::{
+    ALL_RULES, LintProfile, PolicyConfig, RuleEngine, RuleFinding, discover_config,
+};
 use vericore_sgdc::ConstraintSet;
 use vericore_vhdl::VhdlConfig;
 use vericore_waiver::{
@@ -48,6 +50,7 @@ enum DaemonTransport {
 
 #[derive(Debug, PartialEq, Eq)]
 struct CheckOptions {
+    lint: LintOptions,
     subcommand: &'static str,
     filelist: PathBuf,
     cache_dir: Option<PathBuf>,
@@ -120,6 +123,8 @@ struct IlmExportOptions {
 
 #[derive(Debug, PartialEq, Eq)]
 struct FormalOptions {
+    config_path: Option<PathBuf>,
+    lint: LintOptions,
     filelist: PathBuf,
     module: String,
     cache_dir: Option<PathBuf>,
@@ -175,11 +180,30 @@ struct BaselineDiffOptions {
     json_out: Option<PathBuf>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LintOptions {
+    profile: Option<LintProfile>,
+    rules: Vec<String>,
+}
+
+impl LintOptions {
+    fn apply(&self, policy: &mut PolicyConfig) -> Result<(), String> {
+        if let Some(profile) = self.profile {
+            policy.profile = profile;
+        }
+        for entry in &self.rules {
+            policy.set_rule(entry)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum RuleListFormat {
     Text,
     Json,
     Markdown,
+    Toml,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -189,7 +213,7 @@ enum Command {
     Daemon(DaemonOptions),
     WaiverAudit(WaiverAuditOptions),
     LibdbCompile(LibdbCompileOptions),
-    RuleList(RuleListFormat),
+    RuleList(RuleListFormat, Option<PathBuf>, LintOptions),
     BaselineDiff(BaselineDiffOptions),
     Formal(FormalOptions),
     IlmExport(IlmExportOptions),
@@ -295,7 +319,9 @@ fn print_usage() {
          \x20 vericore-cli libdb-compile [--lib <a.lib>...] [--lib-dir <dir>...] --out <tech.libdb>\n\
          \x20 vericore-cli baseline-diff --vericore-json <vc.json> --baseline <report.rpt|sarif|csv> [--line-window <N>]\n\
          \x20                            [--markdown-out <diff.md>] [--json-out <diff.json>]\n\
-         \x20 vericore-cli rule-list [--format text|json|markdown]\n\
+         \x20 vericore-cli rule-list [--format text|json|markdown|toml] [--config <path>]\n\
+         \x20 check, ci-run, formal, rule-list: [--profile LINT_RTL|LINT_RTL_ENHANCED|LINT_FUNCTIONAL_RTL]\n\
+         \x20                     [--config <path>] [--rule <ID=on|off|error|warning|info|hint>] ...\n\
          \x20 vericore-cli daemon [--stdio | --tcp <addr> | --socket <path>] [--filelist <chip.f>] [--lib ...] [--libdb ...] [--sgdc ...]\n\
          \x20                     [--vcilm <sub.vcilm>...] [--vcilm-dir <dir>...] [--top <mod>...] [--jobs <N>] [--allow-blackbox]\n\
          \x20                     [--cache-dir <dir>] [--config <.vericore.toml>] [--waivers <.vcw.toml>]\n\
@@ -339,8 +365,11 @@ where
     let mut summary_md: Option<PathBuf> = None;
     let mut fail_on_warning = false;
 
+    let mut lint = LintOptions::default();
     while let Some(flag) = it.next() {
         match flag.as_str() {
+            "--profile" => lint.profile = Some(next_flag_value(&mut it, &flag)?.parse()?),
+            "--rule" => lint.rules.push(next_flag_value(&mut it, &flag)?),
             "--filelist" => filelist = Some(PathBuf::from(next_flag_value(&mut it, "--filelist")?)),
             "--cache-dir" => {
                 cache_dir = Some(PathBuf::from(next_flag_value(&mut it, "--cache-dir")?));
@@ -400,6 +429,7 @@ where
 
     let filelist = filelist.ok_or_else(|| format!("{subcommand} requires --filelist <path>"))?;
     Ok(Command::Check(CheckOptions {
+        lint,
         subcommand,
         filelist,
         cache_dir,
@@ -688,8 +718,13 @@ where
     let mut sarif_out: Option<PathBuf> = None;
     let mut fail_on_finding = false;
 
+    let mut lint = LintOptions::default();
+    let mut config_path = None;
     while let Some(flag) = it.next() {
         match flag.as_str() {
+            "--profile" => lint.profile = Some(next_flag_value(&mut it, &flag)?.parse()?),
+            "--rule" => lint.rules.push(next_flag_value(&mut it, &flag)?),
+            "--config" => config_path = Some(PathBuf::from(next_flag_value(&mut it, &flag)?)),
             "--filelist" => filelist = Some(PathBuf::from(next_flag_value(&mut it, "--filelist")?)),
             "--module" | "-m" => module = Some(next_flag_value(&mut it, &flag)?),
             "--cache-dir" => {
@@ -745,6 +780,8 @@ where
     let module = module.ok_or_else(|| "formal requires --module <name>".to_string())?;
 
     Ok(Command::Formal(FormalOptions {
+        lint,
+        config_path,
         filelist,
         module,
         cache_dir,
@@ -883,17 +920,23 @@ where
     I: Iterator<Item = String>,
 {
     let mut fmt = RuleListFormat::Text;
+    let mut lint = LintOptions::default();
+    let mut config_path = None;
     while let Some(flag) = it.next() {
         match flag.as_str() {
+            "--profile" => lint.profile = Some(next_flag_value(&mut it, &flag)?.parse()?),
+            "--rule" => lint.rules.push(next_flag_value(&mut it, &flag)?),
+            "--config" => config_path = Some(PathBuf::from(next_flag_value(&mut it, &flag)?)),
             "--format" => {
                 let raw = next_flag_value(&mut it, "--format")?;
                 fmt = match raw.to_ascii_lowercase().as_str() {
                     "text" | "table" => RuleListFormat::Text,
                     "json" => RuleListFormat::Json,
+                    "toml" => RuleListFormat::Toml,
                     "markdown" | "md" => RuleListFormat::Markdown,
                     other => {
                         return Err(format!(
-                            "invalid --format '{other}' (expected text|json|markdown)"
+                            "invalid --format '{other}' (expected text|json|markdown|toml)"
                         ));
                     }
                 };
@@ -902,7 +945,7 @@ where
             other => return Err(format!("unknown flag for rule-list: {other}")),
         }
     }
-    Ok(Command::RuleList(fmt))
+    Ok(Command::RuleList(fmt, config_path, lint))
 }
 
 fn parse_baseline_diff_args<I>(mut it: I) -> Result<Command, String>
@@ -1148,25 +1191,35 @@ fn evaluate_db_findings(
         );
     }
 
-    // Build cross-module L3 bit-level graph with parameter-specialized child variants and evaluate L3 rules.
-    let (graph_irs, graph_ilms) = db.specialized_graph_inputs(&irs_map, 256);
-    let graph_opts = GraphBuildOptions {
-        max_logic_depth: policy.max_logic_depth,
-        feedthrough_depths: db.vcilm_feedthrough_depths(),
-        ..GraphBuildOptions::default()
-    };
-    let graph = DesignGraph::build(
-        &graph_irs,
-        &graph_ilms,
-        db.lib_db(),
-        db.constraints(),
-        &sources_map,
-        db.top_modules(),
-        &graph_opts,
-    );
-    findings.extend(engine.evaluate_design_l3(&graph, &sources_map));
+    // Archive waiver promotion also needs the resolved hierarchy.
+    let graph = if policy.has_design_rules() || !db.vcilm_archives().is_empty() {
+        let (graph_irs, graph_ilms) = db.specialized_graph_inputs(&irs_map, 256);
+        let graph_opts = GraphBuildOptions {
+            max_logic_depth: policy.max_logic_depth,
+            feedthrough_depths: db.vcilm_feedthrough_depths(),
+            ..GraphBuildOptions::default()
+        };
+        let graph = DesignGraph::build(
+            &graph_irs,
+            &graph_ilms,
+            db.lib_db(),
+            db.constraints(),
+            &sources_map,
+            db.top_modules(),
+            &graph_opts,
+        );
+        findings.extend(engine.evaluate_design_l3(&graph, &sources_map));
 
-    findings.extend(db.skipped_sources().iter().map(RuleFinding::skipped_source));
+        graph
+    } else {
+        DesignGraph::default()
+    };
+
+    findings.extend(
+        db.skipped_sources()
+            .iter()
+            .filter_map(|d| policy.frontend_finding(RuleFinding::skipped_source(d))),
+    );
     engine.append_frontend_errors(
         &mut findings,
         db.raw_diagnostics(),
@@ -1348,7 +1401,11 @@ fn run_check(opts: CheckOptions) -> Result<(), String> {
         .cache_dir
         .unwrap_or_else(|| root_dir.join(".vericore/cache"));
 
-    let policy = load_policy(&root_dir, opts.config_path.as_deref(), opts.allow_blackbox)?;
+    let mut policy = load_policy(&root_dir, opts.config_path.as_deref(), opts.allow_blackbox)?;
+    opts.lint.apply(&mut policy)?;
+    if policy.profile == LintProfile::LintFunctionalRtl {
+        return Err("LINT_FUNCTIONAL_RTL requires the formal command with --module".into());
+    }
     let waivers = match &opts.waiver_path {
         Some(p) => WaiverFile::load_optional(p)
             .map_err(|e| format!("failed to load waivers '{}': {e}", p.display()))?,
@@ -1559,30 +1616,19 @@ fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
         cfg.vhdl.workspace_root = Some(root_dir);
     }
 
+    let handle = ServerHandle::spawn(cfg).map_err(|e| format!("failed to spawn server: {e}"))?;
+    if has_filelist {
+        handle.build_index()?;
+    }
     match opts.transport {
-        DaemonTransport::Stdio => {
-            let mut server = VeriCoreServer::new(cfg);
-            if has_filelist {
-                let _ = server.build_stream_index()?;
-            }
-            serve_stdio(&mut server).map_err(|e| format!("stdio transport error: {e}"))
-        }
+        DaemonTransport::Stdio => serve_stream(std::io::stdin(), std::io::stdout().lock(), handle)
+            .map_err(|e| format!("stdio transport error: {e}")),
         DaemonTransport::Tcp(addr) => {
-            let handle =
-                ServerHandle::spawn(cfg).map_err(|e| format!("failed to spawn server: {e}"))?;
-            if has_filelist {
-                let _ = handle.build_index()?;
-            }
             eprintln!("vericore-daemon listening on tcp://{addr}");
             serve_tcp(&addr, handle).map_err(|e| format!("tcp transport error: {e}"))
         }
         #[cfg(unix)]
         DaemonTransport::Unix(path) => {
-            let handle =
-                ServerHandle::spawn(cfg).map_err(|e| format!("failed to spawn server: {e}"))?;
-            if has_filelist {
-                let _ = handle.build_index()?;
-            }
             eprintln!("vericore-daemon listening on unix://{}", path.display());
             serve_unix(&path, handle).map_err(|e| format!("unix socket transport error: {e}"))
         }
@@ -1822,55 +1868,48 @@ fn run_ilm_export_cmd(opts: IlmExportOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn run_rule_list(fmt: RuleListFormat) -> Result<(), String> {
+fn run_rule_list(
+    fmt: RuleListFormat,
+    path: Option<&Path>,
+    lint: LintOptions,
+) -> Result<(), String> {
+    let mut policy = load_policy(Path::new("."), path, false)?;
+    lint.apply(&mut policy)?;
     match fmt {
+        RuleListFormat::Toml => print!("{}", policy.template().map_err(|e| e.to_string())?),
+        RuleListFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&policy.rule_list()).map_err(|e| e.to_string())?
+        ),
         RuleListFormat::Text => {
             println!(
-                "{:<28} {:<4} {:<9} {:<24} SUMMARY",
-                "RULE_ID", "TIER", "SEVERITY", "REF_TAGS"
+                "{:<30} {:<4} {:<8} {:<9} {:<24} SUMMARY",
+                "RULE_ID", "TIER", "ENABLED", "SEVERITY", "REF_TAGS"
             );
             for r in ALL_RULES {
                 println!(
-                    "{:<28} {:<4} {:<9} {:<24} {}",
+                    "{:<30} {:<4} {:<8} {:<9} {:<24} {}",
                     r.id,
                     format!("{:?}", r.tier),
-                    format!("{:?}", r.default_severity),
+                    policy.is_rule_enabled(r),
+                    format!("{:?}", policy.effective_severity(r)),
                     r.ref_tags.join(","),
                     r.summary
                 );
             }
         }
-        RuleListFormat::Json => {
-            let items: Vec<serde_json::Value> = ALL_RULES
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "id": r.id,
-                        "name": r.name,
-                        "tier": format!("{:?}", r.tier),
-                        "category": format!("{:?}", r.category),
-                        "default_severity": format!("{:?}", r.default_severity),
-                        "has_quick_fix": r.has_quick_fix,
-                        "ref_tags": r.ref_tags,
-                        "summary": r.summary,
-                    })
-                })
-                .collect();
-            let rendered = serde_json::to_string_pretty(&items)
-                .map_err(|e| format!("failed to serialize rule list: {e}"))?;
-            println!("{rendered}");
-        }
         RuleListFormat::Markdown => {
             println!(
-                "| Rule ID | Tier | Default Severity | Quick Fix | Reference Tags | Description |"
+                "| Rule ID | Tier | Enabled | Severity | Quick Fix | Reference Tags | Description |"
             );
-            println!("| :--- | :---: | :---: | :---: | :--- | :--- |");
+            println!("| :--- | :---: | :---: | :---: | :---: | :--- | :--- |");
             for r in ALL_RULES {
                 println!(
-                    "| `{}` | {:?} | {:?} | {} | {} | {} |",
+                    "| `{}` | {:?} | {} | {:?} | {} | {} | {} |",
                     r.id,
                     r.tier,
-                    r.default_severity,
+                    policy.is_rule_enabled(r),
+                    policy.effective_severity(r),
                     if r.has_quick_fix { "Yes" } else { "No" },
                     r.ref_tags.join(", "),
                     r.summary
@@ -1916,6 +1955,15 @@ fn run_formal_cmd(opts: FormalOptions) -> Result<(), String> {
     let cache_dir = opts
         .cache_dir
         .unwrap_or_else(|| root_dir.join(".vericore/cache"));
+    let mut policy = load_policy(&root_dir, opts.config_path.as_deref(), false)?;
+    if opts
+        .lint
+        .profile
+        .is_some_and(|p| p != LintProfile::LintFunctionalRtl)
+    {
+        return Err("formal requires LINT_FUNCTIONAL_RTL, use check for static profiles".into());
+    }
+    opts.lint.apply(&mut policy)?;
     let lib_db = load_optional_libdb(&opts.lib_files, &opts.lib_dirs, &opts.libdb_files)?;
     let constraints = load_optional_constraints(&opts.sgdc_files)?;
 
@@ -2007,6 +2055,7 @@ fn run_formal_cmd(opts: FormalOptions) -> Result<(), String> {
     }
 
     let formal_cfg = FormalConfig {
+        policy,
         explicit_yosys: opts.yosys_bin,
         explicit_solver: opts.solver_bin,
         workspace_root: Some(root_dir),
@@ -2278,7 +2327,7 @@ fn main() -> ExitCode {
         Command::Daemon(opts) => run_daemon(opts),
         Command::WaiverAudit(opts) => run_waiver_audit(opts),
         Command::LibdbCompile(opts) => run_libdb_compile(opts),
-        Command::RuleList(fmt) => run_rule_list(fmt),
+        Command::RuleList(fmt, path, lint) => run_rule_list(fmt, path.as_deref(), lint),
         Command::BaselineDiff(opts) => run_baseline_diff_cmd(opts),
         Command::Formal(opts) => run_formal_cmd(opts),
         Command::IlmExport(opts) => run_ilm_export_cmd(opts),
@@ -2368,7 +2417,10 @@ mod tests {
             "markdown".to_string(),
         ])
         .expect("parse rule-list");
-        assert_eq!(rules_cmd, Command::RuleList(RuleListFormat::Markdown));
+        assert_eq!(
+            rules_cmd,
+            Command::RuleList(RuleListFormat::Markdown, None, LintOptions::default())
+        );
 
         let formal_cmd = parse_args([
             "vericore-cli".to_string(),
@@ -2446,6 +2498,7 @@ mod tests {
         let cache_dir = base.join("cache");
 
         let mk_opts = |f: PathBuf, c: PathBuf| CheckOptions {
+            lint: LintOptions::default(),
             subcommand: "check",
             filelist: f,
             cache_dir: Some(c),

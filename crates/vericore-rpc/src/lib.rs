@@ -4,6 +4,7 @@
 
 mod analysis;
 pub mod framing;
+mod jobs;
 pub mod sarif;
 pub mod server;
 mod text_sync;
