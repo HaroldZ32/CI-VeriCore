@@ -2,13 +2,13 @@
 
 **CI-VeriCore** 是面向 Verilog、SystemVerilog 和混合 VHDL 工程的 RTL Lint 引擎。CI 流水线用 `vericore-cli` 批量检查设计，编辑器通过常驻 daemon 查询层次、跳转到定义并接收增量诊断。两种入口共用 Rust 分析内核和 C++20 `libslang` 桥接层。
 
-[下载 v0.1.1](https://github.com/HaroldZ32/CI-VeriCore/releases/tag/v0.1.1) · [SoC 接入指南](docs/USER-GUIDE-LARGE-SOC.md) · [规则目录](docs/RULE-CATALOG.md) · [LSP 与 RPC](docs/LSP-AND-RPC-PROTOCOL.md)
+[下载 v0.1.2](https://github.com/HaroldZ32/CI-VeriCore/releases/tag/v0.1.2) · [SoC 接入指南](docs/USER-GUIDE-LARGE-SOC.md) · [规则目录](docs/RULE-CATALOG.md) · [LSP 与 RPC](docs/LSP-AND-RPC-PROTOCOL.md)
 
-## v0.1.1 更新
+## v0.1.2 更新
 
-- **与 SpyGlass 共用 filelist**。二进制、非法 UTF-8 或整文件受保护的 Verilog / SystemVerilog 源文件会触发 `VC-L1-SOURCE-SKIPPED` 告警。其余 RTL 继续分析。被跳过的 IP 内部逻辑不在检查范围内。
-- **替换 IP 后恢复分析**。在编辑器中打开、修改或保存同一路径的明文 Stub，daemon 会重新展开受影响的父模块，并清除已经失效的告警。
-- **兼容较早的 x86-64 CPU**。Linux 发布包按基线 x86-64 指令集构建，发布流程使用 QEMU 验证 CLI 启动和 RTL 检查。部署前仍需核对目标机的 glibc 与 C++ 运行库。
+- **按工程选择规则**。静态检查默认使用 `LINT_RTL_ENHANCED`，也可以选择 `LINT_RTL`。模块级形式验证通过 `formal` 单独运行 `LINT_FUNCTIONAL_RTL`。在 [`.vericore.toml`](docs/CONFIGURATION-AND-WAIVERS.md) 中按类别或单条规则调整开关和严重度。
+- **大工程可在后台分析**。首次建索引、全工程 Lint 和刷新约束默认同步等待。支持[后台任务协议](docs/LSP-AND-RPC-PROTOCOL.md)的客户端可设置 `[analysis]` 下的 `rpc_wait_ms`。设为 `0` 可立即获取任务 ID，分析继续进行。宿主自身的超时仍由宿主控制。
+- **编辑时分批接收诊断**。LSP 支持增量文本同步，先返回当前文档的局部诊断，再按文档版本更新完整结果。连续编辑可复用已有分析。
 
 ## 从源码跑通示例
 
@@ -158,9 +158,9 @@ flowchart TB
 
 ```bash
 bash scripts/gates.sh --job all
-bash scripts/package-release.sh --version v0.1.1 --out-dir dist
+bash scripts/package-release.sh --version v0.1.2 --out-dir dist
 
-bash scripts/check-release-x86-64.sh dist/ci-vericore-v0.1.1-linux-x86_64.tar.gz
+bash scripts/check-release-x86-64.sh dist/ci-vericore-v0.1.2-linux-x86_64.tar.gz
 
 # 查看全部 68 条内置规则
 ./target/release/vericore-cli rule-list --format text

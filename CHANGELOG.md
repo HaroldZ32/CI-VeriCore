@@ -4,6 +4,18 @@ All notable changes to **CI-VeriCore** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.1.2] - 2026-12-15
+
+### Added
+
+- Select `LINT_RTL` or the default `LINT_RTL_ENHANCED` for static checks and run `LINT_FUNCTIONAL_RTL` separately for module-level formal analysis. Set category and rule overrides in `.vericore.toml`, export a template with `rule-list --format toml`, or use `--profile` and `--rule` for one run. [#23](https://github.com/HaroldZ32/CI-VeriCore/pull/23)
+- RPC clients can set `analysis.rpc_wait_ms` or per-request `wait_ms` for indexing, full lint and constraint reloads. When the wait ends, the daemon returns a job ID and continues analysis. Synchronous waiting remains the default. [#23](https://github.com/HaroldZ32/CI-VeriCore/pull/23)
+
+### Changed
+
+- LSP accepts incremental UTF-16 edits, coalesces rapid changes and publishes versioned local diagnostics before complete results. Workspace queries reuse analysis and support paged diagnostics. [#22](https://github.com/HaroldZ32/CI-VeriCore/pull/22)
+- The CLI and daemon discover project configuration automatically. Unknown fields, unrecognized rule IDs and invalid severity levels now produce configuration errors. [#23](https://github.com/HaroldZ32/CI-VeriCore/pull/23)
+
 ## [v0.1.1] - 2026-12-14
 
 ### Fixed
