@@ -1,6 +1,7 @@
 //! Transport loops for `vericore-daemon` over stdio, TCP loopback, and Unix domain sockets.
 
 use crate::framing::{read_frame, write_frame};
+use crate::jobs::{Jobs, Route};
 use crate::server::{ServerConfig, VeriCoreServer};
 use serde_json::Value;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -16,7 +17,14 @@ use std::time::Duration;
 static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 type Batch = (Vec<Value>, bool, bool);
 
+type JobResult = (Batch, Value);
+
 enum ServerCmd {
+    Full {
+        id: u64,
+        msg: Value,
+        reply: mpsc::Sender<JobResult>,
+    },
     Stream {
         id: u64,
         msg: Option<Value>,
@@ -40,6 +48,7 @@ enum ServerCmd {
 /// hot incremental database with zero unsafe code.
 #[derive(Clone)]
 pub struct ServerHandle {
+    jobs: Jobs,
     tx: mpsc::Sender<ServerCmd>,
 }
 
@@ -47,19 +56,38 @@ impl ServerHandle {
     /// Spawns the dedicated [`VeriCoreServer`] actor thread with `config`.
     pub fn spawn(config: ServerConfig) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel::<ServerCmd>();
+        let jobs = Jobs::default();
+        let policy = config.load_policy().map_err(io::Error::other)?;
+        jobs.set_wait(policy.analysis.rpc_wait_ms);
+        let tracker = jobs.clone();
         thread::Builder::new()
             .name("vericore-server".to_string())
             .spawn(move || {
-                let mut server = VeriCoreServer::new(config);
+                let mut server = VeriCoreServer::with_policy(config, policy, tracker);
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
+                        ServerCmd::Full { id, msg, reply } => {
+                            let request_id = msg["id"].clone();
+                            let batch = server.stream_event(id, Some(msg), &AtomicBool::new(false));
+                            let status =
+                                match batch.0.iter().find(|v| v.get("id") == Some(&request_id)) {
+                                    Some(response) => server.jobs.finish(response),
+                                    None => server.jobs.finish(&crate::server::rpc_error(
+                                        request_id,
+                                        -32603,
+                                        "Missing analysis response",
+                                    )),
+                                };
+                            let _ = reply.send((batch, status));
+                        }
                         ServerCmd::Stream {
                             id,
                             msg,
                             cancelled,
                             reply,
                         } => {
-                            let _ = reply.send(server.stream_event(id, msg, &cancelled));
+                            let batch = server.stream_event(id, msg, &cancelled);
+                            let _ = reply.send(batch);
                         }
                         ServerCmd::Message {
                             msg,
@@ -76,7 +104,47 @@ impl ServerHandle {
                     }
                 }
             })?;
-        Ok(Self { tx })
+        Ok(Self { tx, jobs })
+    }
+
+    fn full_request(
+        &self,
+        id: u64,
+        msg: Value,
+        status: Value,
+        wait_ms: Option<u64>,
+        background: &mut Option<mpsc::Receiver<JobResult>>,
+    ) -> io::Result<Batch> {
+        let (reply, done) = mpsc::channel();
+        let request_id = msg["id"].clone();
+        self.tx
+            .send(ServerCmd::Full { id, msg, reply })
+            .map_err(|_| io::Error::other("server stopped"))?;
+        match wait_ms {
+            None => {
+                return done
+                    .recv()
+                    .map(|(batch, _)| batch)
+                    .map_err(|_| io::Error::other("server stopped"));
+            }
+            Some(0) => {}
+            Some(ms) => match done.recv_timeout(Duration::from_millis(ms)) {
+                Ok((batch, _)) => return Ok(batch),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("server stopped"));
+                }
+            },
+        }
+        *background = Some(done);
+        let latest = self.jobs.status();
+        let status = if latest["job_id"] == status["job_id"] && latest["state"] == "running" {
+            latest
+        } else {
+            status
+        };
+        let reply = serde_json::json!({"jsonrpc":"2.0","id":request_id,"result":status});
+        Ok((vec![reply], false, false))
     }
 
     /// Triggers an initial cold/warm index build on the server actor thread.
@@ -235,6 +303,7 @@ fn receive(reader: impl Read, tx: mpsc::SyncSender<io::Result<Slot>>) -> io::Res
 fn serve<R: Read + Send + 'static, W: Write>(
     reader: R,
     writer: W,
+    actor: Option<(&ServerHandle, u64)>,
     mut dispatch: impl FnMut(Option<Value>, Arc<AtomicBool>) -> io::Result<Batch>,
 ) -> io::Result<()> {
     // Keep reading while Slang runs on its owner thread. Bound non-replaceable
@@ -249,11 +318,46 @@ fn serve<R: Read + Send + 'static, W: Write>(
         })?;
     let mut writer = BufWriter::new(writer);
     let mut pending = false;
+    let mut background: Option<mpsc::Receiver<JobResult>> = None;
     // JSON-RPC responses may arrive out of order. Keep slow snapshot reads
     // here, off the workspace actor, so hover and newer edits can overtake.
     let mut deferred = std::collections::VecDeque::<Work>::new();
     loop {
-        let event = if !pending && !deferred.is_empty() {
+        // While a full build owns the database, keep the stream responsive.
+        // Only the owning stream publishes the final notification and LSP batch.
+        let event = if let Some(done) = &background {
+            match done.try_recv() {
+                Ok(((responses, _, more), status)) => {
+                    background = None;
+                    pending = more;
+                    write_frame(
+                        &mut writer,
+                        &serde_json::json!({"jsonrpc":"2.0",
+                        "method":"vericore/workspace/analysisFinished","params":status}),
+                    )?;
+                    for out in responses.iter().filter(|v| v.get("id").is_none()) {
+                        write_frame(&mut writer, out)?;
+                    }
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(io::Error::other("server stopped"));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if deferred.len() >= 64 {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(frame) => Some(frame?),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            }
+        } else if !pending && !deferred.is_empty() {
             None
         } else if pending {
             match rx.recv_timeout(Duration::from_millis(3)) {
@@ -280,6 +384,16 @@ fn serve<R: Read + Send + 'static, W: Write>(
                 continue;
             };
             let method = work.msg["method"].as_str().unwrap_or("");
+            if background.is_some()
+                && !matches!(method, "exit" | "$/cancelRequest")
+                && work.msg.get("id").is_none()
+            {
+                deferred.push_back(work);
+                continue;
+            }
+            if background.is_some() && method == "exit" {
+                return Ok(());
+            }
             if pending
                 && work.msg.get("id").is_some()
                 && matches!(
@@ -322,6 +436,8 @@ fn serve<R: Read + Send + 'static, W: Write>(
                     | "exit"
                     | "vericore/workspace/configure"
                     | "vericore/workspace/buildIndex"
+                    | "vericore/analysis/runLint"
+                    | "vericore/workspace/reloadConstraints"
                     | "textDocument/didChange"
                     | "textDocument/didClose"
                     | "textDocument/didOpen"
@@ -329,7 +445,9 @@ fn serve<R: Read + Send + 'static, W: Write>(
                 let editing = method.starts_with("textDocument/");
                 let mut keep = std::collections::VecDeque::new();
                 for request in deferred.drain(..) {
-                    if editing && request.msg["method"] != "textDocument/codeAction" {
+                    if request.msg.get("id").is_none()
+                        || (editing && request.msg["method"] != "textDocument/codeAction")
+                    {
                         keep.push_back(request);
                     } else {
                         write_frame(
@@ -350,7 +468,28 @@ fn serve<R: Read + Send + 'static, W: Write>(
         } else {
             (None, Arc::default())
         };
-        let (responses, should_exit, more) = dispatch(msg, cancelled.clone())?;
+        let (responses, should_exit, more) =
+            if let (Some((handle, id)), Some(request)) = (actor, msg.as_ref()) {
+                match handle.jobs.route(request, background.is_some()) {
+                    Route::Drain => {
+                        deferred.push_back(Work {
+                            msg: msg.unwrap(),
+                            cancelled,
+                        });
+                        continue;
+                    }
+                    Route::Reply(response) => {
+                        write_frame(&mut writer, &response)?;
+                        continue;
+                    }
+                    Route::Start { status, wait_ms } => {
+                        handle.full_request(id, msg.unwrap(), status, wait_ms, &mut background)?
+                    }
+                    Route::Dispatch => dispatch(msg, cancelled.clone())?,
+                }
+            } else {
+                dispatch(msg, cancelled.clone())?
+            };
         pending = more;
         for out in responses {
             if cancelled.load(Ordering::Acquire) {
@@ -377,7 +516,7 @@ pub fn serve_stream<R: Read + Send + 'static, W: Write>(
     handle: ServerHandle,
 ) -> io::Result<()> {
     let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
-    serve(reader, writer, |msg, cancelled| {
+    serve(reader, writer, Some((&handle, id)), |msg, cancelled| {
         let (reply, rx) = mpsc::channel();
         handle
             .tx
@@ -399,7 +538,7 @@ pub fn serve_stream_local<R: Read + Send + 'static, W: Write>(
     server: &mut VeriCoreServer,
 ) -> io::Result<()> {
     let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
-    serve(reader, writer, |msg, cancel| {
+    serve(reader, writer, None, |msg, cancel| {
         Ok(server.stream_event(id, msg, &cancel))
     })
 }
@@ -515,7 +654,7 @@ mod tests {
         let mut output = Vec::new();
         let mut pending = true;
         let mut hovered = false;
-        serve(std::io::Cursor::new(input), &mut output, |msg, _| {
+        serve(std::io::Cursor::new(input), &mut output, None, |msg, _| {
             if let Some(req) = msg {
                 if req["id"] == 3 {
                     hovered = true;
@@ -605,7 +744,7 @@ mod tests {
         write_frame(&mut first, &change("a", 1)).unwrap();
         tx.send(first).unwrap();
         let mut output = Vec::new();
-        serve(Frames(rx), &mut output, |msg, token| {
+        serve(Frames(rx), &mut output, None, |msg, token| {
             let msg = msg.unwrap();
             if msg == change("a", 1) {
                 let mut second = Vec::new();

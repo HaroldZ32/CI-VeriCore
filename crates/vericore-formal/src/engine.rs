@@ -35,7 +35,8 @@ pub struct FormalEngine {
 impl FormalEngine {
     /// Creates a new [`FormalEngine`] with the supplied configuration.
     #[must_use]
-    pub fn new(config: FormalConfig) -> Self {
+    pub fn new(mut config: FormalConfig) -> Self {
+        config.policy.profile = vericore_rules::LintProfile::LintFunctionalRtl;
         Self { config }
     }
 
@@ -63,6 +64,14 @@ impl FormalEngine {
             &fsms,
             &self.config.checks,
         );
+
+        // Filter before building the harness, including the two independent FSM rules.
+        properties.retain(|p| {
+            p.kind
+                .rule_id()
+                .and_then(lookup_rule)
+                .is_none_or(|rule| self.config.policy.is_rule_enabled(rule))
+        });
 
         // 2. Plan static L3 false-positive refutations (fast symbolic check + optional solver query).
         let mut refutations: Vec<FormalRefutation> = Vec::new();
@@ -815,6 +824,7 @@ impl FormalEngine {
                 && let Some(rule_id) = prop.kind.rule_id()
             {
                 findings.push(build_formal_finding(
+                    &self.config.policy,
                     &req.module_name,
                     prop,
                     rule_id,
@@ -1228,6 +1238,7 @@ fn persist_vcd_file(
 }
 
 fn build_formal_finding(
+    policy: &vericore_rules::PolicyConfig,
     module_name: &str,
     prop: &SynthesizedProperty,
     rule_id: &str,
@@ -1238,7 +1249,7 @@ fn build_formal_finding(
     let rule_name = meta
         .map_or("formal-functional-check", |m| m.name)
         .to_string();
-    let severity = meta.map_or(DiagSeverity::Error, |m| m.default_severity);
+    let severity = meta.map_or(DiagSeverity::Error, |m| policy.effective_severity(m));
     let ref_tags: Vec<String> = meta
         .map(|m| m.ref_tags.iter().map(|t| (*t).to_string()).collect())
         .unwrap_or_default();

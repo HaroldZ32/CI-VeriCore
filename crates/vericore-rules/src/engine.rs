@@ -209,7 +209,7 @@ impl RuleEngine {
         }
         let missing: Vec<_> = errors
             .into_values()
-            .map(RuleFinding::syntax_error)
+            .filter_map(|d| self.policy.frontend_finding(RuleFinding::syntax_error(d)))
             .collect();
         findings.extend(missing);
     }

@@ -1,6 +1,6 @@
 //! Policy configuration (`.vericore.toml`) loading and upward discovery.
 
-use crate::catalog::{RuleMetadata, RuleTier};
+use crate::catalog::{ALL_RULES, RuleCategory, RuleMetadata, RuleTier, lookup_rule};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
@@ -15,6 +15,8 @@ pub const DEFAULT_CONFIG_FILENAME: &str = ".vericore.toml";
 /// Errors returned when reading or parsing an existing `.vericore.toml` file.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("unknown lint rule '{id}' in '{path}'")]
+    UnknownRule { path: PathBuf, id: String },
     #[error("config file '{path}' exists but could not be read: {source}")]
     Unreadable {
         path: PathBuf,
@@ -50,8 +52,36 @@ impl From<ConfigSeverity> for DiagSeverity {
     }
 }
 
+/// Built-in rule sets. A formal job always selects the functional set.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LintProfile {
+    LintRtl,
+    #[default]
+    LintRtlEnhanced,
+    LintFunctionalRtl,
+}
+
+impl std::str::FromStr for LintProfile {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        serde_json::from_value(serde_json::Value::String(value.to_ascii_uppercase()))
+            .map_err(|e| format!("invalid lint profile: {e}"))
+    }
+}
+
+/// How long a stream RPC should wait for a full analysis before returning a job.
+/// No limit by default. This never limits the analysis itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisConfig {
+    pub rpc_wait_ms: Option<u64>,
+}
+
 /// Per-rule override entry in `[rules.<RULE_ID>]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleOverride {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -61,6 +91,7 @@ pub struct RuleOverride {
 
 /// Tunable thresholds for L1 coding style and naming rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StyleThresholds {
     #[serde(default = "default_max_line_length")]
     pub max_line_length: usize,
@@ -100,7 +131,14 @@ const fn default_max_logic_depth() -> u32 {
 
 /// Top-level `.vericore.toml` rule policy configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
+    #[serde(default)]
+    pub profile: LintProfile,
+    #[serde(default)]
+    pub analysis: AnalysisConfig,
+    #[serde(default)]
+    pub categories: BTreeMap<RuleCategory, RuleOverride>,
     #[serde(default = "default_true")]
     pub enable_l1: bool,
     #[serde(default = "default_true")]
@@ -124,6 +162,9 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
+            profile: LintProfile::default(),
+            analysis: AnalysisConfig::default(),
+            categories: BTreeMap::new(),
             enable_l1: true,
             enable_l2: true,
             enable_l3: true,
@@ -140,10 +181,78 @@ impl Default for PolicyConfig {
 impl PolicyConfig {
     /// Parses a `.vericore.toml` policy string.
     pub fn parse_toml(raw: &str, path: &Path) -> Result<Self, ConfigError> {
-        toml::from_str(raw).map_err(|source| ConfigError::Parse {
+        let policy: Self = toml::from_str(raw).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
-        })
+        })?;
+        for id in policy.rules.keys() {
+            if !Self::known_rule(id) {
+                return Err(ConfigError::UnknownRule {
+                    path: path.to_owned(),
+                    id: id.clone(),
+                });
+            }
+        }
+        Ok(policy)
+    }
+
+    fn known_rule(id: &str) -> bool {
+        lookup_rule(id).is_some() || matches!(id, "VC-L1-SYNTAX-ERR" | "VC-L1-SOURCE-SKIPPED")
+    }
+
+    /// A one-run CLI override has priority over the project file.
+    pub fn set_rule(&mut self, option: &str) -> Result<(), String> {
+        let (id, value) = option
+            .split_once('=')
+            .ok_or("expected RULE_ID=on|off|error|warning|info|hint")?;
+        if !Self::known_rule(id) {
+            return Err(format!("unknown lint rule '{id}'"));
+        }
+        let entry = self.rules.entry(id.to_owned()).or_default();
+        match value {
+            "on" | "off" => entry.enabled = Some(value == "on"),
+            _ => {
+                entry.severity = Some(
+                    serde_json::from_value(serde_json::Value::String(value.to_owned()))
+                        .map_err(|e| format!("invalid severity for '{id}': {e}"))?,
+                );
+                entry.enabled = Some(true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Input coverage and parser diagnostics are independent of style and tier switches.
+    pub fn frontend_finding(&self, mut finding: crate::RuleFinding) -> Option<crate::RuleFinding> {
+        if let Some(entry) = self.rules.get(&finding.rule_id) {
+            if entry.enabled == Some(false) {
+                return None;
+            }
+            if let Some(severity) = entry.severity {
+                finding.severity = severity.into();
+            }
+        }
+        Some(finding)
+    }
+
+    /// Export a project policy with commented rule overrides.
+    pub fn template(&self) -> Result<String, toml::ser::Error> {
+        let mut text = toml::to_string_pretty(self)?;
+        if self.analysis.rpc_wait_ms.is_none() {
+            text = text.replacen("[analysis]\n","[analysis]\n# Optional RPC wait before returning a job. Omit to wait for completion.\n# rpc_wait_ms = 1000\n",1);
+        }
+        text.push_str("\n# Rule settings after overrides. Uncomment an entry to customize it.\n");
+        for rule in ALL_RULES.iter().filter(|r| !self.rules.contains_key(r.id)) {
+            text.push_str(&format!(
+                "\n# {} ({:?})\n# [rules.{}]\n# enabled = {}\n# severity = {:?}\n",
+                rule.summary,
+                rule.category,
+                rule.id,
+                self.is_rule_enabled(rule),
+                format!("{:?}", self.effective_severity(rule)).to_lowercase()
+            ));
+        }
+        Ok(text)
     }
 
     /// Loads a `.vericore.toml` file from an explicit path.
@@ -158,26 +267,58 @@ impl PolicyConfig {
     /// Returns whether `rule` is enabled under this policy.
     #[must_use]
     pub fn is_rule_enabled(&self, rule: &RuleMetadata) -> bool {
-        if let Some(ov) = self.rules.get(rule.id)
-            && let Some(enabled) = ov.enabled
-        {
-            return enabled;
-        }
-        match rule.tier {
+        let tier = match rule.tier {
             RuleTier::L1 => self.enable_l1,
             RuleTier::L2 => self.enable_l2,
             RuleTier::L3 => self.enable_l3,
             RuleTier::L4 => self.enable_l4,
+        };
+        let included = match self.profile {
+            LintProfile::LintRtl => matches!(rule.tier, RuleTier::L1 | RuleTier::L2),
+            LintProfile::LintRtlEnhanced => rule.tier != RuleTier::L4,
+            LintProfile::LintFunctionalRtl => rule.tier == RuleTier::L4,
+        };
+        // Static and formal jobs use different execution engines. Explicit
+        // overrides can add e.g. one L3 check to LINT_RTL, never start a solver.
+        if (rule.tier == RuleTier::L4) != (self.profile == LintProfile::LintFunctionalRtl) {
+            return false;
         }
+        self.rules
+            .get(rule.id)
+            .and_then(|o| o.enabled)
+            .or_else(|| self.categories.get(&rule.category).and_then(|o| o.enabled))
+            .unwrap_or(tier && included)
     }
 
-    /// Resolves effective severity for `rule` under this policy.
     #[must_use]
     pub fn effective_severity(&self, rule: &RuleMetadata) -> DiagSeverity {
         self.rules
             .get(rule.id)
-            .and_then(|ov| ov.severity)
+            .and_then(|o| o.severity)
+            .or_else(|| self.categories.get(&rule.category).and_then(|o| o.severity))
             .map_or(rule.default_severity, DiagSeverity::from)
+    }
+
+    #[must_use]
+    pub fn has_design_rules(&self) -> bool {
+        ALL_RULES
+            .iter()
+            .any(|r| r.tier == RuleTier::L3 && self.is_rule_enabled(r))
+    }
+
+    /// Effective settings for tools that present rule configuration to the user.
+    pub fn rule_list(&self) -> Vec<serde_json::Value> {
+        ALL_RULES
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id":r.id,"name":r.name,"tier":r.tier,"category":r.category,
+                    "default_severity":r.default_severity,"has_quick_fix":r.has_quick_fix,
+                    "ref_tags":r.ref_tags,"summary":r.summary,
+                    "enabled":self.is_rule_enabled(r),"severity":self.effective_severity(r),
+                })
+            })
+            .collect()
     }
 }
 
@@ -188,7 +329,10 @@ impl PolicyConfig {
 /// cannot be read or parsed returns `Err`.
 pub fn discover_config(start_dir: &Path) -> Result<Option<(PathBuf, PolicyConfig)>, ConfigError> {
     let home = env::var_os("HOME").map(PathBuf::from);
-    discover_config_with_home(start_dir, home.as_deref())
+    let start = start_dir
+        .canonicalize()
+        .unwrap_or_else(|_| start_dir.to_owned());
+    discover_config_with_home(&start, home.as_deref())
 }
 
 /// Deterministic helper for [`discover_config`] with an explicit optional `home_dir` boundary.

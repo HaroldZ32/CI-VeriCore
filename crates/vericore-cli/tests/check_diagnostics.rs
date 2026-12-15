@@ -327,3 +327,127 @@ fn frontend_errors_reach_cli_rpc_and_editor_and_clear_on_repair() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn profiles_file_category_rule_cli_and_formal_overrides() {
+    let bin = env!("CARGO_BIN_EXE_vericore-cli");
+    let ws = make_temp_dir("lint_profiles");
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (name, tiers) in [
+        ("LINT_RTL", &["L1", "L2"][..]),
+        ("LINT_RTL_ENHANCED", &["L1", "L2", "L3"][..]),
+        ("LINT_FUNCTIONAL_RTL", &["L4"][..]),
+    ] {
+        let template = run(&["rule-list", "--profile", name, "--format", "toml"]);
+        assert!(template.status.success());
+        fs::write(ws.join("policy.toml"), template.stdout).unwrap();
+        let list = run(&["rule-list", "--config", "policy.toml", "--format", "json"]);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout).unwrap();
+        assert_eq!(rows.len(), vericore_rules::ALL_RULES.len());
+        for row in rows {
+            assert_eq!(
+                row["enabled"],
+                tiers.contains(&row["tier"].as_str().unwrap()),
+                "{} in {}",
+                row["id"],
+                name
+            );
+        }
+    }
+    fs::write(
+        ws.join("top.sv"),
+        "module top(input logic [7:0] a, output logic [3:0] y); assign y=a; endmodule\n",
+    )
+    .unwrap();
+    fs::write(ws.join("top.f"), "top.sv\n").unwrap();
+    fs::write(
+        ws.join(".vericore.toml"),
+        r#"profile = "LINT_RTL"
+[categories.ExpressionWidth]
+enabled = false
+[rules.VC-L2-WIDTH-TRUNC]
+enabled = true
+severity = "error"
+"#,
+    )
+    .unwrap();
+    let out = run(&["check", "--filelist", "top.f"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("error[VC-L2-WIDTH-TRUNC]"));
+    let out = run(&[
+        "ci-run",
+        "--filelist",
+        "top.f",
+        "--rule",
+        "VC-L2-WIDTH-TRUNC=off",
+    ]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("VC-L2-WIDTH-TRUNC"));
+    let out = run(&["rule-list", "--rule", "VC-L2-TYPO=off"]);
+    assert!(!out.status.success());
+    fs::write(ws.join("deep.sv"),"module deep(input logic a,output logic y);\nlogic w1,w2,w3;\nassign w1=~a;\nassign w2=~w1;\nassign w3=~w2;\nassign y=~w3;\nendmodule\n").unwrap();
+    fs::write(ws.join("deep.f"), "deep.sv\n").unwrap();
+    fs::write(
+        ws.join("deep.toml"),
+        "max_logic_depth=2\n[rules.VC-L3-LOGIC-DEPTH]\nseverity='error'\n",
+    )
+    .unwrap();
+    for name in ["LINT_RTL", "LINT_RTL_ENHANCED"] {
+        let out = run(&[
+            "check",
+            "--filelist",
+            "deep.f",
+            "--profile",
+            name,
+            "--config",
+            "deep.toml",
+        ]);
+        assert_eq!(out.status.success(), name == "LINT_RTL");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).contains("error[VC-L3-LOGIC-DEPTH]"),
+            name == "LINT_RTL_ENHANCED"
+        );
+    }
+    let rtl = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/formal-smoke/oob_bug.sv");
+    fs::copy(rtl, ws.join("oob_bug.sv")).unwrap();
+    fs::write(ws.join("oob.f"), "oob_bug.sv\n").unwrap();
+    for (flag, enabled) in [
+        ("VC-L4-DYNAMIC-OOB=on", true),
+        ("VC-L4-DYNAMIC-OOB=off", false),
+    ] {
+        let out = run(&[
+            "formal",
+            "--profile",
+            "LINT_FUNCTIONAL_RTL",
+            "--filelist",
+            "oob.f",
+            "--module",
+            "oob_bug",
+            "--yosys",
+            "./unavailable",
+            "--rule",
+            flag,
+            "--json-out",
+            "formal.json",
+        ]);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(ws.join("formal.json")).unwrap()).unwrap();
+        assert_eq!(
+            report["synthesized_properties"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["rule_id"] == "VC-L4-DYNAMIC-OOB"),
+            enabled
+        );
+    }
+    fs::remove_dir_all(ws).unwrap();
+}

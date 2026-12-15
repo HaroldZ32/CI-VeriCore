@@ -17,7 +17,7 @@ pub enum RuleTier {
 }
 
 /// High-level functional category of a lint rule.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RuleCategory {
     ExpressionWidth,
     ProceduralCase,

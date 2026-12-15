@@ -60,6 +60,43 @@ pub struct ServerConfig {
     pub vhdl: VhdlConfig,
 }
 
+impl ServerConfig {
+    pub(crate) fn load_policy(&self) -> Result<PolicyConfig, String> {
+        let mut policy = if let Some(path) = &self.policy_path {
+            PolicyConfig::load_from_path(path).map_err(|e| e.to_string())?
+        } else if let Some(root) = self
+            .root_dir
+            .as_deref()
+            .or_else(|| self.filelist.as_deref().and_then(Path::parent))
+        {
+            let root = if root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                root
+            };
+            discover_config(root)
+                .map_err(|e| e.to_string())?
+                .map(|(_, p)| p)
+                .unwrap_or_default()
+        } else {
+            PolicyConfig::default()
+        };
+        policy.allow_unresolved_blackbox |= self.allow_blackbox;
+        Ok(policy)
+    }
+
+    fn update_policy_path(&mut self, params: &Value) -> Result<(), (i32, String)> {
+        if let Some(path) = params.get("policy_path") {
+            self.policy_path = match path {
+                Value::Null => None,
+                Value::String(path) => Some(PathBuf::from(path)),
+                _ => return Err((-32602, "policy_path must be a path or null".into())),
+            };
+        }
+        Ok(())
+    }
+}
+
 struct PreparedUnit {
     edit: vericore_db::PreparedEdit,
     findings: Option<BTreeMap<String, Vec<RuleFinding>>>,
@@ -82,6 +119,7 @@ impl Drop for PendingEdit {
 
 /// Stateful single-project LSP 3.17 + `vericore/*` server sharing one hot [`VeriCoreDb`].
 pub struct VeriCoreServer {
+    pub(crate) jobs: crate::jobs::Jobs,
     config: ServerConfig,
     policy: PolicyConfig,
     waivers: WaiverFile,
@@ -131,21 +169,15 @@ impl VeriCoreServer {
     /// Creates a new [`VeriCoreServer`] with optional pre-loaded config.
     #[must_use]
     pub fn new(config: ServerConfig) -> Self {
-        let mut policy = config
-            .policy_path
-            .as_deref()
-            .and_then(|p| PolicyConfig::load_from_path(p).ok())
-            .or_else(|| {
-                config
-                    .root_dir
-                    .as_deref()
-                    .and_then(|r| discover_config(r).ok().flatten().map(|(_, c)| c))
-            })
-            .unwrap_or_default();
-        if config.allow_blackbox {
-            policy.allow_unresolved_blackbox = true;
-        }
+        let policy = config.load_policy().unwrap_or_default();
+        Self::with_policy(config, policy, crate::jobs::Jobs::default())
+    }
 
+    pub(crate) fn with_policy(
+        config: ServerConfig,
+        policy: PolicyConfig,
+        jobs: crate::jobs::Jobs,
+    ) -> Self {
         let waivers = config
             .waiver_path
             .as_deref()
@@ -153,6 +185,7 @@ impl VeriCoreServer {
             .unwrap_or_default();
 
         Self {
+            jobs,
             config,
             policy,
             waivers,
@@ -196,6 +229,11 @@ impl VeriCoreServer {
             revision: 0,
             shutdown_requested: false,
         }
+    }
+
+    fn install_policy(&mut self, policy: PolicyConfig) {
+        self.jobs.set_wait(policy.analysis.rpc_wait_ms);
+        self.policy = policy;
     }
 
     /// Processes a single JSON-RPC 2.0 request or notification and returns `(outgoing_messages, should_exit)`.
@@ -381,6 +419,7 @@ impl VeriCoreServer {
                 method,
                 "vericore/workspace/configure"
                     | "vericore/workspace/buildIndex"
+                    | "vericore/analysis/runLint"
                     | "vericore/workspace/reloadConstraints"
             ) || (matches!(method, "shutdown" | "exit")
                 && self.scheduled.is_none_or(|(owner, _)| owner == stream)
@@ -779,6 +818,10 @@ impl VeriCoreServer {
                     self.config.formal.workspace_root = Some(p.clone());
                     self.config.vhdl.workspace_root = Some(p);
                 }
+                match self.config.load_policy() {
+                    Ok(policy) => self.install_policy(policy),
+                    Err(e) => return (reply_opt(id, Err((-32602, e))), false),
+                }
                 let result = json!({
                     "capabilities": {
                         "textDocumentSync": {"openClose":true,"change":2,"save":{"includeText":false}},
@@ -800,6 +843,9 @@ impl VeriCoreServer {
                             "vericoreExtensions": [
                                 "vericore/workspace/configure",
                                 "vericore/workspace/buildIndex",
+                                "vericore/workspace/getPolicy",
+                                "vericore/workspace/analysisStatus",
+                                "vericore/analysis/runLint",
                                 "vericore/workspace/reloadConstraints",
                                 "vericore/workspace/compileLibdb",
                                 "vericore/workspace/toolchainStatus",
@@ -871,8 +917,16 @@ impl VeriCoreServer {
 
             // ---------------- CI-VeriCore EDA Extensions ----------------
             "vericore/workspace/configure" => (reply_opt(id, self.on_configure(params)), false),
-            "vericore/workspace/buildIndex" => {
-                let (res, notifs) = self.on_build_index();
+            crate::jobs::STATUS => (reply_opt(id, Ok(self.jobs.status())), false),
+            "vericore/workspace/getPolicy" => (
+                reply_opt(
+                    id,
+                    Ok(json!({"policy":self.policy, "rules":self.policy.rule_list()})),
+                ),
+                false,
+            ),
+            "vericore/workspace/buildIndex" | "vericore/analysis/runLint" => {
+                let (res, notifs) = self.on_build_index(method == "vericore/analysis/runLint");
                 let mut out = reply_opt(id, res);
                 out.extend(notifs);
                 (out, false)
@@ -955,6 +1009,11 @@ impl VeriCoreServer {
 
     /// Triggers a full cold/warm index build from the current [`ServerConfig`].
     pub fn build_index(&mut self) -> Result<Value, String> {
+        self.build_workspace(false)
+    }
+
+    fn build_workspace(&mut self, static_lint: bool) -> Result<Value, String> {
+        self.jobs.stage("inputs");
         if let Some(fl_path) = self.config.filelist.clone() {
             let parsed = parse_filelist(&fl_path)?;
             if self.config.root_dir.is_none() {
@@ -977,6 +1036,12 @@ impl VeriCoreServer {
             }
         }
 
+        let policy = self.config.load_policy()?;
+        if static_lint && policy.profile == vericore_rules::LintProfile::LintFunctionalRtl {
+            return Err(
+                "LINT_FUNCTIONAL_RTL requires vericore/analysis/runFormal with a module".into(),
+            );
+        }
         self.load_libs_and_constraints()?;
 
         let root_dir = self
@@ -1005,7 +1070,9 @@ impl VeriCoreServer {
             vcilm_archives: self.vcilm_archives.clone(),
         };
 
+        self.jobs.stage("index");
         let (mut db, report) = VeriCoreDb::build_cold(db_cfg).map_err(|e| e.to_string())?;
+        self.jobs.stage("symbols");
         let vhdl_backend = db.vhdl_result().backend_used.clone();
         // didOpen can precede buildIndex. Keep parser diagnostics in sync with
         // the editor text used by SymbolIndex, including unsaved changes.
@@ -1018,6 +1085,7 @@ impl VeriCoreServer {
         let index =
             SymbolIndex::build_from_db(&mut db, &self.open_buffers).map_err(|e| e.to_string())?;
         self.preview_path = None;
+        self.install_policy(policy);
         self.db = Some(db);
         self.index = index;
         self.revision += 1;
@@ -1079,160 +1147,153 @@ impl VeriCoreServer {
             self.vcilm_archives = loaded;
         }
 
-        if self.config.allow_blackbox {
-            self.policy.allow_unresolved_blackbox = true;
-        }
         Ok(())
     }
 
     fn on_configure(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let mut config = self.config.clone();
         if let Some(root) = params.get("root_dir").and_then(Value::as_str) {
             let p = PathBuf::from(root);
-            self.config.root_dir = Some(p.clone());
-            self.config.formatter.workspace_root = Some(p.clone());
-            self.config.formal.workspace_root = Some(p.clone());
-            self.config.vhdl.workspace_root = Some(p);
+            config.root_dir = Some(p.clone());
+            config.formatter.workspace_root = Some(p.clone());
+            config.formal.workspace_root = Some(p.clone());
+            config.vhdl.workspace_root = Some(p);
         }
         if let Some(cache) = params.get("cache_dir").and_then(Value::as_str) {
-            self.config.cache_dir = Some(PathBuf::from(cache));
+            config.cache_dir = Some(PathBuf::from(cache));
         }
         if let Some(fl) = params.get("filelist").and_then(Value::as_str) {
-            self.config.filelist = Some(PathBuf::from(fl));
+            config.filelist = Some(PathBuf::from(fl));
         }
         if let Some(files) = params.get("source_files").and_then(Value::as_array) {
-            self.config.source_files = files
+            config.source_files = files
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(incs) = params.get("include_dirs").and_then(Value::as_array) {
-            self.config.include_dirs = incs
+            config.include_dirs = incs
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(defs) = params.get("defines").and_then(Value::as_array) {
-            self.config.defines = defs
+            config.defines = defs
                 .iter()
                 .filter_map(Value::as_str)
                 .map(ToString::to_string)
                 .collect();
         }
         if let Some(arr) = params.get("lib_files").and_then(Value::as_array) {
-            self.config.lib_files = arr
+            config.lib_files = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(arr) = params.get("lib_dirs").and_then(Value::as_array) {
-            self.config.lib_dirs = arr
+            config.lib_dirs = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(arr) = params.get("libdb_files").and_then(Value::as_array) {
-            self.config.libdb_files = arr
+            config.libdb_files = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(arr) = params.get("sgdc_files").and_then(Value::as_array) {
-            self.config.sgdc_files = arr
+            config.sgdc_files = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(arr) = params.get("top_modules").and_then(Value::as_array) {
-            self.config.top_modules = arr
+            config.top_modules = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(ToString::to_string)
                 .collect();
         }
         if let Some(jobs) = params.get("jobs").and_then(Value::as_u64) {
-            self.config.jobs = jobs as usize;
+            config.jobs = jobs as usize;
         }
         if let Some(ab) = params.get("allow_blackbox").and_then(Value::as_bool) {
-            self.config.allow_blackbox = ab;
-            self.policy.allow_unresolved_blackbox = ab;
+            config.allow_blackbox = ab;
         }
-        if let Some(cfg_path) = params.get("policy_path").and_then(Value::as_str) {
-            let p = PathBuf::from(cfg_path);
-            self.policy = PolicyConfig::load_from_path(&p).map_err(|e| (-32602, e.to_string()))?;
-            if self.config.allow_blackbox {
-                self.policy.allow_unresolved_blackbox = true;
-            }
-            self.config.policy_path = Some(p);
-        }
+        config.update_policy_path(params)?;
+        let policy = config.load_policy().map_err(|e| (-32602, e))?;
         if let Some(w_path) = params.get("waiver_path").and_then(Value::as_str) {
             let p = PathBuf::from(w_path);
             self.waivers = WaiverFile::load_optional(&p).map_err(|e| (-32602, e.to_string()))?;
-            self.config.waiver_path = Some(p);
+            config.waiver_path = Some(p);
         }
         if let Some(fmt_bin) = params.get("formatter_bin").and_then(Value::as_str) {
-            self.config.formatter.explicit_bin = Some(PathBuf::from(fmt_bin));
+            config.formatter.explicit_bin = Some(PathBuf::from(fmt_bin));
         }
         if let Some(yosys_bin) = params.get("yosys_bin").and_then(Value::as_str) {
-            self.config.formal.explicit_yosys = Some(PathBuf::from(yosys_bin));
+            config.formal.explicit_yosys = Some(PathBuf::from(yosys_bin));
         }
         if let Some(solver_bin) = params.get("formal_solver_bin").and_then(Value::as_str) {
-            self.config.formal.explicit_solver = Some(PathBuf::from(solver_bin));
+            config.formal.explicit_solver = Some(PathBuf::from(solver_bin));
         }
         if let Some(depth) = params.get("formal_max_depth").and_then(Value::as_u64) {
-            self.config.formal.max_depth = depth as u32;
+            config.formal.max_depth = depth as u32;
         }
         if let Some(timeout) = params.get("formal_timeout_sec").and_then(Value::as_u64) {
-            self.config.formal.timeout_sec = timeout;
+            config.formal.timeout_sec = timeout;
         }
         if let Some(mem_mb) = params.get("formal_max_mem_mb").and_then(Value::as_u64) {
-            self.config.formal.max_mem_mb = mem_mb;
+            config.formal.max_mem_mb = mem_mb;
         }
         if let Some(art_dir) = params.get("formal_artifact_dir").and_then(Value::as_str) {
-            self.config.formal.artifact_dir = Some(PathBuf::from(art_dir));
+            config.formal.artifact_dir = Some(PathBuf::from(art_dir));
         }
         if let Some(on_save) = params.get("formal_on_save").and_then(Value::as_bool) {
-            self.config.formal_on_save = on_save;
+            config.formal_on_save = on_save;
         }
         if let Some(arr) = params.get("vcilm_files").and_then(Value::as_array) {
-            self.config.vcilm_files = arr
+            config.vcilm_files = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(arr) = params.get("vcilm_dirs").and_then(Value::as_array) {
-            self.config.vcilm_dirs = arr
+            config.vcilm_dirs = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(arr) = params.get("vhdl_files").and_then(Value::as_array) {
-            self.config.vhdl_files = arr
+            config.vhdl_files = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
         if let Some(worker) = params.get("vhdl_worker_bin").and_then(Value::as_str) {
-            self.config.vhdl.explicit_worker = Some(PathBuf::from(worker));
+            config.vhdl.explicit_worker = Some(PathBuf::from(worker));
         }
         if let Some(ghdl) = params.get("ghdl_bin").and_then(Value::as_str) {
-            self.config.vhdl.explicit_ghdl = Some(PathBuf::from(ghdl));
+            config.vhdl.explicit_ghdl = Some(PathBuf::from(ghdl));
         }
         if let Some(std_str) = params.get("vhdl_std").and_then(Value::as_str) {
-            self.config.vhdl.vhdl_std = std_str.to_string();
+            config.vhdl.vhdl_std = std_str.to_string();
         }
         if let Some(timeout) = params.get("vhdl_timeout_sec").and_then(Value::as_u64) {
-            self.config.vhdl.timeout_sec = timeout;
+            config.vhdl.timeout_sec = timeout;
         }
 
+        self.config = config;
+        self.install_policy(policy);
         Ok(json!({ "ok": true }))
     }
 
@@ -1338,8 +1399,8 @@ impl VeriCoreServer {
         }))
     }
 
-    fn on_build_index(&mut self) -> (Result<Value, (i32, String)>, Vec<Value>) {
-        match self.build_index() {
+    fn on_build_index(&mut self, static_lint: bool) -> (Result<Value, (i32, String)>, Vec<Value>) {
+        match self.build_workspace(static_lint) {
             Ok(summary) => {
                 let notifs = self.build_all_publish_notifications(1);
                 (Ok(summary), notifs)
@@ -1348,53 +1409,55 @@ impl VeriCoreServer {
         }
     }
 
-    fn on_reload_constraints(
-        &mut self,
-        params: &Value,
-    ) -> (Result<Value, (i32, String)>, Vec<Value>) {
-        if let Some(p) = params.get("policy_path").and_then(Value::as_str) {
-            self.config.policy_path = Some(PathBuf::from(p));
+    // Validate the complete replacement before publishing any of it.
+    fn reload_inputs(&mut self, params: &Value) -> Result<(), (i32, String)> {
+        let mut config = self.config.clone();
+        config.update_policy_path(params)?;
+        let policy = config.load_policy().map_err(|e| (-32602, e))?;
+        if let Some(path) = params.get("waiver_path").and_then(Value::as_str) {
+            config.waiver_path = Some(PathBuf::from(path));
         }
-        if let Some(p) = params.get("waiver_path").and_then(Value::as_str) {
-            self.config.waiver_path = Some(PathBuf::from(p));
-        }
+        let waivers = config
+            .waiver_path
+            .as_deref()
+            .map(WaiverFile::load_optional)
+            .transpose()
+            .map_err(|e| (-32602, e.to_string()))?;
         if let Some(arr) = params.get("sgdc_files").and_then(Value::as_array) {
-            self.config.sgdc_files = arr
+            config.sgdc_files = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
                 .collect();
         }
-        if !self.config.sgdc_files.is_empty() {
-            let mut merged = ConstraintSet::default();
-            for p in &self.config.sgdc_files {
-                match ConstraintSet::load_file(p) {
-                    Ok(cs) => merged.merge(cs),
-                    Err(e) => return (Err((-32602, e.to_string())), Vec::new()),
-                }
-            }
-            self.constraints = Some(merged);
+        let mut constraints = ConstraintSet::default();
+        for path in &config.sgdc_files {
+            constraints.merge(ConstraintSet::load_file(path).map_err(|e| (-32602, e.to_string()))?);
         }
+        self.constraints = (!config.sgdc_files.is_empty()).then_some(constraints);
+        self.install_policy(policy);
+        self.config = config;
+        if let Some(w) = waivers {
+            self.waivers = w;
+        }
+        Ok(())
+    }
 
-        if let Some(p) = &self.config.policy_path {
-            match PolicyConfig::load_from_path(p) {
-                Ok(cfg) => self.policy = cfg,
-                Err(e) => return (Err((-32602, e.to_string())), Vec::new()),
-            }
+    fn on_reload_constraints(
+        &mut self,
+        params: &Value,
+    ) -> (Result<Value, (i32, String)>, Vec<Value>) {
+        self.jobs.stage("inputs");
+        if let Err(error) = self.reload_inputs(params) {
+            return (Err(error), Vec::new());
         }
-        if let Some(p) = &self.config.waiver_path {
-            match WaiverFile::load_optional(p) {
-                Ok(w) => self.waivers = w,
-                Err(e) => return (Err((-32602, e.to_string())), Vec::new()),
-            }
-        }
-
         self.revision += 1;
         self.recompute_all_findings();
         let notifs = self.build_all_publish_notifications(1);
         (
             Ok(json!({
                 "ok": true,
+                "revision": self.revision,
                 "active_findings": self.last_audit.active_findings,
                 "waived_findings": self.last_audit.waived_findings,
                 "stale_waivers": self.last_audit.stale_waivers.len(),
@@ -1832,7 +1895,7 @@ impl VeriCoreServer {
                 diags
                     .iter()
                     .filter(|d| d.severity == DiagSeverity::Error)
-                    .map(RuleFinding::syntax_error),
+                    .filter_map(|d| self.policy.frontend_finding(RuleFinding::syntax_error(d))),
             );
         }
         let (evals, _) = apply_waivers_owned(&self.waivers, l1);
@@ -1987,7 +2050,11 @@ impl VeriCoreServer {
         all_findings.extend(self.l3_findings.iter().cloned());
 
         if let Some(db) = &self.db {
-            all_findings.extend(db.skipped_sources().iter().map(RuleFinding::skipped_source));
+            all_findings.extend(
+                db.skipped_sources()
+                    .iter()
+                    .filter_map(|d| self.policy.frontend_finding(RuleFinding::skipped_source(d))),
+            );
             RuleEngine::new(self.policy.clone()).append_frontend_errors(
                 &mut all_findings,
                 db.raw_diagnostics(),
@@ -2088,10 +2155,13 @@ impl VeriCoreServer {
     }
 
     fn recompute_all_findings(&mut self) {
+        self.jobs.stage("modules");
         self.module_findings.clear();
         let modules: Vec<_> = self.index.irs.keys().cloned().collect();
         self.recompute_dirty_module_findings(&modules);
+        self.jobs.stage("design");
         self.recompute_design();
+        self.jobs.stage("diagnostics");
     }
 
     fn graph_sources(&self) -> (BTreeMap<String, String>, GraphBuildOptions) {
@@ -2698,7 +2768,9 @@ impl VeriCoreServer {
         };
         for m in modules {
             if let Ok(req) = self.build_formal_request_for_module(&m, false) {
-                let _ = self.formal_jobs.submit(self.config.formal.clone(), req);
+                let mut cfg = self.config.formal.clone();
+                cfg.policy = self.policy.clone();
+                let _ = self.formal_jobs.submit(cfg, req);
             }
         }
     }
@@ -2738,6 +2810,7 @@ impl VeriCoreServer {
             .unwrap_or(true);
 
         let mut cfg = self.config.formal.clone();
+        cfg.policy = self.policy.clone();
         if let Some(depth) = params.get("max_depth").and_then(Value::as_u64) {
             cfg.max_depth = depth as u32;
         }
@@ -3017,7 +3090,7 @@ fn reply_opt(id: Option<Value>, res: Result<Value, (i32, String)>) -> Vec<Value>
 }
 
 pub(super) fn requires_snapshot(method: &str) -> bool {
-    method.starts_with("vericore/analysis/")
+    (method.starts_with("vericore/analysis/") && method != "vericore/analysis/runLint")
         || method.starts_with("vericore/hierarchy/")
         || method.starts_with("vericore/waiver/")
         || matches!(

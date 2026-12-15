@@ -71,6 +71,8 @@ flowchart TB
 
 以下示例中的路径和模块名需替换为工程实际值。首次接入可直接运行 `vericore-cli check --filelist chip.f`。如果模块名与加密文件名不一致，优先提供接口模型或通过 SGDC 声明黑盒。`--allow-blackbox` 会放宽**所有**未知模块的检查，也可能掩盖例化名称拼写错误。
 
+静态检查默认采用 `LINT_RTL_ENHANCED`。基础检查用 `--profile LINT_RTL`，模块级功能验证用 `formal --module <模块名> --profile LINT_FUNCTIONAL_RTL`。执行 `vericore-cli rule-list --format toml > project-lint.toml` 可以导出[可编辑的工程策略](docs/CONFIGURATION-AND-WAIVERS.md)，再用 `--config project-lint.toml` 加载。大工程可按需启用 [RPC 后台分析与进度查询](docs/LSP-AND-RPC-PROTOCOL.md#全工程任务与等待时间)。
+
 ### 1. 预编译工艺库 `.lib` 为 `.libdb`
 
 ```bash

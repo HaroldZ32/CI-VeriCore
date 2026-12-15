@@ -1273,3 +1273,94 @@ fn parameter_graph_survives_unrelated_edits_and_tracks_override_removal() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn full_analysis_jobs_and_atomic_policy_reload() {
+    let dir = temp_dir("policy_jobs");
+    let source = dir.join("top.sv");
+    let policy = dir.join(".vericore.toml");
+    fs::write(
+        &source,
+        "module top(input logic [7:0] a,output logic [3:0] y); assign y=a; endmodule\n",
+    )
+    .unwrap();
+    fs::write(
+        &policy,
+        r#"profile="LINT_RTL"
+[analysis]
+rpc_wait_ms=0
+[rules.VC-L2-WIDTH-TRUNC]
+severity="error"
+"#,
+    )
+    .unwrap();
+    let handle = ServerHandle::spawn(ServerConfig::default()).unwrap();
+    let call = |method: &str, params: Value| {
+        let mut input = vec![];
+        write_frame(
+            &mut input,
+            &json!({"jsonrpc":"2.0","method":method,"id":1,"params":params}),
+        )
+        .unwrap();
+        let mut out = vec![];
+        serve_stream(std::io::Cursor::new(input), &mut out, handle.clone()).unwrap();
+        let mut slice = &out[..];
+        let mut frames = vec![];
+        while let Some(msg) = read_frame(&mut slice).unwrap() {
+            frames.push(msg);
+        }
+        assert_eq!(frames.iter().filter(|m| m.get("id").is_some()).count(), 1);
+        frames
+    };
+    assert_eq!(
+        call(
+            "vericore/workspace/configure",
+            json!({"root_dir":dir,"source_files":[source]})
+        )[0]["result"]["ok"],
+        true
+    );
+    let get_policy = || call("vericore/workspace/getPolicy", json!({}))[0]["result"].clone();
+    let before = get_policy();
+    assert_eq!(before["policy"]["profile"], "LINT_RTL");
+    let built = call("vericore/workspace/buildIndex", json!({}));
+    assert_eq!(built[0]["result"]["state"], "running");
+    assert_eq!(built[1]["method"], "vericore/workspace/analysisFinished");
+    assert_eq!(built[1]["params"]["state"], "completed");
+    assert_eq!(built[1]["params"]["job_id"], built[0]["result"]["job_id"]);
+    assert_eq!(built[2]["params"]["diagnostics"][0]["severity"], 1);
+    let diagnostics = || {
+        call(
+            "vericore/analysis/getDiagnostics",
+            json!({"rule_id":"VC-L2-WIDTH-TRUNC"}),
+        )[0]["result"]
+            .clone()
+    };
+    let first = diagnostics();
+    assert_eq!(first["items"][0]["finding"]["severity"], "Error");
+    fs::write(&policy, "[rules.VC-L2-TYPO]\nenabled=false\n").unwrap();
+    let failure = call("vericore/workspace/reloadConstraints", json!({}));
+    assert_eq!(failure[1]["params"]["state"], "failed");
+    assert_eq!(failure[1]["params"]["error"]["code"], -32602);
+    assert_eq!(get_policy(), before);
+    assert_eq!(diagnostics(), first);
+    fs::write(&policy, "[categories.ExpressionWidth]\nenabled=false\n").unwrap();
+    let reload = call(
+        "vericore/workspace/reloadConstraints",
+        json!({"wait_ms":null}),
+    );
+    assert_eq!(reload[0]["result"]["ok"], true);
+    assert_eq!(diagnostics()["total"], 0);
+    assert_eq!(get_policy()["policy"]["profile"], "LINT_RTL_ENHANCED");
+    fs::remove_file(&policy).unwrap();
+    let run = call("vericore/analysis/runLint", json!({}));
+    assert_eq!(run[0]["result"]["total_modules"], 1);
+    assert_eq!(diagnostics()["items"][0]["finding"]["severity"], "Warning");
+    let status = call("vericore/workspace/analysisStatus", json!({}));
+    assert_eq!(status[0]["result"]["state"], "completed");
+    assert_eq!(status[0]["result"]["result"], run[0]["result"]);
+    assert_eq!(
+        call("vericore/workspace/buildIndex", json!({"wait_ms":-1}))[0]["error"]["code"],
+        -32602
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

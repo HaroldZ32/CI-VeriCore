@@ -4,11 +4,39 @@
 
 ## 1. 规则策略配置：`.vericore.toml`
 
-`CI-VeriCore` 支持通过 `--config <path>` 显式指定策略文件；未指定时自动从工程根目录向上查找 `.vericore.toml`（并在 `$HOME` 处安全停止，缺失配置文件属于正常情况而非报错）。
+### 选择内置规则集
 
-### 完整配置模板
+| 规则集 | 默认范围 | 执行入口 |
+| --- | --- | --- |
+| `LINT_RTL` | L1、L2 共 45 条，覆盖文件、模块、位宽、过程逻辑等检查 | `check`、`ci-run`、工作区索引与全量 Lint |
+| `LINT_RTL_ENHANCED` | L1 至 L3 共 60 条，加入跨层连通性、工艺库、时钟及复位检查 | 同上，静态检查默认采用这套规则 |
+| `LINT_FUNCTIONAL_RTL` | L4 共 8 条，覆盖越界、除零、溢出、分支和 FSM 等自动形式验证 | `formal --module` 或 `vericore/analysis/runFormal` |
+
+规则集按层级选取规则，新增规则自动归入所属层级。静态 Lint 不启动求解器。执行 `formal` 或 `runFormal` 时自动选择功能验证规则集，并沿用同一份工程配置的 L4 开关和严重度。未安装可选工具时，请检查报告的工具状态，未求解的属性不代表验证通过。使用功能验证策略的 RPC 工作区可以先调用 `buildIndex` 准备模块数据，再显式请求 `runFormal`。
+
+```bash
+vericore-cli rule-list --profile LINT_RTL_ENHANCED --format toml > project-lint.toml
+vericore-cli rule-list --config project-lint.toml --format json
+vericore-cli check --filelist chip.f --config project-lint.toml --rule VC-L2-INFER-LATCH=error
+vericore-cli ci-run --filelist chip.f --profile LINT_RTL --rule VC-L1-LINE-STYLE=off
+vericore-cli formal --filelist chip.f --module alu --profile LINT_FUNCTIONAL_RTL --timeout 120
+```
+
+`rule-list` 列出整个目录，`enabled` 和 `severity` 显示当前生效值，JSON 还保留 `default_severity`。TOML 输出包含当前策略和可取消注释的单条规则示例。请输出到新文件，避免重定向清空正在读取的配置。
+
+### 加载与覆盖
+
+- `--config` 或工作区 `policy_path` 显式指定文件。省略时从文件列表所在目录、RPC 工程根目录或 `rule-list` 的当前目录向上查找最近的 `.vericore.toml`，到达用户主目录时停止。缺失自动发现的配置时使用默认策略。显式路径无法读取、字段拼错、规则 ID 未知或严重度无效时会报告错误。
+- `--profile` 替换文件中的基础规则集，保留工程覆盖。开关和严重度各自按优先级解析，从高到低为 `--rule`、`[rules.ID]`、`[categories.类别]`、分层开关与规则集默认值。单独指定文件中的 `severity` 不会打开已禁用的规则。显式 `enabled = true` 可以把某条 L3 规则加入 `LINT_RTL`。
+- `--rule` 可以重复使用，作用于本次运行。值可为 `on`、`off`、`error`、`warning`、`info`、`hint`，设置严重度会同时启用该规则。静态与形式验证入口各自只执行所属引擎的规则。
+- 类别可选 `ExpressionWidth`、`ProceduralCase`、`ConnectivityDrivers`、`SynthesisStyle`、`HierarchyNetlist`、`ClockResetHygiene`、`XPropConsistency`、`FormalFunctional`。局部实例例外建议使用下文的 Waiver。
+- `VC-L1-SYNTAX-ERR` 与 `VC-L1-SOURCE-SKIPPED` 是独立的前端和输入覆盖诊断。只能用单条规则设置覆盖。关闭或降级可能让有语法错误或缺失源码的工程通过 CI。
+
+### 工程配置示例
 
 ```toml
+profile = "LINT_RTL_ENHANCED"
+
 # 分层总开关（均默认 true）
 enable_l1 = true   # 词法 / 语法 / 风格 / 可综合 hygiene
 enable_l2 = true   # 单模块展开 / Slang DFA / 位宽 / 锁存器 / X 态检查
@@ -26,6 +54,16 @@ blackboxes = [
   "PLL_ANALOG_MACRO",
   "SERDES_PHY_ENC",
 ]
+
+[analysis]
+# 仅在支持后台任务的 RPC 客户端中启用。省略时同步等待完成。
+# rpc_wait_ms = 1000
+
+[categories.ExpressionWidth]
+severity = "warning"
+
+[rules.VC-L2-WIDTH-TRUNC]
+severity = "error"
 
 [style]
 max_line_length = 120
@@ -49,6 +87,10 @@ severity = "warning"
 
 ---
 
+### 长时间运行的检查
+
+`check` 和 `ci-run` 默认等待全工程分析结束。首次建索引、全工程 Lint 和策略刷新可以配置 [RPC 后台任务](LSP-AND-RPC-PROTOCOL.md#全工程任务与等待时间)。`rpc_wait_ms` 仅控制首次响应的等待时间，任务继续运行。外部工具有各自的进程限制，例如 `formal --timeout` 的单位为秒。
+
 ### 如何选择黑盒策略
 
 | 需求 | 配置 | 影响 |
@@ -58,7 +100,7 @@ severity = "warning"
 | 跳过指定模块内部展开 | 在 SGDC 中声明 `blackbox -module PHY_ENC` | 作用于模块边界，源文件仍需要读取。 |
 | 首次接入时临时放宽全部未知模块检查 | `--allow-blackbox` 或 `allow_unresolved_blackbox = true` | 未解析引用按 `VC-L3-UNRESOLVED-BBOX` 处理，默认级别为 Warning。 |
 
-这些选项不会消除文件级 `VC-L1-SOURCE-SKIPPED` 告警。若使用 `--fail-on-warning`，请先检查未覆盖的文件清单。需要豁免单个文件时，可从 JSON 报告复制对应的 `ast_fingerprint`。它包含路径信息，工作区路径改变后应重新核对。
+上述黑盒选项不会消除文件级 `VC-L1-SOURCE-SKIPPED` 告警。若使用 `--fail-on-warning`，请先检查未覆盖的文件清单。需要豁免单个文件时，可从 JSON 报告复制对应的 `ast_fingerprint`。它包含路径信息，工作区路径改变后应重新核对。
 
 ## 2. 对象级外部 Waiver：`.vcw.toml`
 
