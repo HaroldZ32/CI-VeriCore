@@ -1971,8 +1971,8 @@ fn run_formal_cmd(opts: FormalOptions) -> Result<(), String> {
         root_dir: root_dir.clone(),
         cache_dir: cache_dir.clone(),
         source_files: parsed.source_files,
-        include_dirs: parsed.include_dirs,
-        defines: parsed.defines,
+        include_dirs: parsed.include_dirs.clone(),
+        defines: parsed.defines.clone(),
         lib_db: lib_db.clone(),
         constraints: constraints.clone(),
         top_modules: vec![opts.module.clone()],
@@ -2055,6 +2055,8 @@ fn run_formal_cmd(opts: FormalOptions) -> Result<(), String> {
     }
 
     let formal_cfg = FormalConfig {
+        include_dirs: parsed.include_dirs,
+        defines: parsed.defines,
         policy,
         explicit_yosys: opts.yosys_bin,
         explicit_solver: opts.solver_bin,
@@ -2110,6 +2112,9 @@ fn run_formal_cmd(opts: FormalOptions) -> Result<(), String> {
         eprintln!("note: {note}");
     }
 
+    if report.status == vericore_formal::FormalRunStatus::Error {
+        return Err(format!("formal worker failed for module '{}'", opts.module));
+    }
     if opts.fail_on_finding && !report.findings.is_empty() {
         return Err(format!(
             "formal check found {} functional violation(s) in module '{}'",

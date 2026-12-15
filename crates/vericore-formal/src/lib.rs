@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+mod context;
 pub mod discovery;
 pub mod engine;
 pub mod fsm;

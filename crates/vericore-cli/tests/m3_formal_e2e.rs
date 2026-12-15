@@ -209,3 +209,93 @@ exit 0\n",
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn formal_preserves_project_context_and_reports_solver_errors() {
+    let dir = temp_dir("context");
+    let inc = dir.join("project headers");
+    fs::create_dir(&inc).unwrap();
+    fs::write(inc.join("opts.vh"), "`define WIDTH 8\n").unwrap();
+    fs::write(
+        dir.join("dut.v"),
+        r#"`include "opts.vh"
+module dut(input clk, input en, input [`WIDTH-1:0] den, output reg [7:0] q);
+    always @(posedge clk) begin
+        if (en) q <= #1 `VALUE;
+    end
+endmodule
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("dut.f"),
+        "\"+incdir+project headers\"\n+define+VALUE=42\ndut.v\n",
+    )
+    .unwrap();
+    let yosys = write_exec(
+        &dir,
+        "yosys",
+        r#"#!/bin/sh
+set -eu
+test -f inc_1/opts.vh
+grep -q -- '-Iinc_1' run.ys
+grep -q 'define VALUE 42' dut_formal.sv
+grep -Fq "if (1'b1) vc_prop_dead_0: cover" dut_formal.sv
+if grep -q '<= #1' dut_formal.sv; then exit 1; fi
+grep -q 'write_btor -c covers.btor2' run.ys
+echo '2 bad 1 vc_prop_dead_0' > covers.btor2
+"#,
+    );
+    let solver = write_exec(
+        &dir,
+        "rIC3",
+        r#"#!/bin/sh
+if [ "$*" != "check --ui false --cex covers.btor2 bmc --end 7 --prop 0" ]; then exit 3; fi
+echo 'SAT(p0)'
+"#,
+    );
+    let run = || {
+        let output = Command::new(cli_bin())
+            .current_dir(&dir)
+            .args([
+                "formal",
+                "--filelist",
+                "dut.f",
+                "--module",
+                "dut",
+                "--max-depth",
+                "7",
+                "--json-out",
+                "result.json",
+            ])
+            .arg("--yosys")
+            .arg(&yosys)
+            .arg("--solver")
+            .arg(&solver)
+            .output()
+            .unwrap();
+        let rep: Value =
+            serde_json::from_slice(&fs::read(dir.join("result.json")).unwrap()).unwrap();
+        (output.status.success(), rep)
+    };
+    let (ok, report) = run();
+    assert!(ok, "{report}");
+    assert_eq!(report["results"][0]["verdict"], "proved");
+    assert_eq!(report["findings"], serde_json::json!([]));
+    write_exec(
+        &dir,
+        "rIC3",
+        "#!/bin/sh\necho 'invalid argument' >&2\nexit 2\n",
+    );
+    let (ok, report) = run();
+    assert!(!ok);
+    assert_eq!(report["status"], "error");
+    assert!(
+        report["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("invalid argument")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

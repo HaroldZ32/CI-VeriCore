@@ -41,6 +41,24 @@ pub struct FormalHarnessBundle {
     pub clk_rst: DetectedClkRst,
 }
 
+impl FormalHarnessBundle {
+    pub(crate) fn add_include_dirs(&mut self, count: usize) {
+        let flags = |prefix: &str| {
+            (0..count)
+                .map(|i| format!("-I{prefix}inc_{i} "))
+                .collect::<String>()
+        };
+        self.yosys_script = self
+            .yosys_script
+            .replace("-DFORMAL ", &format!("-DFORMAL {}", flags("")));
+        // SBY runs its Yosys script from <workdir>/src.
+        self.sby_script = self.sby_script.replace(
+            "read -sv -formal ",
+            &format!("read -sv -formal {}", flags("../../")),
+        );
+    }
+}
+
 /// Automatically synthesizes formal properties for `module_name` from its source text,
 /// optional elaborated [`ModuleIr`], and extracted [`FsmDescriptor`]s.
 #[must_use]
@@ -643,10 +661,11 @@ pub fn build_formal_harness(
 ) -> FormalHarnessBundle {
     let module_region = extract_module_region(source_text, module_name);
     let clk_rst = detect_clk_rst(module_ir, constraints, &module_region);
-    let formal_block = render_formal_sv_block(&clk_rst, properties, cfg.auto_reset_cycles);
+    let formal_block =
+        render_formal_sv_block(&clk_rst, properties, cfg.auto_reset_cycles, &module_region);
     let instrumented_sv = inject_before_endmodule(source_text, module_name, &formal_block);
 
-    let yosys_script = render_yosys_script(
+    let mut yosys_script = render_yosys_script(
         module_name,
         package_files,
         child_stub_files,
@@ -654,6 +673,33 @@ pub fn build_formal_harness(
         solver_kind,
         cfg,
     );
+
+    // Keep the aggregate model for single-model workers. Native rIC3 needs
+    // a separate named bad node per check, with cover polarity reversed.
+    if solver_kind == Some(FormalSolverKind::RIc3) {
+        if properties
+            .iter()
+            .any(|p| p.check_mode == PropertyCheckMode::SafetyAssert)
+        {
+            yosys_script.push_str("write_btor assertions.btor2\n");
+        }
+        if properties
+            .iter()
+            .any(|p| p.check_mode == PropertyCheckMode::ReachabilityCover)
+        {
+            yosys_script.push_str("write_btor -c covers.btor2\n");
+        }
+    }
+
+    if solver_kind == Some(FormalSolverKind::YosysSmtbmc)
+        && properties
+            .iter()
+            .any(|p| p.check_mode == PropertyCheckMode::ReachabilityCover)
+    {
+        // smtbmc can stop a cover search on a failing safety assertion.
+        // Keep all assumptions and remove only assertions in the cover model.
+        yosys_script.push_str("chformal -assert -remove\nwrite_smt2 -wires covers.smt2\n");
+    }
 
     let sby_script = render_sby_script(
         module_name,
@@ -676,11 +722,27 @@ fn render_formal_sv_block(
     clk_rst: &DetectedClkRst,
     properties: &[SynthesizedProperty],
     auto_reset_cycles: u32,
+    module_region: &str,
 ) -> String {
     let mut out = String::new();
     out.push_str("\n`ifdef FORMAL\n");
     out.push_str("  // Auto-synthesized by CI-VeriCore Tier-3 Formal Worker\n");
 
+    let case_lines: BTreeSet<_> = properties
+        .iter()
+        .filter(|p| p.kind == FormalPropertyKind::CaseFullParallel)
+        .map(|p| p.span.start_line)
+        .collect();
+    if !case_lines.is_empty() {
+        for case in collect_case_checks(
+            module_region,
+            &strip_comments_preserving_lines(module_region),
+        ) {
+            if case_lines.contains(&case.line) {
+                case.render(&mut out);
+            }
+        }
+    }
     let has_clk = clk_rst.clock_port.is_some();
     if let Some(clk) = &clk_rst.clock_port {
         out.push_str("  reg [7:0] _vc_formal_cyc = 8'd0;\n");
@@ -714,7 +776,9 @@ fn render_formal_sv_block(
     let guard_prefix = if has_clk && clk_rst.reset_port.is_some() && auto_reset_cycles > 0 {
         format!("if (_vc_formal_cyc >= 8'd{auto_reset_cycles}) ")
     } else {
-        String::new()
+        // Slang can discard the label on a lone clocked property. An explicit
+        // true guard keeps it as a named check through BTOR2 export.
+        "if (1'b1) ".to_string()
     };
 
     if let Some(clk) = &clk_rst.clock_port {
@@ -802,7 +866,7 @@ fn render_yosys_script(
     ys.push_str("tribuf -formal\n");
     ys.push_str("opt\n");
     if cfg.blackbox_memories {
-        ys.push_str("memory -nomap\n");
+        ys.push_str("memory -nomap -nordff\n");
     } else {
         ys.push_str("memory\n");
     }
@@ -1392,6 +1456,36 @@ fn strip_string_literals_on_line(line: &str) -> String {
 // 3. `unique` / `priority` / `full_case` / `parallel_case` (`VC-L4-CASE-FULL-PARALLEL`)
 // ---------------------------------------------------------------------------
 
+struct CaseCheck {
+    line: u32,
+    selector: String,
+    keyword: &'static str,
+    arms: Vec<String>,
+    full: bool,
+    parallel: bool,
+}
+
+impl CaseCheck {
+    fn vector(&self) -> String {
+        format!("_vc_case_matches_{}", self.line)
+    }
+
+    // One independently evaluated bit per arm preserves casex/casez wildcards,
+    // macro expansion and comma lists on both Yosys frontends.
+    fn render(&self, out: &mut String) {
+        let vector = self.vector();
+        let _ = writeln!(out, "  reg [{}:0] {vector};", self.arms.len() - 1);
+        out.push_str("  always @* begin\n");
+        for (idx, labels) in self.arms.iter().enumerate() {
+            let _ = writeln!(out, "    {} ({})", self.keyword, self.selector);
+            let _ = writeln!(out, "      {labels}: {vector}[{idx}] = 1'b1;");
+            let _ = writeln!(out, "      default: {vector}[{idx}] = 1'b0;");
+            out.push_str("    endcase\n");
+        }
+        out.push_str("  end\n");
+    }
+}
+
 fn synth_case_full_parallel(
     raw_source: &str,
     stripped: &str,
@@ -1399,6 +1493,46 @@ fn synth_case_full_parallel(
     props: &mut Vec<SynthesizedProperty>,
     seq: &mut usize,
 ) {
+    for case in collect_case_checks(raw_source, stripped) {
+        let vector = case.vector();
+        let mut emit = |tag: &str, expression: String, description: String| {
+            let id = format!("vc_prop_case_{tag}_{}", *seq);
+            *seq += 1;
+            props.push(SynthesizedProperty {
+                id,
+                kind: FormalPropertyKind::CaseFullParallel,
+                check_mode: PropertyCheckMode::SafetyAssert,
+                rule_id: FormalPropertyKind::CaseFullParallel
+                    .rule_id()
+                    .map(str::to_string),
+                expression,
+                description,
+                signal: extract_single_ident(&case.selector).map(str::to_string),
+                span: line_span(source_file, case.line),
+            });
+        };
+        if case.full {
+            emit(
+                "full",
+                format!("|{vector}"),
+                format!("Case on '{}' must match at least one branch", case.selector),
+            );
+        }
+        if case.parallel {
+            emit(
+                "par",
+                format!("$onehot0({vector})"),
+                format!(
+                    "Case on '{}' must not match multiple branches simultaneously",
+                    case.selector
+                ),
+            );
+        }
+    }
+}
+
+fn collect_case_checks(raw_source: &str, stripped: &str) -> Vec<CaseCheck> {
+    let mut checks = Vec::new();
     let raw_lines: Vec<&str> = raw_source.lines().collect();
     let stripped_lines: Vec<&str> = stripped.lines().collect();
     let mut i = 0;
@@ -1441,12 +1575,10 @@ fn synth_case_full_parallel(
                 {
                     let lhs = l[..colon].trim();
                     if !lhs.is_empty() && !lhs.contains('=') && !lhs.contains(';') {
-                        for item in lhs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            if item == "default" {
-                                has_default = true;
-                            } else {
-                                item_exprs.push(item.to_string());
-                            }
+                        if lhs == "default" {
+                            has_default = true;
+                        } else {
+                            item_exprs.push(lhs.to_owned());
                         }
                     }
                     let rest = &l[colon + 1..];
@@ -1460,66 +1592,28 @@ fn synth_case_full_parallel(
                 j += 1;
             }
 
-            let need_full = (is_unique || is_priority || has_full_pragma) && !has_default;
-            let need_parallel = is_unique || is_unique0 || has_parallel_pragma;
-
-            if need_full && !item_exprs.is_empty() {
-                let terms: Vec<String> = item_exprs
-                    .iter()
-                    .map(|it| format!("(({sel_expr}) == ({it}))"))
-                    .collect();
-                let id = format!("vc_prop_case_full_{}", *seq);
-                *seq += 1;
-                props.push(SynthesizedProperty {
-                    id,
-                    kind: FormalPropertyKind::CaseFullParallel,
-                    check_mode: PropertyCheckMode::SafetyAssert,
-                    rule_id: FormalPropertyKind::CaseFullParallel
-                        .rule_id()
-                        .map(str::to_string),
-                    expression: terms.join(" || "),
-                    description: format!(
-                        "Case on '{sel_expr}' (unique/priority/full_case) must match at least one branch"
-                    ),
-                    signal: extract_single_ident(&sel_expr).map(str::to_string),
-                    span: line_span(source_file, case_line),
+            let full = (is_unique || is_priority || has_full_pragma) && !has_default;
+            let parallel =
+                (is_unique || is_unique0 || has_parallel_pragma) && item_exprs.len() >= 2;
+            if !item_exprs.is_empty() && (full || parallel) {
+                let keyword = ["casex", "casez"]
+                    .into_iter()
+                    .find(|kw| find_whole_word(t, kw).is_some())
+                    .unwrap_or("case");
+                checks.push(CaseCheck {
+                    line: case_line,
+                    selector: sel_expr,
+                    keyword,
+                    arms: item_exprs,
+                    full,
+                    parallel,
                 });
             }
-
-            if need_parallel && item_exprs.len() >= 2 {
-                let mut overlap_terms = Vec::new();
-                for a in 0..item_exprs.len() {
-                    for b in (a + 1)..item_exprs.len() {
-                        overlap_terms.push(format!(
-                            "((({sel_expr}) == ({})) && (({sel_expr}) == ({})))",
-                            item_exprs[a], item_exprs[b]
-                        ));
-                    }
-                }
-                if !overlap_terms.is_empty() {
-                    let id = format!("vc_prop_case_par_{}", *seq);
-                    *seq += 1;
-                    props.push(SynthesizedProperty {
-                        id,
-                        kind: FormalPropertyKind::CaseFullParallel,
-                        check_mode: PropertyCheckMode::SafetyAssert,
-                        rule_id: FormalPropertyKind::CaseFullParallel
-                            .rule_id()
-                            .map(str::to_string),
-                        expression: format!("!({})", overlap_terms.join(" || ")),
-                        description: format!(
-                            "Case on '{sel_expr}' (unique/parallel_case) must not match multiple branches simultaneously"
-                        ),
-                        signal: extract_single_ident(&sel_expr).map(str::to_string),
-                        span: line_span(source_file, case_line),
-                    });
-                }
-            }
-
             i = j;
         }
         i += 1;
     }
+    checks
 }
 
 // ---------------------------------------------------------------------------
@@ -2221,7 +2315,16 @@ fn find_top_level_colon(s: &str) -> Option<usize> {
             b')' => paren -= 1,
             b'[' => bracket += 1,
             b']' => bracket -= 1,
-            b'?' if paren == 0 && bracket == 0 => saw_q = true,
+            b'?' if paren == 0 && bracket == 0 => {
+                // In a based number '?' is a wildcard digit, not a ternary.
+                let token = s[..i]
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '?' | '\'')))
+                    .next()
+                    .unwrap_or("");
+                if !token.contains('\'') {
+                    saw_q = true;
+                }
+            }
             b':' if paren == 0 && bracket == 0 && !saw_q => {
                 let prev_c = i > 0 && bytes[i - 1] == b':';
                 let next_c = i + 1 < bytes.len() && bytes[i + 1] == b':';

@@ -2754,6 +2754,15 @@ impl VeriCoreServer {
         })
     }
 
+    fn formal_config(&self) -> FormalConfig {
+        FormalConfig {
+            policy: self.policy.clone(),
+            include_dirs: self.config.include_dirs.clone(),
+            defines: self.config.defines.clone(),
+            ..self.config.formal.clone()
+        }
+    }
+
     fn trigger_background_formal_for_file(&mut self, path: &Path) {
         let modules: Vec<String> = if let Some(db) = &self.db {
             let target = db.resolve_path(path).unwrap_or_else(|| path.to_path_buf());
@@ -2768,8 +2777,7 @@ impl VeriCoreServer {
         };
         for m in modules {
             if let Ok(req) = self.build_formal_request_for_module(&m, false) {
-                let mut cfg = self.config.formal.clone();
-                cfg.policy = self.policy.clone();
+                let cfg = self.formal_config();
                 let _ = self.formal_jobs.submit(cfg, req);
             }
         }
@@ -2809,8 +2817,7 @@ impl VeriCoreServer {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let mut cfg = self.config.formal.clone();
-        cfg.policy = self.policy.clone();
+        let mut cfg = self.formal_config();
         if let Some(depth) = params.get("max_depth").and_then(Value::as_u64) {
             cfg.max_depth = depth as u32;
         }

@@ -1248,3 +1248,163 @@ end architecture rtl;
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn failed_solver_is_not_a_completed_job() {
+    let dir = temp_dir("failed_solver");
+    let (source_file, source_text) = load_fixture("div_bug.sv");
+    let cfg = FormalConfig {
+        explicit_yosys: Some(write_exec_script(&dir, "yosys", "#!/bin/sh\nexit 0\n")),
+        explicit_solver: Some(write_exec_script(
+            &dir,
+            "rIC3",
+            "#!/bin/sh\necho 'invalid solver argument' >&2\nexit 2\n",
+        )),
+        prefer_yosys_slang: false,
+        ..FormalConfig::default()
+    };
+    let report = FormalEngine::new(cfg).run_module_formal(&FormalModuleRequest {
+        module_name: "div_bug".into(),
+        source_file,
+        source_text,
+        module_ir: None,
+        child_stubs: vec![],
+        package_sources: vec![],
+        constraints: None,
+        static_candidates_to_refute: vec![],
+    });
+    assert_eq!(report.status, FormalRunStatus::Error);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("invalid solver argument"))
+    );
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn parallel_case_expression_scales_with_arm_count() {
+    let mut src = String::from(
+        "module wide(input [7:0] op, output reg y);\nalways @* begin\ncasex (op) /* parallel_case */\n",
+    );
+    for i in 0..128 {
+        src.push_str(&format!("8'd{i}: y = 1;\n"));
+    }
+    src.push_str("default: y = 0;\nendcase\nend\nendmodule\n");
+    let props = vericore_formal::synthesize_properties(
+        "wide",
+        "wide.v",
+        &src,
+        None,
+        &[],
+        &Default::default(),
+    );
+    let par = props
+        .iter()
+        .find(|p| p.id.starts_with("vc_prop_case_par"))
+        .unwrap();
+    assert!(
+        par.expression.len() < 8192,
+        "got {} bytes",
+        par.expression.len()
+    );
+}
+
+#[test]
+fn wildcard_parallel_checks_preserve_arms_and_use_a_linear_match_vector() {
+    use vericore_formal::{FormalFrontendKind, build_formal_harness, synthesize_properties};
+    for (name, keyword) in [
+        ("parallel_overlap", "casex"),
+        ("parallel_disjoint", "casez"),
+    ] {
+        let (path, src) = load_fixture(&format!("{name}.sv"));
+        let props = synthesize_properties(name, &path, &src, None, &[], &Default::default());
+        let bundle = build_formal_harness(
+            name,
+            &src,
+            None,
+            None,
+            &props,
+            &[],
+            &[],
+            FormalFrontendKind::YosysBuiltin,
+            None,
+            &FormalConfig::default(),
+        );
+        assert_eq!(props.len(), 1);
+        assert!(props[0].expression.starts_with("$onehot0("));
+        let block = bundle.instrumented_sv.split_once("ifdef FORMAL").unwrap().1;
+        assert_eq!(block.matches(&format!("{keyword} (op)")).count(), 2);
+        assert!(block.contains("reg [1:0] _vc_case_matches_"));
+        if keyword == "casez" {
+            assert!(block.contains("4'b0???, 4'b00??:"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ric3_uses_exported_indices_and_preserves_unknown_and_cover_polarity() {
+    let dir = temp_dir("ric3_named");
+    let yosys = write_exec_script(
+        &dir,
+        "yosys",
+        r#"#!/bin/sh
+set -eu
+grep -q 'write_btor assertions.btor2' run.ys
+grep -q 'write_btor -c covers.btor2' run.ys
+printf '2 bad 1 other_assert\n3 bad 1 vc_prop_div0_0\n' > assertions.btor2
+printf '4 bad 1 vc_prop_dead_2\n5 bad 1 vc_prop_dead_1\n' > covers.btor2
+"#,
+    );
+    let solver = write_exec_script(
+        &dir,
+        "rIC3",
+        r#"#!/bin/sh
+case "$*" in
+  'check --ui false --cex assertions.btor2 bmc --end 16 --prop 1') echo 'SAT(p1)' ;;
+  'check --ui false --cex covers.btor2 bmc --end 16 --prop 0') echo 'UNKNOWN(p0)' ;;
+  'check --ui false --cex covers.btor2 bmc --end 16 --prop 1') echo 'SAT(p1)' ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    let report = FormalEngine::new(FormalConfig {
+        explicit_yosys: Some(yosys),
+        explicit_solver: Some(solver),
+        prefer_yosys_slang: false,
+        ..Default::default()
+    })
+    .run_module_formal(&FormalModuleRequest {
+        module_name: "mixed".into(),
+        source_file: "mixed.sv".into(),
+        source_text: r#"
+module mixed(input [7:0] num, den, input a,b, output [7:0] q, output reg y);
+    assign q = num / den;
+    always @* begin
+        y = 0;
+        if (a) y = 1;
+        if (b) y = 0;
+    end
+endmodule
+"#
+        .into(),
+        module_ir: None,
+        child_stubs: vec![],
+        package_sources: vec![],
+        constraints: None,
+        static_candidates_to_refute: vec![],
+    });
+    assert_eq!(report.status, FormalRunStatus::Completed, "{report:?}");
+    assert_eq!(
+        report.results.iter().map(|r| r.verdict).collect::<Vec<_>>(),
+        [
+            FormalVerdict::Falsified,
+            FormalVerdict::Proved,
+            FormalVerdict::UnknownTimeout
+        ]
+    );
+    assert_eq!(report.findings.len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
