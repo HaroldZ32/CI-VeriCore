@@ -176,7 +176,8 @@ impl LeafLayout {
         }
         let mut registered_outputs = true;
         let mut processes = BTreeMap::new();
-        let header_line = header.lines().count() as u32;
+        // The semicolon can occupy its own line after the closing parenthesis.
+        let header_line = header.split('\n').count() as u32;
         let mut drivers = ir.drivers.iter().enumerate();
         for (i, line) in body
             .trim_end()
@@ -382,6 +383,11 @@ fn render(header: &str, lines: &BTreeMap<u32, String>) -> Option<String> {
         pos = line;
     }
     source.push_str("\nendmodule\n");
+    // Copied header, process and assignment lines can retain CRLF, while
+    // the padding above uses LF. Normalize only the temporary source.
+    if source.contains('\r') {
+        source = source.replace("\r\n", "\n");
+    }
     Some(source)
 }
 

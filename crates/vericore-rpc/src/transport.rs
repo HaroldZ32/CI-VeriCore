@@ -322,7 +322,7 @@ fn serve<R: Read + Send + 'static, W: Write>(
         })?;
     let mut writer = BufWriter::new(writer);
     let mut pending = false;
-    let mut check_ready = false;
+    let mut next_poll = None;
     let mut background: Option<mpsc::Receiver<JobResult>> = None;
     // JSON-RPC responses may arrive out of order. Keep slow snapshot reads
     // here, off the workspace actor, so hover and newer edits can overtake.
@@ -367,14 +367,9 @@ fn serve<R: Read + Send + 'static, W: Write>(
         } else if !pending && !deferred.is_empty() {
             None
         } else if pending {
-            // A snapshot request may have arrived after the result was
-            // already ready. Poll once immediately, still giving queued
-            // cancellation and navigation messages priority.
-            let timeout = if std::mem::take(&mut check_ready) {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(3)
-            };
+            // A shorter first poll still gives queued cancellation and
+            // navigation messages priority. Keep the usual idle cadence.
+            let timeout = next_poll.take().unwrap_or(Duration::from_millis(3));
             match rx.recv_timeout(timeout) {
                 Ok(frame) => Some(frame?),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -425,7 +420,8 @@ fn serve<R: Read + Send + 'static, W: Write>(
                 )
                 && deferred.len() < 64
             {
-                check_ready = true;
+                // The snapshot may already be ready.
+                next_poll = Some(Duration::ZERO);
                 deferred.push_back(work);
                 continue;
             }
@@ -484,6 +480,9 @@ fn serve<R: Read + Send + 'static, W: Write>(
         } else {
             (None, Arc::default())
         };
+        let changed = msg
+            .as_ref()
+            .is_some_and(|m| m["method"] == "textDocument/didChange");
         let (responses, should_exit, more) =
             if let (Some((handle, id)), Some(request)) = (actor, msg.as_ref()) {
                 match handle.jobs.route(request, background.is_some()) {
@@ -507,6 +506,11 @@ fn serve<R: Read + Send + 'static, W: Write>(
                 dispatch(msg, cancelled.clone())?
             };
         pending = more;
+        // A verified edit has no intermediate notification. Give the graph
+        // worker a short head start before the first poll after indexing.
+        if changed && more && responses.is_empty() {
+            next_poll = Some(Duration::from_micros(500));
+        }
         for out in responses {
             if cancelled.load(Ordering::Acquire) {
                 break;

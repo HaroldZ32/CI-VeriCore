@@ -301,68 +301,61 @@ impl VeriCoreServer {
         text: &str,
         preview: Option<vericore_db::ModulePreview>,
         needs_syntax: bool,
-        leaf: Option<vericore_db::LeafEdit>,
     ) {
         let Some(db) = &mut self.db else { return };
         let (syntax, early) = mpsc::channel();
         let (tx, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        if let Some(edit) = leaf {
-            // Use the same supersession and commit path as a completed
-            // background job. A newer edit can still discard these rows.
-            let _ = tx.send(Some(PreparedUnit::Leaf(Arc::new(edit))));
-        } else {
-            let target = match &preview {
-                Some(p) => &p.ir.module_name,
-                None => match db.large_single_module(&path, text) {
-                    Some(name) => name,
-                    None => return,
-                },
-            };
-            let Some(compile) = db.prepare_editor_unit(
-                &path,
-                text.to_owned(),
-                target,
-                needs_syntax.then_some(syntax),
-            ) else {
-                return;
-            };
-            let undo = db.take_editor_undo(&path, text);
-            let retired = db.retire_editor_history();
-            let lock = self.unit_lock.clone();
-            let token = cancel.clone();
-            let source = self.constraints.is_none().then(|| text.to_owned());
-            let policy = self.policy.clone();
-            if std::thread::Builder::new()
-                .name("vericore-unit".into())
-                .spawn(move || {
-                    // Bound memory while a superseded Slang call runs to completion.
-                    let Ok(mut tokens) = lock.lock() else { return };
-                    if token.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let Some(edit) = undo.or_else(|| compile(&token)) else {
-                        return;
-                    };
-                    if token.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let findings = source.as_deref().and_then(|src| {
-                        let modules = edit.complete_modules()?;
-                        Some(RuleEngine::new(policy).evaluate_cached_sv(&modules, src, &mut tokens))
-                    });
-                    let _ = tx.send(Some(PreparedUnit::Full {
-                        edit: Box::new(edit),
-                        findings,
-                    }));
-                    // Keep reclamation off the index owner. The unit lock also
-                    // bounds the lifetime of discarded IR during typing bursts.
-                    drop(retired);
-                })
-                .is_err()
-            {
-                return;
-            }
+        let target = match &preview {
+            Some(p) => &p.ir.module_name,
+            None => match db.large_single_module(&path, text) {
+                Some(name) => name,
+                None => return,
+            },
+        };
+        let Some(compile) = db.prepare_editor_unit(
+            &path,
+            text.to_owned(),
+            target,
+            needs_syntax.then_some(syntax),
+        ) else {
+            return;
+        };
+        let undo = db.take_editor_undo(&path, text);
+        let retired = db.retire_editor_history();
+        let lock = self.unit_lock.clone();
+        let token = cancel.clone();
+        let source = self.constraints.is_none().then(|| text.to_owned());
+        let policy = self.policy.clone();
+        if std::thread::Builder::new()
+            .name("vericore-unit".into())
+            .spawn(move || {
+                // Bound memory while a superseded Slang call runs to completion.
+                let Ok(mut tokens) = lock.lock() else { return };
+                if token.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(edit) = undo.or_else(|| compile(&token)) else {
+                    return;
+                };
+                if token.load(Ordering::Acquire) {
+                    return;
+                }
+                let findings = source.as_deref().and_then(|src| {
+                    let modules = edit.complete_modules()?;
+                    Some(RuleEngine::new(policy).evaluate_cached_sv(&modules, src, &mut tokens))
+                });
+                let _ = tx.send(Some(PreparedUnit::Full {
+                    edit: Box::new(edit),
+                    findings,
+                }));
+                // Keep reclamation off the index owner. The unit lock also
+                // bounds the lifetime of discarded IR during typing bursts.
+                drop(retired);
+            })
+            .is_err()
+        {
+            return;
         }
         let key = normalize_file_key(&path);
         // Defer sibling relocation with the rest of the transient index.
@@ -582,7 +575,10 @@ impl VeriCoreServer {
                         self.deliver.insert(path);
                     }
                 }
-                if self.preview_path.is_none() && self.pending_workspace_edit != EditTier::NoOp {
+                if self.preview_path.is_none()
+                    && self.pending_workspace_edit != EditTier::NoOp
+                    && self.scheduled != Some((stream, self.revision))
+                {
                     self.schedule_design(stream);
                 } else if self.preview_path.is_none() && self.scheduled.is_none() {
                     self.deliver.clear();
@@ -772,6 +768,20 @@ impl VeriCoreServer {
             }
         }
         targets.append(&mut self.deliver);
+        // An editor alias and the database path can both be open. They
+        // publish to the same URI, so prefer the versioned editor path.
+        if targets.len() > 1 {
+            let mut documents = BTreeMap::new();
+            for path in targets {
+                let key = normalize_file_key(&path);
+                if self.versions.contains_key(&path) {
+                    documents.insert(key, path);
+                } else {
+                    documents.entry(key).or_insert(path);
+                }
+            }
+            targets = documents.into_values().collect();
+        }
         targets
             .into_iter()
             .map(|path| {
@@ -1745,21 +1755,27 @@ impl VeriCoreServer {
             } else {
                 None
             };
-            let prefix = match &leaf {
-                Some(edit) => Some((edit.preview().to_owned(), Vec::new())),
-                None => db.preview_window(&canon, last_text),
-            };
+            if let Some(edit) = leaf {
+                if cancelled.load(Ordering::Acquire) {
+                    return Vec::new();
+                }
+                // Binding is already complete. A sparse token view cannot
+                // replace all diagnostics for the document. Commit the edit
+                // now and publish once the matching design snapshot is ready.
+                self.dirty_graph.insert(edit.module().to_owned());
+                return self.apply_cancellable_buffer(
+                    &path,
+                    last_text,
+                    false,
+                    cancelled,
+                    Some(PreparedUnit::Leaf(Arc::new(edit))),
+                );
+            }
+            let prefix = db.preview_window(&canon, last_text);
             if cancelled.load(Ordering::Acquire) {
                 return Vec::new();
             }
-            self.start_preparing(
-                stream,
-                canon.clone(),
-                last_text,
-                None,
-                prefix.is_none(),
-                leaf,
-            );
+            self.start_preparing(stream, canon.clone(), last_text, None, prefix.is_none());
             if self.preparing.is_some() {
                 self.revision += 1;
                 if let Some(worker) = &self.worker {
@@ -1806,7 +1822,7 @@ impl VeriCoreServer {
                 self.preview_path = Some(path.clone());
                 let notice = self.publish_edited_file(&canon, 1, Some((&preview, local)));
                 if let Some(stream) = self.stream {
-                    self.start_preparing(stream, canon, last_text, Some(preview), false, None);
+                    self.start_preparing(stream, canon, last_text, Some(preview), false);
                     if self.preparing.is_none() {
                         // A worker could not be started. Still complete the edit
                         // without requiring the client to request a snapshot.
@@ -2139,6 +2155,7 @@ impl VeriCoreServer {
                 };
                 for m in &edit_report.reelaborated_modules {
                     if let Some(fp) = db.dag().module_to_file.get(m)
+                        && fp != &canon
                         && !dirty_files.contains(fp)
                     {
                         dirty_files.push(fp.clone());
@@ -2154,6 +2171,9 @@ impl VeriCoreServer {
                     && db.vcilm_archives().is_empty()
                     && dirty_files
                         .iter()
+                        // The first path may be a symlink. Its canonical entry
+                        // has already been verified by stable_modules.
+                        .skip(1)
                         .all(|fp| db.dag().file_to_modules.contains_key(fp));
                 // The provisional target already has fresh binding sites and
                 // its siblings have already moved. A parent whose only delta
@@ -2250,7 +2270,10 @@ impl VeriCoreServer {
                         }
                     }
                     if self.pending_workspace_edit != EditTier::NoOp || self.findings_dirty {
+                        // Without a worker, finish the verified edit here so
+                        // its only publication cannot be lost on startup failure.
                         if incremental
+                            && (leaf.is_none() || self.worker.is_some())
                             && (!refresh_l3_graph
                                 || (self.stream.is_some()
                                     && self.pending_workspace_edit != EditTier::NoOp))
@@ -2259,8 +2282,8 @@ impl VeriCoreServer {
                                 && self.stream.is_some()
                                 && self.pending_workspace_edit != EditTier::NoOp
                             {
-                                // The preview has already been sent. Avoid encoding
-                                // thousands of parent warnings twice before L3.
+                                // Publish the complete page after L3. A verified
+                                // leaf has no separate syntax-only publication.
                                 self.deliver.extend(dirty_files);
                                 return Vec::new();
                             }
@@ -3648,6 +3671,147 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn publications(batch: Vec<Outgoing>, uri: &str) -> Vec<Value> {
+        let mut frames = Vec::new();
+        for msg in batch {
+            msg.write(&mut frames).unwrap();
+        }
+        let mut stream = frames.as_slice();
+        let mut packets = Vec::new();
+        while let Some(packet) = crate::read_frame(&mut stream).unwrap() {
+            if packet["params"]["uri"] == uri {
+                packets.push(packet);
+            }
+        }
+        packets
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_pending_leaf_through_a_symlink_keeps_its_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "vericore_alias_save_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("leaf.sv");
+        let alias = root.join("alias.sv");
+        let source = format!(
+            "module leaf(input logic a, b, output logic y);\nwire x = a;\nwire z = x ^ b;\nassign y = z;\n{}\nendmodule\n",
+            " ".repeat(64 * 1024)
+        );
+        fs::write(&path, &source).unwrap();
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let mut live = VeriCoreServer::new(ServerConfig {
+            root_dir: Some(root.clone()),
+            source_files: vec![path.clone()],
+            cache_dir: Some(root.join("cache")),
+            ..Default::default()
+        });
+        live.build_stream_index().unwrap();
+        let cancel = AtomicBool::new(false);
+        // path_to_uri would canonicalize the symlink before it reaches the server.
+        let uri = format!("file://{}", alias.display());
+        let text = source.replace("z = x ^ b", "z = z ^ a");
+        let change = json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":text}]
+        }});
+        let (early, _, pending) = live.stream_event(1, Some(change), &cancel);
+        assert!(pending && early.is_empty() && live.scheduled.is_some());
+        let revision = live.revision;
+        let save = json!({"method":"textDocument/didSave","params":{
+            "textDocument":{"uri":uri},"text":text
+        }});
+        let (saved, _, pending) = live.stream_event(1, Some(save), &cancel);
+        assert!(pending && saved.is_empty());
+        assert_eq!(live.revision, revision);
+        let batch = live.poll_design(true);
+        let frames = publications(batch, &path_to_uri(&path));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["params"]["version"], 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn combinational_leaf_keeps_unedited_warnings_until_the_complete_publication() {
+        let root = std::env::temp_dir().join(format!("vericore_comb_leaf_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("leaf.sv");
+        let parent = root.join("top.sv");
+        let uri = path_to_uri(&path);
+        let source = format!(
+            "module leaf(input logic a, b, spare, output logic y);\nwire x = a ^ b;  \nwire z = a ^ b;\nwire downstream = x ^ z;\nassign y = downstream;\n{}\nendmodule\n",
+            " ".repeat(64 * 1024)
+        );
+        fs::write(&path, &source).unwrap();
+        fs::write(&parent, "module top(input logic a,b,output logic y);\nwire ext = a & b;\nleaf u(.a(ext), .b(b), .spare(b), .y(y));\nendmodule\n").unwrap();
+        let policy = root.join("policy.toml");
+        fs::write(&policy, "max_logic_depth = 2\n").unwrap();
+        let cfg = ServerConfig {
+            policy_path: Some(policy),
+            root_dir: Some(root.clone()),
+            source_files: vec![path.clone(), parent],
+            cache_dir: Some(root.join("live")),
+            ..Default::default()
+        };
+        let mut live = VeriCoreServer::new(cfg.clone());
+        live.build_stream_index().unwrap();
+        let cancel = AtomicBool::new(false);
+        let original = live.l3_findings.clone();
+        // The parent contributes one level to a. The first edit preserves
+        // every depth, the second adds a level and the third introduces a loop.
+        for (i, rhs) in ["~a", "x ^ b", "z & a", "a ^ b"].into_iter().enumerate() {
+            let text = source.replace("z = a ^ b", &format!("z = {rhs}"));
+            fs::write(&path, &text).unwrap();
+            let change = json!({"method":"textDocument/didChange","params":{
+                "textDocument":{"uri":uri,"version":i+1},"contentChanges":[{"text":text}]
+            }});
+            let (early, _, pending) = live.stream_event(1, Some(change), &cancel);
+            assert!(
+                pending && early.is_empty(),
+                "incomplete publication for {rhs}"
+            );
+            let request = json!({"id":1,"method":"vericore/analysis/getDiagnostics","params":{}});
+            let (batch, _, pending) = live.stream_event(1, Some(request), &cancel);
+            assert!(!pending);
+            if i == 0 {
+                assert!(Arc::ptr_eq(&original, &live.l3_findings));
+            } else if i == 1 {
+                assert!(!Arc::ptr_eq(&original, &live.l3_findings));
+            }
+            let mut cold = VeriCoreServer::new(ServerConfig {
+                cache_dir: Some(root.join(format!("cold{i}"))),
+                ..cfg.clone()
+            });
+            cold.build_index().unwrap();
+            cold.revision = live.revision;
+            let expected = json!(cold.file_publication(&path, 1, Some(i as i64 + 1)));
+            if i == 0 {
+                for code in ["VC-L2-UNUSED-PORT", "VC-L1-LINE-STYLE", "VC-L3-LOGIC-DEPTH"] {
+                    assert!(
+                        expected["params"]["diagnostics"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|d| d["code"] == code),
+                        "missing {code}"
+                    );
+                }
+            }
+            assert_eq!(publications(batch, &uri), [expected]);
+            assert_eq!(live.index.ilms, cold.index.ilms);
+            assert_eq!(live.evaluated_findings, cold.evaluated_findings);
+            live.materialize_topology();
+            assert_eq!(live.design_graph.edges, cold.design_graph.edges);
+            assert_eq!(live.design_graph.issues, cold.design_graph.issues);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn verified_leaf_updates_publish_the_same_snapshot_as_a_fresh_server() {
         let root =
@@ -3689,7 +3853,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            // Discard a prepared revision and interleave a second file while
+            // Supersede an earlier revision and interleave a second file while
             // the first snapshot is outstanding. No old version may escape.
             let version = 2 * i + 2;
             if i == 1 || i == 5 {
@@ -3698,7 +3862,7 @@ mod tests {
             }
             fs::write(&path, text).unwrap();
             let (preview, _, _) = live.stream_event(1, Some(change(&path, version, text)), &cancel);
-            assert_eq!(preview[0].json().unwrap()["params"]["version"], version);
+            assert!(preview.is_empty(), "sparse preview published at {version}");
             let save =
                 json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":uri}}});
             live.stream_event(1, Some(save), &cancel);
@@ -3726,17 +3890,7 @@ mod tests {
             assert_eq!(live.design_graph.issues, cold.design_graph.issues);
             assert_eq!(live.design_graph.node_spans, cold.design_graph.node_spans);
 
-            let mut frames = Vec::new();
-            for msg in batch {
-                msg.write(&mut frames).unwrap();
-            }
-            let mut stream = frames.as_slice();
-            let mut packets = Vec::new();
-            while let Some(packet) = crate::read_frame(&mut stream).unwrap() {
-                if packet["params"]["uri"] == uri {
-                    packets.push(packet);
-                }
-            }
+            let packets = publications(batch, &uri);
             cold.revision = live.revision;
             let expected = json!(cold.file_publication(&path, 1, Some(version as i64)));
             assert_eq!(packets, [expected], "revision {i}");
