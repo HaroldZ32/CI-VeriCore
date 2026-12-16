@@ -318,3 +318,39 @@ cell ("tech__icg_1") {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn binary_and_legacy_caches_roundtrip_and_reject_corruption() {
+    let dir = temp_dir("binary");
+    let source = dir.join("cells.lib");
+    fs::write(&source, SAMPLE_LIB).unwrap();
+    let mut db = LibDb::new();
+    db.load_lib_file(&source).unwrap();
+    let path = dir.join("cells.libdb");
+    db.save_libdb(&path).unwrap();
+    let legacy = fs::metadata(&path).unwrap().len();
+    assert_eq!(LibDb::load_libdb(&path).unwrap(), db);
+    db.save_binary_libdb(&path).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.len() < legacy as usize);
+    assert_eq!(LibDb::load_libdb(&path).unwrap(), db);
+    for n in [0, 7, 8, 16, bytes.len() / 2, bytes.len() - 1] {
+        fs::write(&path, &bytes[..n]).unwrap();
+        assert!(LibDb::load_libdb(&path).is_err());
+    }
+    let mut extra = bytes.clone();
+    extra.push(0);
+    fs::write(&path, extra).unwrap();
+    assert!(LibDb::load_libdb(&path).is_err());
+    let mut bad_count = bytes;
+    bad_count[12..16].fill(0xff);
+    fs::write(&path, bad_count).unwrap();
+    assert!(LibDb::load_libdb(&path).is_err());
+    db.schema_version += 1;
+    db.save_binary_libdb(&path).unwrap();
+    assert!(matches!(
+        LibDb::load_libdb(&path),
+        Err(vericore_libdb::LibError::UnsupportedSchema { .. })
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}

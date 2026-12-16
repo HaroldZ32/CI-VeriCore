@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod binary;
 mod lexer;
 mod model;
 mod parser;

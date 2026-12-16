@@ -68,6 +68,27 @@ library (tech_tt) {
     );
     assert!(String::from_utf8_lossy(&comp_out.stdout).contains("cells=1 icgs=1"));
     assert!(libdb_path.exists());
+    let binary_path = ws.join("tech-binary.libdb");
+    let binary = Command::new(bin)
+        .args(["libdb-compile", "--binary", "--lib-dir"])
+        .arg(&lib_dir)
+        .arg("--out")
+        .arg(&binary_path)
+        .output()
+        .unwrap();
+    assert!(
+        binary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&binary.stderr)
+    );
+    assert_ne!(
+        fs::read(&libdb_path).unwrap(),
+        fs::read(&binary_path).unwrap()
+    );
+    assert_eq!(
+        vericore_libdb::LibDb::load_libdb(&libdb_path).unwrap(),
+        vericore_libdb::LibDb::load_libdb(&binary_path).unwrap()
+    );
 
     // 3. `ci-run` with `--libdb`, `--sgdc`, `--allow-blackbox`, `--summary-md`, `--json-out`, `--sarif-out`.
     let rtl_path = ws.join("design.sv");

@@ -166,6 +166,7 @@ struct WaiverAuditOptions {
 
 #[derive(Debug, PartialEq, Eq)]
 struct LibdbCompileOptions {
+    binary: bool,
     lib_files: Vec<PathBuf>,
     lib_dirs: Vec<PathBuf>,
     out_path: PathBuf,
@@ -316,7 +317,7 @@ fn print_usage() {
          \x20 vericore-cli formal --filelist <chip.f> --module <mod> [--sgdc <chip.sgdc>...] [--lib ...] [--libdb ...]\n\
          \x20                     [--yosys <bin>] [--solver <bin>] [--max-depth <N>] [--timeout <S>] [--max-mem-mb <MB>]\n\
          \x20                     [--vcd-dir <dir>] [--refute-comb-loops] [--json-out <out.json>] [--sarif-out <out.sarif.json>] [--fail-on-finding]\n\
-         \x20 vericore-cli libdb-compile [--lib <a.lib>...] [--lib-dir <dir>...] --out <tech.libdb>\n\
+         \x20 vericore-cli libdb-compile [--binary] [--lib <a.lib>...] [--lib-dir <dir>...] --out <tech.libdb>\n\
          \x20 vericore-cli baseline-diff --vericore-json <vc.json> --baseline <report.rpt|sarif|csv> [--line-window <N>]\n\
          \x20                            [--markdown-out <diff.md>] [--json-out <diff.json>]\n\
          \x20 vericore-cli rule-list [--format text|json|markdown|toml] [--config <path>]\n\
@@ -889,12 +890,14 @@ fn parse_libdb_compile_args<I>(mut it: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
+    let mut binary = false;
     let mut lib_files: Vec<PathBuf> = Vec::new();
     let mut lib_dirs: Vec<PathBuf> = Vec::new();
     let mut out_path: Option<PathBuf> = None;
 
     while let Some(flag) = it.next() {
         match flag.as_str() {
+            "--binary" => binary = true,
             "--lib" => lib_files.push(PathBuf::from(next_flag_value(&mut it, "--lib")?)),
             "--lib-dir" => lib_dirs.push(PathBuf::from(next_flag_value(&mut it, "--lib-dir")?)),
             "--out" => out_path = Some(PathBuf::from(next_flag_value(&mut it, "--out")?)),
@@ -909,6 +912,7 @@ where
     let out_path =
         out_path.ok_or_else(|| "libdb-compile requires --out <path.libdb>".to_string())?;
     Ok(Command::LibdbCompile(LibdbCompileOptions {
+        binary,
         lib_files,
         lib_dirs,
         out_path,
@@ -1718,8 +1722,12 @@ fn run_waiver_audit(opts: WaiverAuditOptions) -> Result<(), String> {
 fn run_libdb_compile(opts: LibdbCompileOptions) -> Result<(), String> {
     let t0 = Instant::now();
     let db = load_optional_libdb(&opts.lib_files, &opts.lib_dirs, &[])?.unwrap_or_else(LibDb::new);
-    db.save_libdb(&opts.out_path)
-        .map_err(|e| format!("failed to save '{}': {e}", opts.out_path.display()))?;
+    if opts.binary {
+        db.save_binary_libdb(&opts.out_path)
+    } else {
+        db.save_libdb(&opts.out_path)
+    }
+    .map_err(|e| format!("failed to save '{}': {e}", opts.out_path.display()))?;
     let stats = db.stats();
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
