@@ -1364,3 +1364,132 @@ severity="error"
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn large_module_early_errors_and_completed_snapshots_match_cold() {
+    use vericore_rpc::{VeriCoreServer, serve_stream_local};
+    let dir = temp_dir("large_unit");
+    let path = dir.join("unit.sv");
+    let src = format!(
+        "module unit(input logic a,b,output logic y);\nwire c; assign c=a;\n{}wire x = a & b;\nassign y = x;\nendmodule\n",
+        "    \n".repeat(13_999)
+    );
+    fs::write(&path, &src).unwrap();
+    let cfg = ServerConfig {
+        root_dir: Some(dir.clone()),
+        source_files: vec![path.clone()],
+        cache_dir: Some(dir.join("live")),
+        ..Default::default()
+    };
+    let mut live = VeriCoreServer::new(cfg.clone());
+    live.build_stream_index().unwrap();
+    let uri = path_to_uri(&path);
+    let queries = [
+        json!({"id":1,"method":"vericore/analysis/getDiagnostics","params":{}}),
+        json!({"id":2,"method":"vericore/hierarchy/resolveSymbol","params":{"hier_path":"unit.x"}}),
+        json!({"id":3,"method":"vericore/analysis/getConeOfInfluence","params":{"hier_path":"unit.x"}}),
+        json!({"id":4,"method":"textDocument/references","params":{"textDocument":{"uri":uri},"position":{"line":14001,"character":9},"context":{"includeDeclaration":true}}}),
+        json!({"id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":{"line":14001,"character":9}}}),
+    ];
+    for (v, (text, expected)) in [
+        (src.replace("a & b;", "a & b"), "expected ';'"),
+        (src.replace("a & b;", "a & unknown_name;"), "unknown_name"),
+        (src.clone(), ""),
+        (src.replace("a & b;", "b & b;"), ""),
+        (src.replace("a & b;", "b & y;"), ""),
+        (src.replace("wire x", "/* multiline\n */ wire x"), ""),
+        (src.clone(), ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(&path, &text).unwrap();
+        let mut input = Vec::new();
+        write_frame(
+            &mut input,
+            &json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":v+1},"contentChanges":[{"text":text}]}}),
+        )
+        .unwrap();
+        write_frame(
+            &mut input,
+            &json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":uri}}}),
+        )
+        .unwrap();
+        // Drain a complete snapshot before navigation.
+        write_frame(&mut input, &queries[0]).unwrap();
+        let mut output = Vec::new();
+        serve_stream_local(std::io::Cursor::new(input), &mut output, &mut live).unwrap();
+        let mut frames = &output[..];
+        let mut batches = Vec::new();
+        let actual = loop {
+            let frame = read_frame(&mut frames).unwrap().unwrap();
+            if frame["id"] == 1 {
+                break frame["result"]["items"].clone();
+            }
+            assert_eq!(frame["params"]["version"], v + 1);
+            batches.push(frame);
+        };
+        if !expected.is_empty() {
+            assert!(batches.len() >= 2, "missing preview for edit {v}");
+            assert!(batches[0].to_string().contains(expected));
+            assert_eq!(
+                batches[0]["params"]["diagnostics"][0]["range"]["start"]["line"],
+                14001
+            );
+        }
+        let mut cold = VeriCoreServer::new(ServerConfig {
+            cache_dir: Some(dir.join(format!("cold{v}"))),
+            ..cfg.clone()
+        });
+        cold.build_index().unwrap();
+        assert_eq!(
+            actual,
+            cold.handle_message(queries[0].clone()).0[0]["result"]["items"],
+            "edit {v}"
+        );
+        for query in &queries[1..] {
+            let expected = cold.handle_message(query.clone()).0;
+            let observed = live.handle_message(query.clone()).0;
+            assert_eq!(observed, expected, "edit {v} {}", query["method"]);
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unsaved_header_updates_consumers_and_close_restores_disk() {
+    let dir = temp_dir("header");
+    let header = dir.join("w.svh");
+    let file = dir.join("demo.sv");
+    fs::write(&header, "`define WIDTH 4\n").unwrap();
+    fs::write(&file,"`include \"w.svh\"\nmodule demo(input logic [`WIDTH-1:0] x, output logic [3:0] y); assign y=x; endmodule\n").unwrap();
+    let mut live = vericore_rpc::VeriCoreServer::new(ServerConfig {
+        root_dir: Some(dir.clone()),
+        source_files: vec![file.clone()],
+        include_dirs: vec![dir.clone()],
+        cache_dir: Some(dir.join("cache")),
+        ..Default::default()
+    });
+    live.build_index().unwrap();
+    let uri = path_to_uri(&header);
+    let snapshot = |s: &mut vericore_rpc::VeriCoreServer| {
+        s.handle_message(json!({"id":1,"method":"vericore/analysis/getDiagnostics","params":{}}))
+            .0[0]["result"]["items"]
+            .clone()
+    };
+    let initial = snapshot(&mut live);
+    let notices = live.handle_message(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":"`define WIDTH 8\n","version":1}}})).0;
+    assert!(
+        notices
+            .iter()
+            .any(|m| m["params"]["uri"] == path_to_uri(&file)
+                && m.to_string().contains("VC-L2-WIDTH-TRUNC"))
+    );
+    assert_ne!(initial, snapshot(&mut live));
+    live.handle_message(
+        json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}),
+    );
+    assert_eq!(initial, snapshot(&mut live));
+    let _ = fs::remove_dir_all(dir);
+}

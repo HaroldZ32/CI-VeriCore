@@ -117,6 +117,7 @@ pub mod bridge {
     #[derive(Clone, Debug)]
     struct FfiModuleStub {
         children: Vec<String>,
+        packages: Vec<String>,
         module_name: String,
         parameters: Vec<FfiParamDecl>,
         ports: Vec<FfiPortSummary>,
@@ -243,6 +244,9 @@ pub mod bridge {
         path: String,
         content_hash: u64,
         cache_hit: bool,
+        preprocessor_hash: u64,
+        includes: Vec<String>,
+        unit_packages: Vec<String>,
         declared_modules: Vec<String>,
         declared_packages: Vec<String>,
         referenced_packages: Vec<String>,
@@ -298,6 +302,8 @@ pub mod bridge {
             content: &str,
             defines: &[&str],
         ) -> FfiFileParseSummary;
+
+        fn seed_header(self: Pin<&mut SlangSession>, path: &str, content: &str) -> Result<()>;
 
         fn remove_file(self: Pin<&mut SlangSession>, path: &str) -> bool;
 

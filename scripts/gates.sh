@@ -140,12 +140,18 @@ run_cpp_bridge() {
     export VERICORE_SLANG_PREFIX="${slang_prefix}"
 
     echo "==> [gate: cpp-bridge] cargo check -p vericore-slang-bridge (generate cxxbridge headers)"
-    cargo check -p vericore-slang-bridge
-
-    local cxx_include=""
-    cxx_include="$(find "${REPO_ROOT}/target" -path '*/build/vericore-slang-bridge-*/out/cxxbridge/include' -type d -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+    # Use this build's generated headers. Directory mtimes can select an
+    # unrelated target after a cxx schema change in an existing workspace.
+    local cxx_include
+    cxx_include="$(cargo check -p vericore-slang-bridge --message-format=json-render-diagnostics | python3 -c '
+import json, pathlib, sys
+for line in sys.stdin:
+    event = json.loads(line)
+    if event["reason"] == "build-script-executed" and "/vericore-slang-bridge#" in event["package_id"]:
+        print(pathlib.Path(event["out_dir"]) / "cxxbridge" / "include")
+')"
     if [[ -z "${cxx_include}" || ! -d "${cxx_include}" ]]; then
-        echo "error: failed to locate generated cxxbridge/include under target/" >&2
+        echo "error: failed to locate generated cxxbridge/include for this build" >&2
         exit 1
     fi
 

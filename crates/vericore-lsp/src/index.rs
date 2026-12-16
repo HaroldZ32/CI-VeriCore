@@ -167,6 +167,61 @@ impl SymbolIndex {
                 if old == ir {
                     continue;
                 }
+                if ir.instances.is_empty()
+                    && old.instances.is_empty()
+                    && ir.symbols == old.symbols
+                    && ir.nets == old.nets
+                    && ir.ilm == old.ilm
+                    && ir.drivers == old.drivers
+                    && ir.span == old.span
+                    && ir.source_file == old.source_file
+                    && ir.symbols.iter().all(|s| s.span.file == ir.source_file)
+                    && ir.references.len() == old.references.len()
+                    && ir
+                        .references
+                        .iter()
+                        .chain(&old.references)
+                        .all(|r| r.span.file == ir.source_file)
+                {
+                    // A pure rewire changes read counts and reference sites.
+                    // Keep symbol definitions, declaration indices and drivers.
+                    let file = normalize_file_key(Path::new(&ir.source_file));
+                    let mut changes = HashMap::<&str, isize>::new();
+                    for l in &old.loads {
+                        *changes.entry(&l.source_net).or_default() -= 1;
+                    }
+                    for l in &ir.loads {
+                        *changes.entry(&l.source_net).or_default() += 1;
+                    }
+                    changes.retain(|_, delta| *delta != 0);
+                    for (name, delta) in &changes {
+                        if let Some(sym) = self
+                            .symbols
+                            .get_mut(&(mod_name.clone(), (*name).to_owned()))
+                        {
+                            sym.load_count = sym.load_count.saturating_add_signed(*delta);
+                        }
+                    }
+                    if let Some(symbols) = self.file_symbols.get_mut(&file) {
+                        for sym in symbols.iter_mut().filter(|s| s.module_name == *mod_name) {
+                            if let Some(delta) = changes.get(sym.def.name.as_str()) {
+                                sym.load_count = sym.load_count.saturating_add_signed(*delta);
+                            }
+                        }
+                    }
+                    if let Some(refs) = self.file_refs.get_mut(&file) {
+                        let sites = refs.iter_mut().filter(|(m, _)| m == mod_name);
+                        for ((_, site), new) in sites.zip(&ir.references) {
+                            if site != new {
+                                site.clone_from(new);
+                            }
+                        }
+                    }
+                    old.loads.clone_from(&ir.loads);
+                    old.references.clone_from(&ir.references);
+                    old.param_hash = ir.param_hash;
+                    continue;
+                }
             }
             self.remove_module_entries(mod_name);
             let _ = db.ensure_ir(mod_name)?;

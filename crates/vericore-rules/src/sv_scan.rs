@@ -13,13 +13,96 @@ enum TokKind {
     Symbol,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Token {
     kind: TokKind,
     text: String,
     line: u32,
     col: u32,
     end_col: u32,
+}
+
+/// Keep one editor unit, independent of the number of files in the project.
+/// A physical line is a safe restart point only when no multiline lexical
+/// construct can straddle it. Otherwise use the ordinary full scanner.
+#[derive(Default)]
+pub struct TokenCache {
+    source: String,
+    tokens: Vec<Token>,
+}
+
+impl TokenCache {
+    pub(crate) fn tokens(&mut self, text: &str) -> &[Token] {
+        if text == self.source {
+            return &self.tokens;
+        }
+        let simple = |s: &str| !s.contains("/*") && !s.contains(['"', '\\']);
+        if self.source.is_empty() || !simple(text) || !simple(&self.source) {
+            self.tokens = tokenize_sv(text);
+        } else {
+            let old = self.source.split_inclusive('\n');
+            let new = text.split_inclusive('\n');
+            let mut offset = 0;
+            let mut shared = 0u32;
+            for (a, b) in old.zip(new).take_while(|(a, b)| a == b) {
+                offset += a.len();
+                shared += 1;
+                // A final unterminated line can only be shared when it is
+                // the end of both documents (handled by equality above).
+                debug_assert!(b.ends_with('\n'));
+            }
+            let mut end = text.len();
+            let mut suffix = 0u32;
+            for (a, b) in self.source[offset..]
+                .split_inclusive('\n')
+                .rev()
+                .zip(text[offset..].split_inclusive('\n').rev())
+            {
+                if a != b {
+                    break;
+                }
+                end -= b.len();
+                suffix += 1;
+            }
+            let old_end = self.source.len() - (text.len() - end);
+            let removed = self.source[offset..old_end].split_inclusive('\n').count() as u32;
+            let added = text[offset..end].split_inclusive('\n').count() as u32;
+            let first = self.tokens.partition_point(|t| t.line <= shared);
+            let last = self.tokens.partition_point(|t| t.line <= shared + removed);
+            if suffix != 0 && added != removed {
+                for t in &mut self.tokens[last..] {
+                    t.line = t.line - removed + added;
+                }
+            }
+            let mut changed = tokenize_sv(&text[offset..end]);
+            for t in &mut changed {
+                t.line += shared;
+            }
+            self.tokens.splice(first..last, changed);
+        }
+        self.source.clear();
+        self.source.push_str(text);
+        &self.tokens
+    }
+}
+
+#[test]
+fn token_splices_match_cold_scans() {
+    let mut cache = TokenCache::default();
+    for src in [
+        "module x;\nwire a;\nendmodule",
+        "module x;\nwire b;\nwire c;\nendmodule",
+        "module x;\nendmodule",
+        "module x;\n/* foo\nwire bad; */\nendmodule",
+        "module x;\nstring s = \"a\\\"b\";\nendmodule",
+        "module x;\n// 💡\nendmodule\n",
+        "module x;\n// 💡\nendmodule",
+        "",
+        "wire y;\n",
+        "wire y;\nwire z;",
+    ] {
+        assert_eq!(cache.tokens(src), tokenize_sv(src));
+    }
 }
 
 /// Tokenizes SystemVerilog source while skipping `//` comments, `/* ... */` block comments,
@@ -205,7 +288,11 @@ pub(crate) fn tokenize_sv(source: &str) -> Vec<Token> {
 
         // Multi-character operators / punctuation.
         let start_col = col;
-        let sym_len = match_multi_char_op(&bytes[i..]);
+        let sym_len = if b.is_ascii() {
+            match_multi_char_op(&bytes[i..])
+        } else {
+            source[i..].chars().next().unwrap().len_utf8()
+        };
         let text = source[i..i + sym_len].to_string();
         i += sym_len;
         col += sym_len as u32;

@@ -81,6 +81,22 @@ pub struct RootCauseCluster {
     pub affected_modules: Vec<String>,
 }
 
+/// Is there a possible distinct root and derived finding? Standalone
+/// loops and multiple-driver roots need no edge or node index.
+pub fn needs_topology(findings: &[RuleFinding]) -> bool {
+    let Some((i, root)) = findings
+        .iter()
+        .enumerate()
+        .find(|(_, f)| has_derivable_children(&f.rule_id))
+    else {
+        return false;
+    };
+    findings.iter().enumerate().any(|(j, f)| {
+        i != j
+            && (has_derivable_children(&f.rule_id) || is_derivable_from(&root.rule_id, &f.rule_id))
+    })
+}
+
 /// Folds cascading downstream findings under upstream root causes along [`DesignGraph`] edges.
 ///
 /// Returns `(clusters, finding_index_to_cluster_id)`.
@@ -103,30 +119,34 @@ pub fn cluster_findings(
         return (Vec::new(), BTreeMap::new());
     }
 
+    let need_graph = needs_topology(findings);
     // Build O(1) net -> hierarchies index once to avoid O(|findings| * |node_spans|) scans.
     let mut net_to_hiers: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (gh, gn) in graph.node_spans.keys() {
-        net_to_hiers
-            .entry(gn.as_str())
-            .or_default()
-            .push(gh.as_str());
+    if need_graph {
+        for (gh, gn) in graph.node_spans.keys() {
+            net_to_hiers
+                .entry(gn.as_str())
+                .or_default()
+                .push(gh.as_str());
+        }
     }
-
     // Build forward reachability index `(hier_mod, net) -> Vec<(to_hier, to_net)>` from graph edges.
-    let mut fwd: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
-    for edge in &graph.edges {
-        fwd.entry((edge.from_hier.clone(), edge.from_net.clone()))
-            .or_default()
-            .push((edge.to_hier.clone(), edge.to_net.clone()));
+    let mut fwd = HashMap::new();
+    let mut derivable_cands = Vec::new();
+    if need_graph {
+        for edge in &graph.edges {
+            fwd.entry((edge.from_hier.as_str(), edge.from_net.as_str()))
+                .or_insert_with(Vec::new)
+                .push((edge.to_hier.as_str(), edge.to_net.as_str()));
+        }
+        derivable_cands.extend(
+            findings
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| is_any_derivable_target(&f.rule_id))
+                .map(|(idx, f)| (idx, finding_node_keys(f, graph, &net_to_hiers))),
+        );
     }
-
-    // Precompute node keys once only for findings that can legally be derived by RCA.
-    let derivable_cands: Vec<(usize, Vec<(String, String)>)> = findings
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| is_any_derivable_target(&f.rule_id))
-        .map(|(idx, f)| (idx, finding_node_keys(f, graph, &net_to_hiers)))
-        .collect();
 
     let mut assigned_to_cluster: HashSet<usize> = HashSet::new();
     let mut clusters: Vec<RootCauseCluster> = Vec::new();
@@ -159,7 +179,9 @@ pub fn cluster_findings(
                 let same_signal_hit = root_f.signal.is_some()
                     && root_f.signal == cand_f.signal
                     && root_mod_prefix == cand_mod_prefix;
-                let graph_hit = cand_keys.iter().any(|k| reachable.contains(k));
+                let graph_hit = cand_keys
+                    .iter()
+                    .any(|(a, b)| reachable.contains(&(a.as_str(), b.as_str())));
 
                 if same_signal_hit || graph_hit {
                     derived.push(cand_idx);
@@ -476,16 +498,18 @@ fn extract_module_prefix(hier_path: &str) -> String {
     hier_path.split('.').next().unwrap_or(hier_path).to_string()
 }
 
-fn bfs_forward(
-    fwd: &HashMap<(String, String), Vec<(String, String)>>,
-    seeds: &[(String, String)],
+type Node<'a> = (&'a str, &'a str);
+fn bfs_forward<'a>(
+    fwd: &HashMap<Node<'a>, Vec<Node<'a>>>,
+    seeds: &'a [(String, String)],
     max_depth: usize,
-) -> HashSet<(String, String)> {
+) -> HashSet<Node<'a>> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
-    for s in seeds {
-        if visited.insert(s.clone()) {
-            queue.push_back((s.clone(), 0usize));
+    for (a, b) in seeds {
+        let s = (a.as_str(), b.as_str());
+        if visited.insert(s) {
+            queue.push_back((s, 0usize));
         }
     }
     while let Some((curr, d)) = queue.pop_front() {
@@ -493,9 +517,9 @@ fn bfs_forward(
             continue;
         }
         if let Some(nbrs) = fwd.get(&curr) {
-            for next in nbrs {
-                if visited.insert(next.clone()) {
-                    queue.push_back((next.clone(), d + 1));
+            for &next in nbrs {
+                if visited.insert(next) {
+                    queue.push_back((next, d + 1));
                 }
             }
         }

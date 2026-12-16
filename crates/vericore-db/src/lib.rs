@@ -204,6 +204,8 @@ pub struct VeriCoreDb {
     dag: ModuleDag,
     topo_rank: HashMap<String, usize>,
     file_records: BTreeMap<PathBuf, FileRecord>,
+    header_buffers: BTreeMap<PathBuf, String>,
+    consumers: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     skipped_sources: Vec<Diagnostic>,
     path_aliases: HashMap<PathBuf, PathBuf>,
     package_to_file: BTreeMap<String, PathBuf>,
@@ -217,6 +219,14 @@ pub struct VeriCoreDb {
     vhdl_file_hashes: HashMap<PathBuf, u64>,
     vhdl_entities: BTreeSet<String>,
     vhdl_result: VhdlAnalysisResult,
+}
+
+impl FileRecord {
+    // The text hash alone still identifies editor revisions. Persistent ILMs
+    // also depend on the precise preprocessor environment and header buffers.
+    fn cache_hash(&self) -> u64 {
+        self.content_hash ^ self.summary.preprocessor_hash.rotate_left(17)
+    }
 }
 
 impl VeriCoreDb {
@@ -256,6 +266,8 @@ impl VeriCoreDb {
             dag: ModuleDag::default(),
             topo_rank: HashMap::new(),
             file_records: BTreeMap::new(),
+            header_buffers: BTreeMap::new(),
+            consumers: BTreeMap::new(),
             skipped_sources: Vec::new(),
             path_aliases: HashMap::new(),
             package_to_file: BTreeMap::new(),
@@ -409,6 +421,7 @@ impl VeriCoreDb {
         match source {
             ParsedSource::Skipped(warning) => self.skipped_sources.push(warning),
             ParsedSource::Parsed(path, content, summary) => {
+                let summary = *summary;
                 if in_main_session {
                     self.main_session_files.insert(path.clone());
                 }
@@ -665,7 +678,7 @@ impl VeriCoreDb {
         let source_hash = self
             .file_records
             .get(file_path)
-            .map(|r| r.content_hash)
+            .map(FileRecord::cache_hash)
             .unwrap_or(0);
         let expected_pkgs = self.compute_package_hashes_for_file(file_path);
         let (expected_children, all_children_ready) =
@@ -973,6 +986,55 @@ impl VeriCoreDb {
         self.apply_edit(path, text, false, Some(cancelled), None)
     }
 
+    /// Resolve headers Slang actually read, including nested includes outside
+    /// the filelist. Do not treat arbitrary unregistered editor files as inputs.
+    pub fn included_header(&self, path: &Path) -> Option<PathBuf> {
+        if self.consumers.is_empty() && self.header_buffers.is_empty() {
+            return None;
+        }
+        let path = canonical_or_lexical(path);
+        (self.header_buffers.contains_key(&path) || self.consumers.contains_key(&path))
+            .then_some(path)
+    }
+
+    /// A SourceManager owns immutable buffers. Replace the session when an
+    /// included file changes and lazily reload only its consumers and imports.
+    pub fn update_header(
+        &mut self,
+        path: &Path,
+        text: Option<&str>,
+    ) -> Result<Vec<PathBuf>, DbError> {
+        let path = self
+            .included_header(path)
+            .ok_or_else(|| DbError::UnknownFile(path.into()))?;
+        let mut buffers = self.header_buffers.clone();
+        if let Some(text) = text {
+            buffers.insert(path.clone(), text.to_owned());
+        } else {
+            buffers.remove(&path);
+        }
+        let mut session = SlangSession::new()?;
+        for (name, contents) in &buffers {
+            session.seed_header(&name.to_string_lossy(), contents)?;
+        }
+        self.session = session;
+        self.main_session_files.clear();
+        self.header_buffers = buffers;
+        let mut files = BTreeSet::new();
+        let targets = self.consumers.get(&path).cloned().unwrap_or_default();
+        for file in targets {
+            let src = self.file_contents[&file].clone();
+            let report = self.apply_edit_inner(&file, &src, false, None, None, true)?;
+            files.insert(file);
+            for name in report.reelaborated_modules {
+                if let Some(parent) = self.dag.module_to_file.get(&name) {
+                    files.insert(parent.clone());
+                }
+            }
+        }
+        Ok(files.into_iter().collect())
+    }
+
     fn apply_edit(
         &mut self,
         path: &Path,
@@ -980,6 +1042,18 @@ impl VeriCoreDb {
         persist: bool,
         cancelled: Option<&AtomicBool>,
         prepared: Option<PreparedEdit>,
+    ) -> Result<EditReport, DbError> {
+        self.apply_edit_inner(path, new_content, persist, cancelled, prepared, false)
+    }
+
+    fn apply_edit_inner(
+        &mut self,
+        path: &Path,
+        new_content: &str,
+        persist: bool,
+        cancelled: Option<&AtomicBool>,
+        prepared: Option<PreparedEdit>,
+        header_changed: bool,
     ) -> Result<EditReport, DbError> {
         let start = Instant::now();
         let canonical = self
@@ -1007,7 +1081,7 @@ impl VeriCoreDb {
             dirty_cone_modules: Vec::new(),
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         };
-        if unchanged || obsolete() {
+        if (unchanged && !header_changed) || obsolete() {
             return Ok(no_op());
         }
 
@@ -1052,6 +1126,9 @@ impl VeriCoreDb {
                 || old.summary.instantiated_modules != new_summary.instantiated_modules
                 || old.summary.module_children != new_summary.module_children
                 || old.summary.referenced_packages != new_summary.referenced_packages
+                || old.summary.includes != new_summary.includes
+                || old.summary.module_packages != new_summary.module_packages
+                || old.summary.unit_packages != new_summary.unit_packages
         });
         // A shared preprocessor change can require several elaborations even
         // though all headers and dependencies are intact. Stage those results
@@ -1759,8 +1836,15 @@ impl VeriCoreDb {
     fn rebuild_dag(&mut self) {
         let mut dag = ModuleDag::default();
         let mut pkg_to_file = BTreeMap::new();
+        self.consumers.clear();
 
         for (file_path, rec) in &self.file_records {
+            for header in &rec.summary.includes {
+                self.consumers
+                    .entry(canonical_or_lexical(Path::new(header)))
+                    .or_default()
+                    .insert(file_path.clone());
+            }
             for pkg in &rec.summary.declared_packages {
                 pkg_to_file.insert(pkg.clone(), file_path.clone());
             }
@@ -1796,7 +1880,13 @@ impl VeriCoreDb {
                         .insert(mod_name.clone());
                 }
 
-                for pkg in &rec.summary.referenced_packages {
+                let local = rec.summary.module_packages.get(mod_name);
+                for pkg in rec
+                    .summary
+                    .unit_packages
+                    .iter()
+                    .chain(local.unwrap_or(&rec.summary.referenced_packages))
+                {
                     dag.package_dependents
                         .entry(pkg.clone())
                         .or_default()
@@ -1903,7 +1993,7 @@ impl VeriCoreDb {
                 .package_to_file
                 .get(&pkg)
                 .and_then(|pf| self.file_records.get(pf))
-                .map_or_else(|| fnv1a_64(MISSING_PKG_SENTINEL), |r| r.content_hash);
+                .map_or_else(|| fnv1a_64(MISSING_PKG_SENTINEL), FileRecord::cache_hash);
             hashes.insert(pkg, hash);
         }
         hashes
@@ -1954,7 +2044,7 @@ impl VeriCoreDb {
         let source_content_hash = self
             .file_records
             .get(file_path)
-            .map(|r| r.content_hash)
+            .map(FileRecord::cache_hash)
             .unwrap_or(0);
         let package_hashes = self.compute_package_hashes_for_file(file_path);
         let (child_interface_hashes, _) = self.compute_child_interface_hashes(module_name);
@@ -2073,12 +2163,31 @@ impl VeriCoreDb {
     ) -> (BTreeMap<String, ModuleIr>, BTreeMap<String, LintIlm>) {
         let mut graph_irs = base_irs.clone();
         let mut graph_ilms = self.ilms.clone();
-        let mut queue: VecDeque<String> = base_irs.keys().cloned().collect();
+        for (key, ir) in self.specialization_overlay(base_irs, max_specs) {
+            graph_ilms.insert(key.clone(), ir.ilm.clone());
+            graph_irs.insert(key, ir);
+        }
+        (graph_irs, graph_ilms)
+    }
+
+    /// Only return rewritten parents and reachable variants. Keep the same
+    /// deterministic traversal and cap as a cold build, including generate.
+    pub fn specialization_overlay(
+        &mut self,
+        base_irs: &BTreeMap<String, ModuleIr>,
+        max_specs: usize,
+    ) -> BTreeMap<String, ModuleIr> {
+        let mut graph_irs = BTreeMap::new();
+        let mut queue: VecDeque<String> = base_irs
+            .iter()
+            .filter(|(_, ir)| ir.instances.iter().any(|c| !c.param_overrides.is_empty()))
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut spec_count: usize = 0;
 
         while let Some(mod_key) = queue.pop_front() {
             let child_specs: Vec<_> = {
-                let Some(ir) = graph_irs.get(&mod_key) else {
+                let Some(ir) = graph_irs.get(&mod_key).or_else(|| base_irs.get(&mod_key)) else {
                     continue;
                 };
                 ir.instances
@@ -2095,12 +2204,11 @@ impl VeriCoreDb {
             for (idx, child_mod, overrides) in child_specs {
                 let phash = hash_param_overrides(&overrides);
                 let spec_key = format!("{child_mod}$p_{phash:016x}");
-                if !graph_irs.contains_key(&spec_key) {
+                if !graph_irs.contains_key(&spec_key) && !base_irs.contains_key(&spec_key) {
                     if spec_count >= max_specs {
                         continue;
                     }
                     if let Ok(Some(spec_ir)) = self.elaborate_specialized(&child_mod, &overrides) {
-                        graph_ilms.insert(spec_key.clone(), spec_ir.ilm.clone());
                         graph_irs.insert(spec_key.clone(), spec_ir);
                         queue.push_back(spec_key.clone());
                         spec_count += 1;
@@ -2111,9 +2219,10 @@ impl VeriCoreDb {
                 rewrites.push((idx, spec_key));
             }
 
-            if !rewrites.is_empty()
-                && let Some(ir) = graph_irs.get_mut(&mod_key)
-            {
+            if !rewrites.is_empty() {
+                let ir = graph_irs
+                    .entry(mod_key.clone())
+                    .or_insert_with(|| base_irs[&mod_key].clone());
                 for (idx, spec_key) in rewrites {
                     if let Some(child) = ir.instances.get_mut(idx) {
                         child.module_name = spec_key;
@@ -2122,7 +2231,7 @@ impl VeriCoreDb {
             }
         }
 
-        (graph_irs, graph_ilms)
+        graph_irs
     }
 
     fn elaborate_module_internal(&mut self, module_name: &str) -> Result<ModuleIr, DbError> {
@@ -2286,7 +2395,7 @@ impl VeriCoreDb {
 }
 
 enum ParsedSource {
-    Parsed(PathBuf, String, FileParseSummary),
+    Parsed(PathBuf, String, Box<FileParseSummary>),
     Skipped(Diagnostic),
 }
 
@@ -2324,7 +2433,7 @@ fn parse_source(
         return skip("protected Verilog envelope");
     }
     let summary = session.upsert_file(&path_str, &content, inc_refs, def_refs)?;
-    Ok(ParsedSource::Parsed(path, content, summary))
+    Ok(ParsedSource::Parsed(path, content, Box::new(summary)))
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -2524,6 +2633,71 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp workspace");
         dir
+    }
+
+    #[test]
+    fn header_overlays_and_disk_cache_follow_active_nested_includes() {
+        let root = temp_workspace("headers");
+        let header = root.join("width.svh");
+        let file = root.join("top.sv");
+        fs::write(&header, "`define W 4\n").unwrap();
+        fs::write(root.join("common.svh"), "`include \"width.svh\"\n").unwrap();
+        fs::write(&file, "`ifdef USE_HEADER\n`include \"common.svh\"\n`else\n`define W 1\n`endif\nmodule top(input logic [`W-1:0] a); endmodule\n").unwrap();
+        let other = root.join("other.sv");
+        fs::write(&other, "module other; endmodule\n").unwrap();
+        let mut cfg = DbConfig {
+            root_dir: root.clone(),
+            cache_dir: root.join("cache"),
+            source_files: vec![file.clone(), other],
+            include_dirs: vec![root.clone()],
+            defines: vec!["USE_HEADER".into()],
+            ..Default::default()
+        };
+        let (mut db, _) = VeriCoreDb::build_cold(cfg.clone()).unwrap();
+        let width = |db: &VeriCoreDb| db.get_ilm("top").unwrap().ports[0].width;
+        assert_eq!(width(&db), 4);
+        assert_eq!(
+            db.update_header(&header, Some("`define W 8\n")).unwrap(),
+            [file]
+        );
+        assert_eq!(width(&db), 8);
+        db.update_header(&header, None).unwrap();
+        assert_eq!(width(&db), 4);
+        fs::write(&header, "`define W 12\n").unwrap();
+        let (db, report) = VeriCoreDb::build_cold(cfg.clone()).unwrap();
+        assert_eq!(report.cache_hits, 1);
+        assert_eq!(width(&db), 12);
+        cfg.defines.clear();
+        let (db, _) = VeriCoreDb::build_cold(cfg).unwrap();
+        assert_eq!(width(&db), 1);
+        assert!(db.included_header(&header).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn package_edits_skip_independent_siblings() {
+        let root = temp_workspace("pkg_scope");
+        let pkg = root.join("pkg.sv");
+        let file = root.join("design.sv");
+        fs::write(&pkg, "package p; parameter W = 4; endpackage\n").unwrap();
+        fs::write(
+            &file,
+            "module a(input logic [p::W-1:0] x); endmodule\nmodule b; endmodule\n",
+        )
+        .unwrap();
+        let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+            root_dir: root.clone(),
+            cache_dir: root.join("cache"),
+            source_files: vec![pkg.clone(), file],
+            ..Default::default()
+        })
+        .unwrap();
+        let report = db
+            .apply_buffer_edit(&pkg, "package p; parameter W = 8; endpackage\n")
+            .unwrap();
+        assert_eq!(report.reelaborated_modules, ["a"]);
+        assert_eq!(db.get_ilm("a").unwrap().ports[0].width, 8);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

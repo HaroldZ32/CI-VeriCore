@@ -187,3 +187,47 @@ fn block_to_top_promotion_and_toml_persistence() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cached_file_batches_preserve_overlapping_hits_and_policy_changes() {
+    let mut cache = vericore_waiver::engine::WaiverCache::default();
+    let mut policy = WaiverFile::default();
+    let mut findings = lint_module(
+        "m",
+        "module m(input logic [7:0] x,output logic y); assign y=x; endmodule",
+    );
+    let mut first = findings.pop().unwrap();
+    first.span.file = "a.sv".into();
+    let mut second = first.clone();
+    second.span.file = "b.sv".into();
+    for id in ["a", "b"] {
+        policy
+            .add_waiver(WaiverEntry {
+                id: id.into(),
+                rule_id: first.rule_id.clone(),
+                hier_path: first.hier_path.as_str().into(),
+                signal: None,
+                ast_fingerprint: None,
+                author: "test".into(),
+                reason: "test overlap".into(),
+                ticket: None,
+                expires: None,
+            })
+            .unwrap();
+    }
+    let mut previous = Vec::new();
+    for rows in [
+        vec![first.clone(), second.clone()],
+        vec![second.clone()],
+        vec![first, second],
+        vec![],
+    ] {
+        let expected = apply_waivers(&policy, &rows);
+        let result = cache.evaluate_sorted(&policy, rows, &previous);
+        assert_eq!(result, expected);
+        previous = result.0;
+        if previous.len() == 1 {
+            policy.remove_waiver("a");
+        }
+    }
+}

@@ -105,6 +105,16 @@ fn evaluate_waivers(
         });
     }
 
+    let report = audit_report(waiver_file, hit_counts, evaluated.len(), waived_findings);
+    (evaluated, report)
+}
+
+fn audit_report(
+    waiver_file: &WaiverFile,
+    hit_counts: Vec<usize>,
+    total_findings: usize,
+    waived_findings: usize,
+) -> WaiverAuditReport {
     let mut usages = Vec::with_capacity(waiver_file.waivers.len());
     let mut stale_waivers = Vec::new();
 
@@ -120,14 +130,82 @@ fn evaluate_waivers(
         }
     }
 
-    let total_findings = evaluated.len();
-    let report = WaiverAuditReport {
+    WaiverAuditReport {
         total_findings,
         waived_findings,
         active_findings: total_findings.saturating_sub(waived_findings),
         usages,
         stale_waivers,
-    };
+    }
+}
 
-    (evaluated, report)
+/// Reuse all matching waiver indices, including overlapping globs. A single
+/// displayed waiver ID is insufficient to reconstruct the audit counters.
+#[derive(Default)]
+pub struct WaiverCache {
+    policy: WaiverFile,
+    matches: std::collections::HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl WaiverCache {
+    /// Inputs are in deterministic file order. Cache entries are relative to
+    /// each file, so an insertion in one file never shifts another's matches.
+    pub fn evaluate_sorted(
+        &mut self,
+        waivers: &WaiverFile,
+        findings: Vec<RuleFinding>,
+        previous: &[EvaluatedFinding],
+    ) -> (Vec<EvaluatedFinding>, WaiverAuditReport) {
+        if self.policy != *waivers {
+            self.matches.clear();
+            self.policy.clone_from(waivers);
+        }
+        if waivers.waivers.is_empty() {
+            return apply_waivers_owned(waivers, findings);
+        }
+        let mut old = std::mem::take(&mut self.matches);
+        let mut counts = vec![0; waivers.waivers.len()];
+        let mut waived = 0;
+        let mut entries: Vec<_> = findings
+            .into_iter()
+            .map(|finding| EvaluatedFinding {
+                finding,
+                waived_by: None,
+            })
+            .collect();
+        for group in entries.chunk_by_mut(|a, b| a.finding.span.file == b.finding.span.file) {
+            let file = group[0].finding.span.file.clone();
+            let hits = old
+                .remove(&file)
+                .filter(|_| {
+                    let begin = previous.partition_point(|e| e.finding.span.file < file);
+                    let end = previous.partition_point(|e| e.finding.span.file <= file);
+                    previous[begin..end]
+                        .iter()
+                        .map(|e| &e.finding)
+                        .eq(group.iter().map(|e| &e.finding))
+                })
+                .unwrap_or_else(|| {
+                    let mut hits = Vec::new();
+                    for (i, entry) in group.iter().enumerate() {
+                        for (w, waiver) in waivers.waivers.iter().enumerate() {
+                            if waiver_matches_finding(waiver, &entry.finding) {
+                                hits.push((i, w));
+                            }
+                        }
+                    }
+                    hits
+                });
+            for &(i, w) in &hits {
+                counts[w] += 1;
+                if group[i].waived_by.is_none() {
+                    group[i].waived_by = Some(waivers.waivers[w].id.clone());
+                    waived += 1;
+                }
+            }
+            self.matches.insert(file, hits);
+        }
+        let report = audit_report(waivers, counts, entries.len(), waived);
+        (entries, report)
+    }
 }
