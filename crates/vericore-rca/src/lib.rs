@@ -132,20 +132,20 @@ pub fn cluster_findings(
     }
     // Build forward reachability index `(hier_mod, net) -> Vec<(to_hier, to_net)>` from graph edges.
     let mut fwd = HashMap::new();
-    let mut derivable_cands = Vec::new();
+    let mut candidates: HashMap<(String, String), Vec<usize>> = HashMap::new();
     if need_graph {
         for edge in &graph.edges {
             fwd.entry((edge.from_hier.as_str(), edge.from_net.as_str()))
                 .or_insert_with(Vec::new)
                 .push((edge.to_hier.as_str(), edge.to_net.as_str()));
         }
-        derivable_cands.extend(
-            findings
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| is_any_derivable_target(&f.rule_id))
-                .map(|(idx, f)| (idx, finding_node_keys(f, graph, &net_to_hiers))),
-        );
+        for (idx, f) in findings.iter().enumerate() {
+            if is_any_derivable_target(&f.rule_id) {
+                for node in finding_node_keys(f, graph, &net_to_hiers) {
+                    candidates.entry(node).or_default().push(idx);
+                }
+            }
+        }
     }
 
     let mut assigned_to_cluster: HashSet<usize> = HashSet::new();
@@ -162,31 +162,27 @@ pub fn cluster_findings(
         let root_mod_prefix = extract_module_prefix(root_f.hier_path.as_str());
         affected_mods.insert(root_mod_prefix.clone());
 
-        if has_derivable_children(&root_f.rule_id) && !derivable_cands.is_empty() {
+        if has_derivable_children(&root_f.rule_id) && !candidates.is_empty() {
             let seed_keys = finding_node_keys(root_f, graph, &net_to_hiers);
             let reachable = bfs_forward(&fwd, &seed_keys, 6);
 
-            for (cand_idx, cand_keys) in &derivable_cands {
-                let cand_idx = *cand_idx;
-                if cand_idx == root_idx || assigned_to_cluster.contains(&cand_idx) {
-                    continue;
+            // The seeds include (module, signal), so a same-signal match
+            // is also reachable at depth zero. Deduplicate aliases and keep
+            // the original finding order for deterministic cluster IDs.
+            for (hier, net) in reachable {
+                if let Some(hits) = candidates.get(&(hier.to_owned(), net.to_owned())) {
+                    derived.extend_from_slice(hits);
                 }
-                let cand_f = &findings[cand_idx];
-                if !is_derivable_from(&root_f.rule_id, &cand_f.rule_id) {
-                    continue;
-                }
-                let cand_mod_prefix = extract_module_prefix(cand_f.hier_path.as_str());
-                let same_signal_hit = root_f.signal.is_some()
-                    && root_f.signal == cand_f.signal
-                    && root_mod_prefix == cand_mod_prefix;
-                let graph_hit = cand_keys
-                    .iter()
-                    .any(|(a, b)| reachable.contains(&(a.as_str(), b.as_str())));
-
-                if same_signal_hit || graph_hit {
-                    derived.push(cand_idx);
-                    affected_mods.insert(cand_mod_prefix);
-                }
+            }
+            derived.sort_unstable();
+            derived.dedup();
+            derived.retain(|&idx| {
+                idx != root_idx
+                    && !assigned_to_cluster.contains(&idx)
+                    && is_derivable_from(&root_f.rule_id, &findings[idx].rule_id)
+            });
+            for &idx in &derived {
+                affected_mods.insert(extract_module_prefix(findings[idx].hier_path.as_str()));
             }
         }
 
@@ -377,7 +373,7 @@ pub fn extract_cone_of_influence(graph: &DesignGraph, req: &ConeRequest) -> Cone
     }
 }
 
-fn is_root_cause_rule(rule_id: &str) -> bool {
+pub fn is_root_cause_rule(rule_id: &str) -> bool {
     matches!(
         rule_id,
         "VC-L2-UNDRIVEN-SIGNAL"

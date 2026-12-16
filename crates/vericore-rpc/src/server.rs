@@ -259,7 +259,7 @@ impl VeriCoreServer {
         preview: Option<vericore_db::ModulePreview>,
         needs_syntax: bool,
     ) {
-        let Some(db) = &self.db else { return };
+        let Some(db) = &mut self.db else { return };
         let target = match &preview {
             Some(p) => &p.ir.module_name,
             None => match db.large_single_module(&path, text) {
@@ -276,6 +276,8 @@ impl VeriCoreServer {
         ) else {
             return;
         };
+        let undo = db.take_editor_undo(&path, text);
+        let retired = db.retire_editor_history();
         let lock = self.unit_lock.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let token = cancel.clone();
@@ -287,7 +289,7 @@ impl VeriCoreServer {
             .spawn(move || {
                 // Bound memory while a superseded Slang call runs to completion.
                 let Ok(mut tokens) = lock.lock() else { return };
-                let Some(edit) = compile(&token) else {
+                let Some(edit) = undo.or_else(|| compile(&token)) else {
                     return;
                 };
                 if token.load(Ordering::Acquire) {
@@ -298,20 +300,17 @@ impl VeriCoreServer {
                     Some(RuleEngine::new(policy).evaluate_cached_sv(&modules, src, &mut tokens))
                 });
                 let _ = tx.send(Some(PreparedUnit { edit, findings }));
+                // Keep reclamation off the index owner. The unit lock also
+                // bounds the lifetime of discarded IR during typing bursts.
+                drop(retired);
             })
             .is_err()
         {
             return;
         }
         let key = normalize_file_key(&path);
-        // Preserve sibling navigation immediately after a multiline edit.
-        // For ordinary typing avoid installing and undoing transient symbol
-        // tables when the next message merely supersedes this revision.
-        let indexed = preview.as_ref().is_some_and(|p| p.line_delta != 0);
-        if indexed && let Some(p) = &preview {
-            self.index.relocate_file(&key, p.shift());
-            self.index.replace_module(&p.ir);
-        }
+        // Defer sibling relocation with the rest of the transient index.
+        // A superseding edit can then discard the preview without rolling back.
         self.index.file_texts.insert(key, text.to_owned());
         self.preparing = Some(PendingEdit {
             stream,
@@ -321,7 +320,7 @@ impl VeriCoreServer {
             cancel,
             result,
             saved: false,
-            indexed,
+            indexed: false,
         });
     }
 
@@ -330,6 +329,10 @@ impl VeriCoreServer {
             && !job.indexed
             && let Some(preview) = &job.preview
         {
+            if preview.line_delta != 0 {
+                self.index
+                    .relocate_file(&normalize_file_key(&job.path), preview.shift());
+            }
             self.index.replace_module(&preview.ir);
             job.indexed = true;
         }
@@ -644,7 +647,10 @@ impl VeriCoreServer {
                     }
                 }
                 if !starting {
-                    delta.modules.entry(name).or_insert_with(|| ir.clone());
+                    delta
+                        .modules
+                        .entry(name)
+                        .or_insert_with(|| crate::analysis::graph_input(ir));
                 }
             }
         }
@@ -820,6 +826,21 @@ impl VeriCoreServer {
                 .preparing
                 .as_ref()
                 .is_none_or(|job| job.preview.is_some()));
+        if method == "textDocument/hover"
+            && let Some(job) = &self.preparing
+            && !job.indexed
+            && let Some(preview) = &job.preview
+            && let Ok((path, text)) = self.get_doc_path_and_text(params)
+            && normalize_file_key(&path) == normalize_file_key(&job.path)
+            && let Ok((line, col)) = Self::extract_pos(params)
+            && let Some(info) =
+                vericore_lsp::navigation::preview_hover(&self.index, &preview.ir, &text, line, col)
+        {
+            return (
+                reply_opt(id, Ok(info.map_or(Value::Null, Self::hover_value))),
+                false,
+            );
+        }
         if navigation {
             self.index_pending_preview();
         }
@@ -2016,7 +2037,9 @@ impl VeriCoreServer {
                     && ir.instances.is_empty()
                 {
                     let mut delta = Delta::default();
-                    delta.modules.insert(name.clone(), ir.clone());
+                    delta
+                        .modules
+                        .insert(name.clone(), crate::analysis::graph_input(ir));
                     delta
                         .sources
                         .insert(ir.source_file.clone(), text.to_owned());
@@ -2255,34 +2278,49 @@ impl VeriCoreServer {
     }
 
     fn refresh_evaluated_findings(&mut self) {
-        let mut all_findings: Vec<RuleFinding> = Vec::new();
-        for list in self.module_findings.values() {
-            all_findings.extend(list.iter().cloned());
-        }
-        all_findings.extend(self.l3_findings.iter().cloned());
-
+        // Order borrowed records, not full findings with quick fixes and
+        // hierarchy strings. Avoid rebuilding unchanged diagnostic pages.
+        let mut ordered: Vec<_> = self
+            .module_findings
+            .values()
+            .flatten()
+            .chain(&self.l3_findings)
+            .collect();
+        let mut extra = Vec::new();
         if let Some(db) = &self.db {
-            all_findings.extend(
+            extra.extend(
                 db.skipped_sources()
                     .iter()
                     .filter_map(|d| self.policy.frontend_finding(RuleFinding::skipped_source(d))),
             );
-            RuleEngine::new(self.policy.clone()).append_frontend_errors(
-                &mut all_findings,
+            let missing = RuleEngine::new(self.policy.clone()).missing_frontend_errors(
+                ordered.iter().copied().chain(extra.iter()),
                 db.raw_diagnostics(),
                 db.skipped_sources(),
                 db.constraints(),
             );
+            extra.extend(missing);
+            ordered.extend(&extra);
         }
-
-        all_findings.sort_by(|a, b| {
-            a.span
-                .file
-                .cmp(&b.span.file)
-                .then_with(|| a.span.start_line.cmp(&b.span.start_line))
-                .then_with(|| a.span.start_col.cmp(&b.span.start_col))
-                .then_with(|| a.rule_id.cmp(&b.rule_id))
-        });
+        ordered.sort_by(|a, b| finding_order(a, b));
+        let effective_waivers = self.effective_waivers_with_vcilm();
+        if self.pending_workspace_edit == EditTier::Tier1BodyOnly
+            && effective_waivers.waivers.is_empty()
+            && self.last_audit.usages.is_empty()
+            && self.last_audit.stale_waivers.is_empty()
+            && ordered
+                .iter()
+                .copied()
+                .eq(self.evaluated_findings.iter().map(|e| &e.finding))
+            && !ordered
+                .iter()
+                .any(|f| vericore_rca::is_root_cause_rule(&f.rule_id))
+        {
+            self.findings_dirty = false;
+            self.pending_workspace_edit = EditTier::NoOp;
+            return;
+        }
+        let all_findings: Vec<_> = ordered.into_iter().cloned().collect();
 
         if vericore_rca::needs_topology(&all_findings) {
             self.materialize_topology();
@@ -2290,7 +2328,6 @@ impl VeriCoreServer {
         (self.clusters, self.finding_clusters) =
             cluster_findings(&self.design_graph, &all_findings);
 
-        let effective_waivers = self.effective_waivers_with_vcilm();
         let (evals, audit) = self.waiver_cache.evaluate_sorted(
             &effective_waivers,
             all_findings,
@@ -2594,6 +2631,10 @@ impl VeriCoreServer {
         let Some(info) = hover_at(&self.index, &path, &text, line, col) else {
             return Ok(Value::Null);
         };
+        Ok(Self::hover_value(info))
+    }
+
+    fn hover_value(info: vericore_lsp::HoverInfo) -> Value {
         let mut out = json!({
             "contents": {
                 "kind": "markdown",
@@ -2603,7 +2644,7 @@ impl VeriCoreServer {
         if let Some(sp) = info.span {
             out["range"] = span_to_lsp_range(&sp);
         }
-        Ok(out)
+        out
     }
 
     fn on_completion(&self, params: &Value) -> Result<Value, (i32, String)> {
@@ -3240,6 +3281,15 @@ fn workspace_edit_to_lsp(edit: &vericore_lsp::WorkspaceEdit) -> Value {
     json!({ "changes": changes })
 }
 
+fn finding_order(a: &RuleFinding, b: &RuleFinding) -> std::cmp::Ordering {
+    a.span
+        .file
+        .cmp(&b.span.file)
+        .then_with(|| a.span.start_line.cmp(&b.span.start_line))
+        .then_with(|| a.span.start_col.cmp(&b.span.start_col))
+        .then_with(|| a.rule_id.cmp(&b.rule_id))
+}
+
 fn relocate_finding(f: &mut RuleFinding, shift: vericore_ir::span::LineShift<'_>) {
     shift.apply(&mut f.span);
     if let Some(fix) = &mut f.quick_fix {
@@ -3355,6 +3405,66 @@ pub(super) fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_leaf_undo_redo_and_new_edits_match_cold_indexes_and_graphs() {
+        let dir = std::env::temp_dir().join(format!("vericore_leaf_undo_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unit.sv");
+        let uri = path_to_uri(&path);
+        let src = format!(
+            "module unit(input logic a,b,output logic y);\nwire x = a & b;\nassign y = x;\n// {}\nendmodule\n",
+            "-".repeat(64 * 1024)
+        );
+        fs::write(&path, &src).unwrap();
+        let cfg = ServerConfig {
+            root_dir: Some(dir.clone()),
+            source_files: vec![path.clone()],
+            cache_dir: Some(dir.join("live")),
+            ..Default::default()
+        };
+        let mut live = VeriCoreServer::new(cfg.clone());
+        live.build_stream_index().unwrap();
+        let cancel = AtomicBool::new(false);
+        let cycle = src.replace("a & b", "y ^ b");
+        let pasted = src.replace("wire x = a & b;", "wire z = b;\nwire x = a | z;");
+        let new_edit = src.replace("a & b", "b");
+        for (i, text) in [&cycle, &pasted, &cycle, &pasted, &cycle, &new_edit, &src]
+            .into_iter()
+            .enumerate()
+        {
+            fs::write(&path, text).unwrap();
+            let change = json!({"method":"textDocument/didChange","params":{
+                "textDocument":{"uri":uri,"version":i+1},"contentChanges":[{"text":text}]
+            }});
+            live.stream_event(1, Some(change), &cancel);
+            let mut cold = VeriCoreServer::new(ServerConfig {
+                cache_dir: Some(dir.join(format!("cold{i}"))),
+                ..cfg.clone()
+            });
+            cold.build_index().unwrap();
+            for query in [
+                json!({"id":1,"method":"vericore/analysis/getDiagnostics","params":{}}),
+                json!({"id":2,"method":"vericore/analysis/getConeOfInfluence","params":{"hier_path":"unit.x"}}),
+                json!({"id":3,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":uri}}}),
+            ] {
+                let (messages, _, _) = live.stream_event(1, Some(query.clone()), &cancel);
+                let reply = messages.iter().find(|m| m["id"] == query["id"]).unwrap();
+                assert!(reply.get("error").is_none(), "{reply}");
+                let mut expected = cold.handle_message(query).0.remove(0);
+                // Revision numbers are local to each server instance.
+                if expected["result"].get("revision").is_some() {
+                    assert_eq!(expected["result"]["revision"], cold.revision);
+                    expected["result"]["revision"] = json!(live.revision);
+                }
+                assert_eq!(reply, &expected, "edit {i}");
+            }
+            assert_eq!(live.index.irs, cold.index.irs, "edit {i}");
+            assert_eq!(live.index.file_refs, cold.index.file_refs, "edit {i}");
+            assert_eq!(live.index.symbols, cold.index.symbols, "edit {i}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn pending_large_module_rename_uses_current_buffer_positions() {

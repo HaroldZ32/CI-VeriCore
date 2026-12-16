@@ -201,6 +201,7 @@ pub struct VeriCoreDb {
     main_session_files: HashSet<PathBuf>,
     unsaved_files: HashSet<PathBuf>,
     file_contents: BTreeMap<PathBuf, String>,
+    previous_unit: Option<(String, PreparedEdit)>,
     dag: ModuleDag,
     topo_rank: HashMap<String, usize>,
     file_records: BTreeMap<PathBuf, FileRecord>,
@@ -209,6 +210,7 @@ pub struct VeriCoreDb {
     skipped_sources: Vec<Diagnostic>,
     path_aliases: HashMap<PathBuf, PathBuf>,
     package_to_file: BTreeMap<String, PathBuf>,
+    package_users: BTreeMap<String, BTreeSet<String>>,
     module_stubs: BTreeMap<String, StoredStub>,
     ilms: BTreeMap<String, LintIlm>,
     irs: BTreeMap<String, ModuleIr>,
@@ -263,6 +265,7 @@ impl VeriCoreDb {
             main_session_files: HashSet::new(),
             unsaved_files: HashSet::new(),
             file_contents: BTreeMap::new(),
+            previous_unit: None,
             dag: ModuleDag::default(),
             topo_rank: HashMap::new(),
             file_records: BTreeMap::new(),
@@ -271,6 +274,7 @@ impl VeriCoreDb {
             skipped_sources: Vec::new(),
             path_aliases: HashMap::new(),
             package_to_file: BTreeMap::new(),
+            package_users: BTreeMap::new(),
             module_stubs: BTreeMap::new(),
             ilms: BTreeMap::new(),
             irs: BTreeMap::new(),
@@ -1170,8 +1174,55 @@ impl VeriCoreDb {
         if persist {
             self.unsaved_files.remove(&canonical);
         }
-        self.file_contents
-            .insert(canonical.clone(), new_content.to_string());
+        let previous_text = self
+            .file_contents
+            .insert(canonical.clone(), new_content.to_owned());
+        // Keep one displaced editor unit for undo. Move its IR, never clone
+        // it. Sessions are tied to this DB configuration. External packages,
+        // includes, stubs and partial ancestor results must not enter the cache.
+        self.previous_unit = None;
+        let mut undo = None;
+        if detached
+            && !dependencies_changed
+            && staged.len() == new_declared_modules.len()
+            && let Some(text) = previous_text
+            && (64 * 1024..=2 * 1024 * 1024).contains(&text.len())
+            && new_summary.declared_packages.is_empty()
+            && new_summary.referenced_packages.is_empty()
+            && new_summary.includes.is_empty()
+            && new_summary
+                .instantiated_modules
+                .iter()
+                .all(|child| staged.contains_key(child))
+            && let Some(old) = self.file_records.get(&canonical)
+        {
+            let mut rows = 0;
+            if new_declared_modules.iter().all(|name| {
+                self.dag.module_to_file.get(name) == Some(&canonical)
+                    && staged.contains_key(name)
+                    && self.irs.get(name).is_some_and(|ir| {
+                        rows += ir.symbols.len()
+                            + ir.references.len()
+                            + ir.loads.len()
+                            + ir.drivers.len()
+                            + ir.instances.len();
+                        rows <= 250_000
+                            && ir
+                                .instances
+                                .iter()
+                                .all(|c| staged.contains_key(&c.module_name))
+                    })
+            }) {
+                undo = Some((
+                    text,
+                    PreparedEdit {
+                        baseline: new_summary.content_hash,
+                        summary: old.summary.clone(),
+                        modules: BTreeMap::new(),
+                    },
+                ));
+            }
+        }
 
         // Capture old parents of modules previously declared in this file before DAG reconciliation.
         let mut old_parents_of_removed: BTreeSet<String> = BTreeSet::new();
@@ -1325,11 +1376,15 @@ impl VeriCoreDb {
             }
             self.cached_diagnostics.remove(mod_name);
             self.ilms.insert(mod_name.clone(), new_ilm);
-            self.irs.insert(mod_name.clone(), ir);
+            let old = self.irs.insert(mod_name.clone(), ir);
+            if let (Some((_, edit)), Some(previous)) = (&mut undo, old) {
+                edit.modules.insert(mod_name.clone(), previous);
+            }
             reelaborated.push(mod_name.clone());
         }
 
         if !any_hash_changed {
+            self.previous_unit = undo;
             return Ok(EditReport {
                 tier: EditTier::Tier1BodyOnly,
                 dirty_cone_modules: reelaborated.clone(),
@@ -1837,6 +1892,7 @@ impl VeriCoreDb {
         let mut dag = ModuleDag::default();
         let mut pkg_to_file = BTreeMap::new();
         self.consumers.clear();
+        self.package_users.clear();
 
         for (file_path, rec) in &self.file_records {
             for header in &rec.summary.includes {
@@ -1847,6 +1903,12 @@ impl VeriCoreDb {
             }
             for pkg in &rec.summary.declared_packages {
                 pkg_to_file.insert(pkg.clone(), file_path.clone());
+                for dependency in &rec.summary.referenced_packages {
+                    self.package_users
+                        .entry(dependency.clone())
+                        .or_default()
+                        .insert(pkg.clone());
+                }
             }
 
             if !rec.summary.declared_modules.is_empty() {
@@ -1944,13 +2006,9 @@ impl VeriCoreDb {
         let mut affected_pkgs: BTreeSet<String> = seed_packages.clone();
         let mut queue: Vec<String> = seed_packages.iter().cloned().collect();
         while let Some(pkg) = queue.pop() {
-            for rec in self.file_records.values() {
-                if rec.summary.referenced_packages.contains(&pkg) {
-                    for decl_pkg in &rec.summary.declared_packages {
-                        if affected_pkgs.insert(decl_pkg.clone()) {
-                            queue.push(decl_pkg.clone());
-                        }
-                    }
+            for dependent in self.package_users.get(&pkg).into_iter().flatten() {
+                if affected_pkgs.insert(dependent.clone()) {
+                    queue.push(dependent.clone());
                 }
             }
         }
@@ -2672,6 +2730,80 @@ mod tests {
         assert_eq!(width(&db), 1);
         assert!(db.included_header(&header).is_none());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preview_recognizes_only_declarations_inside_the_unchanged_prefix() {
+        let root = temp_workspace("omitted_nets");
+        let path = root.join("top.sv");
+        let source = format!(
+            "module top(input wire a, output wire y);\nwire carried = a;\nwire stranded_suffix = a;\n{}\nwire x = a;\nassign y = x;\nwire later = a;\nendmodule\n",
+            " ".repeat(64 * 1024)
+        );
+        fs::write(&path, &source).unwrap();
+        let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+            root_dir: root.clone(),
+            cache_dir: root.join("cache"),
+            source_files: vec![path.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        db.ensure_ir("top").unwrap();
+        let preview = |name: &str| {
+            db.preview_window(
+                &path,
+                &source.replace("wire x = a;", &format!("wire x = {name};")),
+            )
+        };
+        let (window, errors) = preview("carried").unwrap();
+        assert!(!window.contains("wire carried"));
+        assert!(errors.is_empty());
+        // An unrelated substring or a declaration after the window is
+        // insufficient evidence. Both wait for full resolution.
+        assert!(preview("stranded").is_none());
+        assert!(preview("later").is_none());
+        let (_, errors) = preview("missing_net").unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code == "UndeclaredIdentifier" && d.span.start_line == 5)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transitive_imports_follow_package_dependency_changes() {
+        let root = temp_workspace("pkg_users");
+        let base = root.join("base.sv");
+        let mid = root.join("mid.sv");
+        let design = root.join("consumer.sv");
+        fs::write(&base, "package base; parameter W=4; endpackage").unwrap();
+        fs::write(&mid, "package mid; parameter W=base::W; endpackage").unwrap();
+        fs::write(
+            &design,
+            "module consumer(input logic [mid::W-1:0] a); endmodule",
+        )
+        .unwrap();
+        let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+            root_dir: root.clone(),
+            cache_dir: root.join("cache"),
+            source_files: vec![base.clone(), mid.clone(), design],
+            ..Default::default()
+        })
+        .unwrap();
+        let edit = db
+            .apply_buffer_edit(&base, "package base; parameter W=8; endpackage")
+            .unwrap();
+        assert_eq!(edit.reelaborated_modules, ["consumer"]);
+        assert_eq!(db.get_ilm("consumer").unwrap().ports[0].width, 8);
+        db.apply_buffer_edit(&mid, "package mid; parameter W=5; endpackage")
+            .unwrap();
+        let edit = db
+            .apply_buffer_edit(&base, "package base; parameter W=9; endpackage")
+            .unwrap();
+        assert!(edit.reelaborated_modules.is_empty());
+        assert_eq!(db.get_ilm("consumer").unwrap().ports[0].width, 5);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

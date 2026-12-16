@@ -187,6 +187,19 @@ impl RuleEngine {
         skipped: &[Diagnostic],
         constraints: Option<&vericore_sgdc::ConstraintSet>,
     ) {
+        let missing =
+            self.missing_frontend_errors(findings.iter(), diagnostics, skipped, constraints);
+        findings.extend(missing);
+    }
+
+    /// Collect only diagnostics that have no corresponding lint finding.
+    pub fn missing_frontend_errors<'a, 'b>(
+        &self,
+        findings: impl Iterator<Item = &'b RuleFinding>,
+        diagnostics: impl Iterator<Item = &'a Diagnostic>,
+        skipped: &[Diagnostic],
+        constraints: Option<&vericore_sgdc::ConstraintSet>,
+    ) -> Vec<RuleFinding> {
         let mut errors = BTreeMap::new();
         for d in diagnostics.filter(|d| d.severity == DiagSeverity::Error) {
             if d.code == "UnknownModule" {
@@ -216,9 +229,9 @@ impl RuleEngine {
                 .or_insert(d);
         }
         if errors.is_empty() {
-            return;
+            return Vec::new();
         }
-        for f in findings.iter() {
+        for f in findings {
             errors.remove(&(
                 &f.span.file,
                 f.span.start_line,
@@ -226,11 +239,10 @@ impl RuleEngine {
                 &f.message,
             ));
         }
-        let missing: Vec<_> = errors
+        errors
             .into_values()
             .filter_map(|d| self.policy.frontend_finding(RuleFinding::syntax_error(d)))
-            .collect();
-        findings.extend(missing);
+            .collect()
     }
 
     /// Evaluates all enabled L3 structural rules against a built [`DesignGraph`].

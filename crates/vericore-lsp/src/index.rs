@@ -10,6 +10,55 @@ use vericore_ir::{
     SymbolKind, SymbolRef,
 };
 
+// Slang can report workspace-relative spans for an absolute source path.
+// Accept that spelling only after checking the same canonical key used to
+// index the file. Resolve once per module, never once per reference. Spans
+// in included files or from line directives must use the full update path.
+fn module_local_spans(ir: &ModuleIr, old: &ModuleIr) -> bool {
+    let alias = &ir.span.file;
+    if alias != &ir.source_file
+        && normalize_file_key(Path::new(alias)) != normalize_file_key(Path::new(&ir.source_file))
+    {
+        return false;
+    }
+    let local = |span: &SourceSpan| span.file == *alias || span.file == ir.source_file;
+    ir.symbols.iter().all(|s| local(&s.span))
+        && ir
+            .references
+            .iter()
+            .chain(&old.references)
+            .all(|r| local(&r.span))
+}
+
+fn owns_file_refs(
+    modules: Option<&Vec<String>>,
+    sites: Option<&Vec<(String, SymbolRef)>>,
+    old: &ModuleIr,
+) -> bool {
+    modules.is_some_and(|names| names.len() == 1 && names[0] == old.module_name)
+        && sites.is_some_and(|refs| {
+            refs.len() == old.references.len()
+                && refs.iter().all(|(owner, _)| owner == &old.module_name)
+        })
+}
+
+// An expression can gain or lose operands near the top of a large module.
+// Compare the suffix aligned from the end so its reads are not treated as
+// thousands of removals and insertions.
+fn changed_range<T: PartialEq>(
+    old: &[T],
+    new: &[T],
+) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let tail = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (prefix..old.len() - tail, prefix..new.len() - tail)
+}
+
 /// Enriched metadata for a single symbol inside a module.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedSymbol {
@@ -115,7 +164,7 @@ impl SymbolIndex {
 
         // Index per-module symbols, references, driver/load counts, and child instantiations.
         for (mod_name, ir) in &irs_snapshot {
-            index.index_single_module(mod_name, ir);
+            index.index_single_module(mod_name, ir, true);
         }
         index.irs = irs_snapshot;
 
@@ -172,26 +221,39 @@ impl SymbolIndex {
                     && ir.symbols == old.symbols
                     && ir.nets == old.nets
                     && ir.ilm == old.ilm
-                    && ir.drivers == old.drivers
+                    && ir.drivers.len() == old.drivers.len()
+                    && ir
+                        .drivers
+                        .iter()
+                        .zip(&old.drivers)
+                        .all(|(a, b)| a.target_net == b.target_net)
                     && ir.span == old.span
                     && ir.source_file == old.source_file
-                    && ir.symbols.iter().all(|s| s.span.file == ir.source_file)
-                    && ir.references.len() == old.references.len()
-                    && ir
-                        .references
-                        .iter()
-                        .chain(&old.references)
-                        .all(|r| r.span.file == ir.source_file)
+                    && (ir.references.len() == old.references.len()
+                        || (ir.source_file == edited_key
+                            && owns_file_refs(
+                                self.file_modules.get(&edited_key),
+                                self.file_refs.get(&edited_key),
+                                old,
+                            )))
+                    && module_local_spans(ir, old)
                 {
-                    // A pure rewire changes read counts and reference sites.
-                    // Keep symbol definitions, declaration indices and drivers.
-                    let file = normalize_file_key(Path::new(&ir.source_file));
-                    let mut changes = HashMap::<&str, isize>::new();
-                    for l in &old.loads {
-                        *changes.entry(&l.source_net).or_default() -= 1;
+                    // Changing an RHS can move the driver span. Driver counts
+                    // are keyed only by target, so retain the declaration index
+                    // while refreshing the complete driver records.
+                    for (site, new) in old.drivers.iter_mut().zip(&ir.drivers) {
+                        if site != new {
+                            site.clone_from(new);
+                        }
                     }
-                    for l in &ir.loads {
-                        *changes.entry(&l.source_net).or_default() += 1;
+                    let file = normalize_file_key(Path::new(&ir.source_file));
+                    let (removed, added) = changed_range(&old.loads, &ir.loads);
+                    let mut changes = HashMap::<&str, isize>::new();
+                    for prior in &old.loads[removed.clone()] {
+                        *changes.entry(&prior.source_net).or_default() -= 1;
+                    }
+                    for next in &ir.loads[added.clone()] {
+                        *changes.entry(&next.source_net).or_default() += 1;
                     }
                     changes.retain(|_, delta| *delta != 0);
                     for (name, delta) in &changes {
@@ -209,20 +271,40 @@ impl SymbolIndex {
                             }
                         }
                     }
+                    old.loads.splice(removed, ir.loads[added].iter().cloned());
+                    let (removed, added) = changed_range(&old.references, &ir.references);
+                    let updated = &ir.references[added];
                     if let Some(refs) = self.file_refs.get_mut(&file) {
-                        let sites = refs.iter_mut().filter(|(m, _)| m == mod_name);
-                        for ((_, site), new) in sites.zip(&ir.references) {
-                            if site != new {
+                        if removed.len() != updated.len() {
+                            // The size-changing case is restricted above to an
+                            // isolated module owning every reference in this file.
+                            refs.splice(
+                                removed.clone(),
+                                updated.iter().map(|r| (mod_name.clone(), r.clone())),
+                            );
+                        } else if !updated.is_empty() {
+                            let sites = refs
+                                .iter_mut()
+                                .filter(|(m, _)| m == mod_name)
+                                .skip(removed.start);
+                            for ((_, site), new) in sites.zip(updated) {
                                 site.clone_from(new);
                             }
                         }
                     }
-                    old.loads.clone_from(&ir.loads);
-                    old.references.clone_from(&ir.references);
+                    if ir.references.is_empty()
+                        && self.file_refs.get(&file).is_some_and(Vec::is_empty)
+                    {
+                        self.file_refs.remove(&file);
+                    }
+                    old.references.splice(removed, updated.iter().cloned());
                     old.param_hash = ir.param_hash;
                     continue;
                 }
             }
+            let reused_refs = db
+                .get_ir(mod_name)
+                .and_then(|ir| self.refresh_leaf_refs(&edited_key, mod_name, ir));
             self.remove_module_entries(mod_name);
             let _ = db.ensure_ir(mod_name)?;
 
@@ -238,13 +320,96 @@ impl SymbolIndex {
                     mods.push(mod_name.clone());
                 }
             }
-            if let Some(ir) = db.all_irs().get(mod_name).cloned() {
-                self.index_single_module(mod_name, &ir);
-                self.irs.insert(mod_name.clone(), ir);
+            if let Some(ir) = db.get_ir(mod_name) {
+                self.index_single_module(mod_name, ir, reused_refs.is_none());
+                let indexed = if let Some(references) = reused_refs {
+                    ModuleIr {
+                        module_name: ir.module_name.clone(),
+                        param_hash: ir.param_hash,
+                        source_file: ir.source_file.clone(),
+                        span: ir.span.clone(),
+                        ilm: ir.ilm.clone(),
+                        instances: Vec::new(),
+                        nets: ir.nets.clone(),
+                        drivers: ir.drivers.clone(),
+                        loads: ir.loads.clone(),
+                        symbols: ir.symbols.clone(),
+                        references,
+                        diagnostics: ir.diagnostics.clone(),
+                    }
+                } else {
+                    ir.clone()
+                };
+                self.irs.insert(mod_name.clone(), indexed);
             }
         }
 
         Ok(())
+    }
+
+    // Only an isolated leaf owns its entire file reference list. Keep the
+    // unchanged prefix and rebase suffix coordinates from the accepted IR.
+    fn refresh_leaf_refs(
+        &mut self,
+        file: &str,
+        name: &str,
+        ir: &ModuleIr,
+    ) -> Option<Vec<SymbolRef>> {
+        let old = self.irs.get_mut(name)?;
+        let refs = self.file_refs.get_mut(file)?;
+        if !ir.instances.is_empty()
+            || !old.instances.is_empty()
+            || ir.source_file != file
+            || old.source_file != file
+            || !owns_file_refs(self.file_modules.get(file), Some(refs), old)
+            || !module_local_spans(ir, old)
+        {
+            return None;
+        }
+        let prefix = old
+            .references
+            .iter()
+            .zip(&ir.references)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let tail = old.references[prefix..]
+            .iter()
+            .rev()
+            .zip(ir.references[prefix..].iter().rev())
+            .take_while(|(a, b)| {
+                a.context == b.context
+                    && a.span.file == b.span.file
+                    && a.target_name == b.target_name
+                    && a.target_symbol_id == b.target_symbol_id
+            })
+            .count();
+        let new_tail = ir.references.len() - tail;
+        refs.splice(
+            prefix..refs.len() - tail,
+            ir.references[prefix..new_tail]
+                .iter()
+                .map(|r| (name.to_owned(), r.clone())),
+        );
+        // Detaching the old references also prevents remove_module_entries
+        // from clearing the updated file list.
+        let mut owned = std::mem::take(&mut old.references);
+        owned.splice(
+            prefix..owned.len() - tail,
+            ir.references[prefix..new_tail].iter().cloned(),
+        );
+        for i in new_tail..ir.references.len() {
+            let r = &ir.references[i].span;
+            for span in [&mut refs[i].1.span, &mut owned[i].span] {
+                span.start_line = r.start_line;
+                span.end_line = r.end_line;
+                span.start_col = r.start_col;
+                span.end_col = r.end_col;
+            }
+        }
+        if refs.is_empty() {
+            self.file_refs.remove(file);
+        }
+        Some(owned)
     }
 
     /// Publish a module for navigation while the owner checks its parents.
@@ -252,7 +417,7 @@ impl SymbolIndex {
         let name = &ir.module_name;
         self.remove_module_entries(name);
         self.ilms.insert(name.clone(), ir.ilm.clone());
-        self.index_single_module(name, ir);
+        self.index_single_module(name, ir, true);
         self.irs.insert(name.clone(), ir.clone());
     }
 
@@ -327,18 +492,23 @@ impl SymbolIndex {
             affected_sym_files.insert(&sym.span.file);
         }
         for file in affected_sym_files {
-            if let Some(list) = self
-                .file_symbols
-                .get_mut(&normalize_file_key(Path::new(file)))
-            {
+            let key = normalize_file_key(Path::new(file));
+            if let Some(list) = self.file_symbols.get_mut(&key) {
                 list.retain(|s| s.module_name != mod_name);
+                if list.is_empty() {
+                    self.file_symbols.remove(&key);
+                }
             }
         }
         let affected_ref_files: HashSet<_> =
             old_ir.references.iter().map(|r| &r.span.file).collect();
         for file in affected_ref_files {
-            if let Some(list) = self.file_refs.get_mut(&normalize_file_key(Path::new(file))) {
+            let key = normalize_file_key(Path::new(file));
+            if let Some(list) = self.file_refs.get_mut(&key) {
                 list.retain(|(m, _)| m != mod_name);
+                if list.is_empty() {
+                    self.file_refs.remove(&key);
+                }
             }
         }
 
@@ -357,7 +527,7 @@ impl SymbolIndex {
         }
     }
 
-    fn index_single_module(&mut self, mod_name: &str, ir: &ModuleIr) {
+    fn index_single_module(&mut self, mod_name: &str, ir: &ModuleIr, index_refs: bool) {
         self.module_spans
             .insert(mod_name.to_string(), ir.span.clone());
         let file_key = normalize_file_key(Path::new(&ir.source_file));
@@ -372,7 +542,7 @@ impl SymbolIndex {
 
         let port_map: BTreeMap<&str, _> =
             ir.ilm.ports.iter().map(|p| (p.name.as_str(), p)).collect();
-        let net_map: BTreeMap<&str, _> = ir.nets.iter().map(|n| (n.name.as_str(), n)).collect();
+        let net_map: HashMap<&str, _> = ir.nets.iter().map(|n| (n.name.as_str(), n)).collect();
         let clk_map: BTreeMap<&str, ClkRstRole> = ir
             .ilm
             .clock_reset_roles
@@ -424,15 +594,17 @@ impl SymbolIndex {
                 .push(indexed);
         }
 
-        for r in &ir.references {
-            let ref_file_key = paths
-                .entry(&r.span.file)
-                .or_insert_with(|| normalize_file_key(Path::new(&r.span.file)))
-                .clone();
-            self.file_refs
-                .entry(ref_file_key)
-                .or_default()
-                .push((mod_name.to_string(), r.clone()));
+        if index_refs {
+            for r in &ir.references {
+                let ref_file_key = paths
+                    .entry(&r.span.file)
+                    .or_insert_with(|| normalize_file_key(Path::new(&r.span.file)))
+                    .clone();
+                self.file_refs
+                    .entry(ref_file_key)
+                    .or_default()
+                    .push((mod_name.to_string(), r.clone()));
+            }
         }
 
         for inst in &ir.instances {

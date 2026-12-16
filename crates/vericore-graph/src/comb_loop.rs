@@ -4,7 +4,7 @@
 use crate::model::{CombLoopIssue, EdgeKind, GraphBuildOptions, GraphEdge, LogicDepthIssue};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use vericore_ir::{BitLoadEdge, LintIlm, ModuleIr, PortDirection, SourceSpan};
+use vericore_ir::{BitDriverEdge, BitLoadEdge, LintIlm, ModuleIr, PortDirection, SourceSpan};
 use vericore_sgdc::ConstraintSet;
 
 /// Instance node expanded during bounded hierarchical traversal.
@@ -27,7 +27,7 @@ const INOUT_BIND_EDGE: u8 = 0x80;
 /// Compact integer-indexed weighted bit-level directed graph (`u32` vertex IDs, zero per-edge `String` clones).
 /// Edge weights (low 7 bits) distinguish combinational logic (`1`) from pure hierarchy port crossings (`0`).
 struct BitGraph {
-    sig_ids: HashMap<(String, String), u32>,
+    sig_ids: HashMap<String, HashMap<String, u32>>,
     sigs: Vec<(String, String)>,
     bit_ids: HashMap<(u32, u32), u32>,
     bits: Vec<(u32, u32)>,
@@ -63,7 +63,7 @@ pub(super) fn comb_assign_logic_weight(
     let hi = hi.min(src_lines.len() - 1);
 
     // Join the assignment lines stripping line comments (`//` or `--`) and preprocessor directives.
-    let mut joined = String::new();
+    let mut joined = std::borrow::Cow::Borrowed("");
     for &raw in &src_lines[lo..=hi] {
         let code = if is_vhdl {
             raw.split("--").next().unwrap_or(raw).trim()
@@ -73,10 +73,13 @@ pub(super) fn comb_assign_logic_weight(
         if code.is_empty() || (!is_vhdl && code.starts_with('`')) {
             continue;
         }
-        if !joined.is_empty() {
-            joined.push(' ');
+        if joined.is_empty() {
+            joined = std::borrow::Cow::Borrowed(code);
+        } else {
+            let buffer = joined.to_mut();
+            buffer.push(' ');
+            buffer.push_str(code);
         }
-        joined.push_str(code);
         if code.contains(';') {
             break;
         }
@@ -192,13 +195,19 @@ impl BitGraph {
     }
 
     fn intern_sig(&mut self, hier: &str, net: &str) -> u32 {
-        let key = (hier.to_string(), net.to_string());
-        if let Some(&id) = self.sig_ids.get(&key) {
+        // Look up borrowed names on hits. Most loads reference a signal
+        // already interned for another assignment in this instance.
+        let names = if let Some(names) = self.sig_ids.get_mut(hier) {
+            names
+        } else {
+            self.sig_ids.entry(hier.to_owned()).or_default()
+        };
+        if let Some(&id) = names.get(net) {
             return id;
         }
         let id = self.sigs.len() as u32;
-        self.sigs.push(key.clone());
-        self.sig_ids.insert(key, id);
+        self.sigs.push((hier.to_owned(), net.to_owned()));
+        names.insert(net.to_owned(), id);
         id
     }
 
@@ -216,19 +225,6 @@ impl BitGraph {
 
     fn add_edge(&mut self, u: u32, v: u32, weight: u8) {
         self.adj[u as usize].push((v, weight));
-    }
-
-    fn finalize(&mut self) {
-        for nbrs in &mut self.adj {
-            // Sort by target ascending, non-inout before inout, and logic weight descending so
-            // dedup always preserves real directed edges and the highest logic weight.
-            nbrs.sort_unstable_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| (a.1 & INOUT_BIND_EDGE).cmp(&(b.1 & INOUT_BIND_EDGE)))
-                    .then_with(|| (b.1 & !INOUT_BIND_EDGE).cmp(&(a.1 & !INOUT_BIND_EDGE)))
-            });
-            nbrs.dedup_by_key(|edge| edge.0);
-        }
     }
 
     fn len(&self) -> usize {
@@ -265,6 +261,7 @@ pub(crate) fn analyze_comb_loops_and_depth(
         sources,
         opts,
         word_edges,
+        None,
         node_spans,
         &mut graph,
     );
@@ -272,8 +269,10 @@ pub(crate) fn analyze_comb_loops_and_depth(
         .iter()
         .map(|inst| (inst.hier.clone(), clean_module_name(&inst.module_name)))
         .collect();
+    let adj = std::mem::take(&mut graph.adj);
+    let nodes = (0..graph.len()).map(|v| graph.node_sig(v as u32)).collect();
     solve(
-        graph,
+        RegionGraph { nodes, adj },
         &hier_to_module,
         &|key| node_spans.get(key).cloned(),
         opts.max_logic_depth,
@@ -281,14 +280,15 @@ pub(crate) fn analyze_comb_loops_and_depth(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_instances(
+fn add_instances<'a>(
     instances: &[InstNode],
-    irs: &BTreeMap<String, ModuleIr>,
+    irs: &'a BTreeMap<String, ModuleIr>,
     ilms: &BTreeMap<String, LintIlm>,
     constraints: Option<&ConstraintSet>,
     sources: &mut vericore_ir::span::SourceLines<'_>,
     opts: &GraphBuildOptions,
     word_edges: &mut Vec<GraphEdge>,
+    mut assignments: Option<&mut Vec<Assignment<'a>>>,
     node_spans: &mut BTreeMap<(String, String), SourceSpan>,
     graph: &mut BitGraph,
 ) {
@@ -366,9 +366,12 @@ fn add_instances(
 
         // Intra-module assignments (combinational for loops/depth, sequential recorded in word_edges for RCA).
         for drv in &ir.drivers {
-            node_spans
-                .entry((inst.hier.clone(), drv.target_net.clone()))
-                .or_insert_with(|| drv.span.clone());
+            // Port and net declarations already supplied the preferred anchor.
+            if !width_map.contains_key(drv.target_net.as_str()) {
+                node_spans
+                    .entry((inst.hier.clone(), drv.target_net.clone()))
+                    .or_insert_with(|| drv.span.clone());
+            }
 
             // Case analysis: if target itself is pinned to a constant, sever incoming comb edges.
             if !drv.is_sequential
@@ -406,6 +409,7 @@ fn add_instances(
                 None
             };
 
+            let mut weight = None;
             for load in stmt_loads {
                 if pruned_idents.contains(&load.source_net) {
                     continue;
@@ -414,24 +418,12 @@ fn add_instances(
                     continue;
                 }
 
-                let edge_kind = if drv.is_sequential {
-                    EdgeKind::SeqAssign
+                let assignment = Assignment { drv, load };
+                if let Some(batch) = &mut assignments {
+                    batch.push(assignment);
                 } else {
-                    EdgeKind::CombAssign
-                };
-                word_edges.push(GraphEdge {
-                    from_hier: inst.hier.clone(),
-                    from_net: load.source_net.clone(),
-                    from_msb: load.msb,
-                    from_lsb: load.lsb,
-                    to_hier: inst.hier.clone(),
-                    to_net: drv.target_net.clone(),
-                    to_msb: drv.msb,
-                    to_lsb: drv.lsb,
-                    kind: edge_kind,
-                    span: drv.span.clone(),
-                    label: clean_hier.to_string(),
-                });
+                    word_edges.push(assignment.edge(&inst.hier));
+                }
 
                 if let Some(dst_sig_id) = dst_sig {
                     if load.source_net == drv.target_net
@@ -449,13 +441,15 @@ fn add_instances(
                         }
                     }
                     let src_sig_id = graph.intern_sig(&inst.hier, &load.source_net);
-                    let weight = comb_assign_logic_weight(
-                        is_procedural,
-                        is_vhdl,
-                        src_lines,
-                        drv.span.start_line,
-                        drv.span.end_line,
-                    );
+                    let weight = *weight.get_or_insert_with(|| {
+                        comb_assign_logic_weight(
+                            is_procedural,
+                            is_vhdl,
+                            src_lines,
+                            drv.span.start_line,
+                            drv.span.end_line,
+                        )
+                    });
                     add_bit_edges(
                         graph,
                         src_sig_id,
@@ -641,7 +635,7 @@ fn add_instances(
 }
 
 fn solve(
-    mut graph: BitGraph,
+    mut graph: RegionGraph<'_>,
     hier_to_module: &HashMap<String, String>,
     lookup: &impl Fn(&(String, String)) -> Option<SourceSpan>,
     budget: u32,
@@ -734,10 +728,10 @@ fn solve(
     (loop_issues, depth_issues)
 }
 
-fn loads_for_driver<'a>(
-    loads_by_consumer: &'a HashMap<&'a str, Vec<&'a BitLoadEdge>>,
+fn loads_for_driver<'a, 'b>(
+    loads_by_consumer: &'b HashMap<&'a str, Vec<&'a BitLoadEdge>>,
     drv: &vericore_ir::BitDriverEdge,
-) -> &'a [&'a BitLoadEdge] {
+) -> &'b [&'a BitLoadEdge] {
     let (lookup_hier, _) = strip_init_marker(drv.driver_hier.as_str());
     let all = loads_by_consumer
         .get(lookup_hier)
@@ -750,11 +744,11 @@ fn loads_for_driver<'a>(
     slice_loads_for_range(all, drv.span.start_line, drv.span.end_line)
 }
 
-fn slice_loads_for_range<'a>(
-    sorted_loads: &'a [&'a BitLoadEdge],
+fn slice_loads_for_range<'a, 'b>(
+    sorted_loads: &'b [&'a BitLoadEdge],
     start_line: u32,
     end_line: u32,
-) -> &'a [&'a BitLoadEdge] {
+) -> &'b [&'a BitLoadEdge] {
     let eff_end = end_line.max(start_line);
     let lo = sorted_loads.partition_point(|l| l.span.start_line < start_line);
     let hi = sorted_loads[lo..].partition_point(|l| l.span.start_line <= eff_end) + lo;
@@ -1022,7 +1016,7 @@ fn parse_simple_slice(expr: &str, sig: &str) -> Option<(u32, u32)> {
 }
 
 /// Iterative Tarjan's Strongly Connected Components algorithm over compact `u32` vertices.
-fn tarjan_scc(graph: &BitGraph) -> Vec<Vec<u32>> {
+fn tarjan_scc(graph: &RegionGraph<'_>) -> Vec<Vec<u32>> {
     let n = graph.len();
     let mut index_counter: usize = 0;
     let mut index: Vec<usize> = vec![usize::MAX; n];
@@ -1091,7 +1085,7 @@ fn tarjan_scc(graph: &BitGraph) -> Vec<Vec<u32>> {
 }
 
 fn compute_logic_depth(
-    graph: &BitGraph,
+    graph: &RegionGraph<'_>,
     is_loop_vid: &[bool],
     hier_to_module: &HashMap<String, String>,
     lookup: &impl Fn(&(String, String)) -> Option<SourceSpan>,
@@ -1194,8 +1188,99 @@ struct InstanceGraph {
     local: crate::GraphIssues,
 }
 
+// In a fragment all intra-module assignments precede the binding edges.
+// Compare borrowed IR records before allocating path strings for every edge.
+// Pages are immutable across published, pending and undo snapshots.
+const EDGE_PAGE: usize = 256;
+type EdgePage = Arc<[GraphEdge]>;
+
+struct Assignment<'a> {
+    drv: &'a BitDriverEdge,
+    load: &'a BitLoadEdge,
+}
+
+impl Assignment<'_> {
+    fn kind(&self) -> EdgeKind {
+        if self.drv.is_sequential {
+            EdgeKind::SeqAssign
+        } else {
+            EdgeKind::CombAssign
+        }
+    }
+
+    fn edge(&self, hier: &str) -> GraphEdge {
+        GraphEdge {
+            from_hier: hier.to_owned(),
+            from_net: self.load.source_net.clone(),
+            from_msb: self.load.msb,
+            from_lsb: self.load.lsb,
+            to_hier: hier.to_owned(),
+            to_net: self.drv.target_net.clone(),
+            to_msb: self.drv.msb,
+            to_lsb: self.drv.lsb,
+            kind: self.kind(),
+            span: self.drv.span.clone(),
+            label: strip_init_marker(&self.drv.driver_hier).0.to_owned(),
+        }
+    }
+
+    fn matches(&self, edge: &GraphEdge, hier: &str) -> bool {
+        edge.from_hier == hier
+            && edge.to_hier == hier
+            && edge.from_net == self.load.source_net
+            && edge.from_msb == self.load.msb
+            && edge.from_lsb == self.load.lsb
+            && edge.to_net == self.drv.target_net
+            && edge.to_msb == self.drv.msb
+            && edge.to_lsb == self.drv.lsb
+            && edge.kind == self.kind()
+            && edge.span == self.drv.span
+            && edge.label == strip_init_marker(&self.drv.driver_hier).0
+    }
+}
+
+fn assignment_pages(hier: &str, assignments: &[Assignment<'_>], old: &[EdgePage]) -> Vec<EdgePage> {
+    let matches = |page: &EdgePage, chunk: &[Assignment<'_>]| {
+        page.len() == chunk.len()
+            && chunk
+                .iter()
+                .zip(page.iter())
+                .all(|(a, e)| a.matches(e, hier))
+    };
+    // Adding an operand changes page alignment, but the remaining drivers
+    // usually keep their labels and spans. Match whole pages from the end.
+    // Don't accumulate tiny interior pages after repeated insertions.
+    let mut end = assignments.len();
+    let mut tail = old.len();
+    if end != old.iter().map(|p| p.len()).sum::<usize>() {
+        for page in old.iter().rev() {
+            if (page.len() < EDGE_PAGE / 2 && tail != old.len())
+                || page.len() > end
+                || !matches(page, &assignments[end - page.len()..])
+            {
+                break;
+            }
+            end -= page.len();
+            tail -= 1;
+        }
+    }
+    let mut pages = Vec::with_capacity(end.div_ceil(EDGE_PAGE) + old.len() - tail);
+    for (i, chunk) in assignments[..end].chunks(EDGE_PAGE).enumerate() {
+        if let Some(page) = old[..tail].get(i)
+            && matches(page, chunk)
+        {
+            pages.push(Arc::clone(page));
+        } else {
+            pages.push(chunk.iter().map(|a| a.edge(hier)).collect());
+        }
+    }
+    pages.extend_from_slice(&old[tail..]);
+    pages
+}
+
 #[derive(Clone)]
 struct FragmentTopology {
+    assignments: Vec<EdgePage>,
     edges: Vec<GraphEdge>,
     spans: BTreeMap<(String, String), SourceSpan>,
 }
@@ -1203,15 +1288,23 @@ struct FragmentTopology {
 /// Immutable word-level connectivity in hierarchy traversal order. Ordinary
 /// diagnostic pushes only consume bit-level results. Share unchanged fragments
 /// with the next generation until RCA or a topology query needs a flat graph.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DeferredTopology(Vec<Arc<FragmentTopology>>);
 
 impl DeferredTopology {
     pub fn materialize(self, graph: &mut crate::DesignGraph) {
-        graph
-            .edges
-            .reserve(self.0.iter().map(|part| part.edges.len()).sum());
+        graph.edges.reserve(
+            self.0
+                .iter()
+                .map(|part| {
+                    part.edges.len() + part.assignments.iter().map(|p| p.len()).sum::<usize>()
+                })
+                .sum(),
+        );
         for part in self.0 {
+            for page in &part.assignments {
+                graph.edges.extend_from_slice(page);
+            }
             graph.edges.extend_from_slice(&part.edges);
             for (key, span) in &part.spans {
                 graph
@@ -1267,20 +1360,62 @@ impl BitGraph {
         }
         by_root.into_values().collect()
     }
+}
 
-    fn append_part(&mut self, source: &Self, part: &Part, remap: &mut Vec<u32>) {
-        if remap.len() < source.bits.len() {
-            remap.resize(source.bits.len(), 0);
-        }
-        for &vertex in &part.vertices {
-            let (hier, net, bit) = source.node_sig(vertex as u32);
-            let sig = self.intern_sig(hier, net);
-            remap[vertex] = self.intern_bit(sig, bit);
-        }
-        for &vertex in &part.vertices {
-            for &(v, w) in &source.adj[vertex] {
-                self.add_edge(remap[vertex], remap[v as usize], w);
+// Solving a region only requires adjacency and the names of each bit. Borrow
+// names from the instance fragments instead of building a second interner.
+type Node<'a> = (&'a str, &'a str, u32);
+
+struct RegionGraph<'a> {
+    nodes: Vec<Node<'a>>,
+    adj: Vec<Vec<(u32, u8)>>,
+}
+
+impl<'a> RegionGraph<'a> {
+    fn merge(group: &[(&'a BitGraph, &Part)], remap: &mut Vec<u32>) -> Self {
+        let capacity = group.iter().map(|(_, p)| p.vertices.len()).sum();
+        let mut ids = HashMap::with_capacity(capacity);
+        let mut nodes = Vec::with_capacity(capacity);
+        let mut adj = Vec::with_capacity(capacity);
+        for &(source, part) in group {
+            if remap.len() < source.len() {
+                remap.resize(source.len(), 0);
             }
+            for &v in &part.vertices {
+                let node = source.node_sig(v as u32);
+                remap[v] = *ids.entry(node).or_insert_with(|| {
+                    let id = nodes.len() as u32;
+                    nodes.push(node);
+                    adj.push(Vec::with_capacity(source.adj[v].len()));
+                    id
+                });
+            }
+            for &v in &part.vertices {
+                adj[remap[v] as usize]
+                    .extend(source.adj[v].iter().map(|&(u, w)| (remap[u as usize], w)));
+            }
+        }
+        Self { nodes, adj }
+    }
+
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    fn node_sig(&self, vid: u32) -> Node<'a> {
+        self.nodes[vid as usize]
+    }
+
+    fn finalize(&mut self) {
+        for nbrs in &mut self.adj {
+            // Sort by target ascending, non-inout before inout, and logic weight descending so
+            // dedup always preserves real directed edges and the highest logic weight.
+            nbrs.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| (a.1 & INOUT_BIND_EDGE).cmp(&(b.1 & INOUT_BIND_EDGE)))
+                    .then_with(|| (b.1 & !INOUT_BIND_EDGE).cmp(&(a.1 & !INOUT_BIND_EDGE)))
+            });
+            nbrs.dedup_by_key(|edge| edge.0);
         }
     }
 }
@@ -1300,7 +1435,25 @@ impl IncrementalGraph {
     /// Move spans in unchanged fragments before replacing the edited module.
     pub fn relocate(&mut self, shift: vericore_ir::span::LineShift<'_>) {
         for fragment in self.instances.values_mut() {
-            let part = Arc::make_mut(&mut fragment.topology);
+            let part = &mut fragment.topology;
+            // Arc::make_mut would otherwise copy every untouched hierarchy
+            // fragment when the last published topology is still in use.
+            let affected = |page: &EdgePage| page.iter().any(|edge| shift.affects(&edge.span));
+            if !part.assignments.iter().any(affected)
+                && !part.edges.iter().any(|edge| shift.affects(&edge.span))
+                && !part.spans.values().any(|span| shift.affects(span))
+            {
+                crate::relocate_fragment(&mut [], &mut BTreeMap::new(), &mut fragment.local, shift);
+                continue;
+            }
+            let part = Arc::make_mut(part);
+            for page in &mut part.assignments {
+                if affected(page) {
+                    for edge in Arc::make_mut(page) {
+                        shift.apply(&mut edge.span);
+                    }
+                }
+            }
             crate::relocate_fragment(&mut part.edges, &mut part.spans, &mut fragment.local, shift);
         }
         for (loops, depths) in self.solved.values_mut() {
@@ -1386,6 +1539,7 @@ impl IncrementalGraph {
                 let mut bits = BitGraph::new();
                 let mut spans = BTreeMap::new();
                 let mut edges = vec![];
+                let mut assignments = Vec::with_capacity(ir.loads.len());
                 let one = std::slice::from_ref(inst);
                 add_instances(
                     one,
@@ -1395,9 +1549,21 @@ impl IncrementalGraph {
                     &mut lines,
                     opts,
                     &mut edges,
+                    Some(&mut assignments),
                     &mut spans,
                     &mut bits,
                 );
+                let assignments = assignment_pages(
+                    &inst.hier,
+                    &assignments,
+                    previous
+                        .as_ref()
+                        .map_or(&[], |old| &old.topology.assignments),
+                );
+                // These lookup tables are build scratch. Cached fragments are
+                // traversed exclusively by vertex ID.
+                bits.sig_ids = HashMap::new();
+                bits.bit_ids = HashMap::new();
                 let mut parts = bits.parts(&mut self.next);
                 if let Some(old) = previous.filter(|old| old.module == inst.module_name) {
                     // Even within a dirty instance, independent unchanged cones
@@ -1432,7 +1598,11 @@ impl IncrementalGraph {
                     module: inst.module_name.clone(),
                     bits,
                     parts,
-                    topology: Arc::new(FragmentTopology { edges, spans }),
+                    topology: Arc::new(FragmentTopology {
+                        assignments,
+                        edges,
+                        spans,
+                    }),
                     local,
                 }
             };
@@ -1530,10 +1700,7 @@ impl IncrementalGraph {
             }
             let key: Vec<_> = group.iter().map(|(_, p)| p.id).collect();
             let issues = self.solved.remove(&key).unwrap_or_else(|| {
-                let mut bits = BitGraph::new();
-                for (source, part) in group {
-                    bits.append_part(source, part, &mut remap);
-                }
+                let bits = RegionGraph::merge(&group, &mut remap);
                 solve(bits, &names, &lookup, opts.max_logic_depth)
             });
             result.issues.comb_loops.extend_from_slice(&issues.0);

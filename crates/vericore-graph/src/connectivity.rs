@@ -43,6 +43,19 @@ pub(crate) fn analyze_connectivity(
         let Some(ir) = irs.get(&inst.module_name) else {
             continue;
         };
+        // Without children there can be no boundary issue or library tie.
+        // Preserve the generic path for foreign driver naming and constraints.
+        if ir.instances.is_empty()
+            && constraints.is_none()
+            && ir.drivers.iter().all(|d| {
+                d.driver_hier
+                    .strip_prefix(&ir.module_name)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+            })
+        {
+            check_const_flops(inst, ir, &HashMap::new(), sources, issues);
+            continue;
+        }
         let clean_mod = clean_module_name(&inst.module_name);
 
         let mut input_ports: HashSet<&str> = HashSet::new();
@@ -403,19 +416,33 @@ fn check_const_flops(
         }
     }
 
-    let mut loads_by_consumer: HashMap<&str, Vec<&vericore_ir::BitLoadEdge>> = HashMap::new();
-    let mut loads_by_line: HashMap<u32, Vec<&vericore_ir::BitLoadEdge>> = HashMap::new();
-    for load in &ir.loads {
-        if load.consumer.contains('@') {
-            loads_by_consumer
-                .entry(load.consumer.as_str())
-                .or_default()
-                .push(load);
+    if seq_by_target.is_empty() {
+        return;
+    }
+    // Only sequential consumers participate in this check. Foreign/legacy
+    // drivers without an assignment id use the physical line as a fallback.
+    let mut loads_by_consumer = HashMap::new();
+    let mut loads_by_line = HashMap::new();
+    for drv in seq_by_target.values().flatten() {
+        let id = drv
+            .driver_hier
+            .strip_suffix("!init")
+            .unwrap_or(&drv.driver_hier);
+        if id.contains('@') {
+            loads_by_consumer.entry(id).or_insert_with(Vec::new);
+        } else {
+            loads_by_line
+                .entry(drv.span.start_line)
+                .or_insert_with(Vec::new);
         }
-        loads_by_line
-            .entry(load.span.start_line)
-            .or_default()
-            .push(load);
+    }
+    for load in &ir.loads {
+        if let Some(v) = loads_by_consumer.get_mut(load.consumer.as_str()) {
+            v.push(load);
+        }
+        if let Some(v) = loads_by_line.get_mut(&load.span.start_line) {
+            v.push(load);
+        }
     }
 
     for (target, drvs) in seq_by_target {

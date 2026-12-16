@@ -209,19 +209,46 @@ pub(crate) fn analyze_clock_reset_hygiene(
             }
         }
 
+        // Most assignments cannot affect a clock or reset. Retain all loads
+        // for clock/reset targets (gate detection), and only clock/reset reads
+        // elsewhere. Use the legacy line grouping for unnumbered drivers.
+        let mut targets = HashSet::new();
+        let mut target_lines = HashSet::new();
+        let mut needs_lines = false;
+        for d in &ir.drivers {
+            let id = d
+                .driver_hier
+                .strip_suffix("!init")
+                .unwrap_or(&d.driver_hier);
+            needs_lines |= !id.contains('@');
+            if nets_driving_clock_pins.contains(&d.target_net)
+                || nets_driving_async_rst_pins.contains(&d.target_net)
+            {
+                if id.contains('@') {
+                    targets.insert(id);
+                } else {
+                    target_lines.insert(d.span.start_line);
+                }
+            }
+        }
         let mut loads_by_consumer: HashMap<&str, Vec<&vericore_ir::BitLoadEdge>> = HashMap::new();
         let mut loads_by_line: HashMap<u32, Vec<&vericore_ir::BitLoadEdge>> = HashMap::new();
         for load in &ir.loads {
-            if load.consumer.contains('@') {
+            let role = clock_nets.contains(&load.source_net)
+                || async_rst_low_nets.contains(&load.source_net)
+                || async_rst_high_nets.contains(&load.source_net);
+            if (role || targets.contains(load.consumer.as_str())) && load.consumer.contains('@') {
                 loads_by_consumer
-                    .entry(load.consumer.as_str())
+                    .entry(&load.consumer)
                     .or_default()
                     .push(load);
             }
-            loads_by_line
-                .entry(load.span.start_line)
-                .or_default()
-                .push(load);
+            if needs_lines && (role || target_lines.contains(&load.span.start_line)) {
+                loads_by_line
+                    .entry(load.span.start_line)
+                    .or_default()
+                    .push(load);
+            }
         }
         let all_async_rst: HashSet<&str> = async_rst_low_nets
             .iter()

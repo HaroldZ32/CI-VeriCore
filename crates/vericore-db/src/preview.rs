@@ -377,6 +377,7 @@ impl VeriCoreDb {
         } else {
             *span = preview.end.clone();
         }
+        self.previous_unit = None;
         record.content_hash = hash;
         record.summary.content_hash = hash;
         self.file_contents.insert(path.to_owned(), text.to_owned());
@@ -470,6 +471,7 @@ impl VeriCoreDb {
         const WINDOW: usize = 32 * 1024;
         let mut source = String::new();
         let mut skipped = "";
+        let mut omitted_lines = 0..0;
         if end > WINDOW {
             let header_end = prefix.find(';')? + 1;
             let header_end = header_end + prefix[header_end..].find('\n')? + 1;
@@ -484,7 +486,10 @@ impl VeriCoreDb {
             }
             skipped = &prefix[header_end..start];
             source.push_str(&prefix[..header_end]);
+            let first = source.lines().count() as u32 + 1;
+            omitted_lines = first..first;
             for line in skipped.lines() {
+                omitted_lines.end += 1;
                 let code = line.trim();
                 if !code.is_empty()
                     && (!code.ends_with(';')
@@ -534,7 +539,7 @@ impl VeriCoreDb {
                 .ok()?;
             // Later declarations can resolve names. Do not report a missing
             // name when the omitted part could contain its definition.
-            let mut incomplete = false;
+            let mut unresolved = std::collections::BTreeSet::new();
             for d in ir
                 .diagnostics
                 .into_iter()
@@ -545,16 +550,56 @@ impl VeriCoreDb {
                 }
                 let ident = d.message.split('\'').nth(1)?;
                 if text[end..].contains(ident) || skipped.contains(ident) {
-                    incomplete = true;
+                    unresolved.insert(ident.to_owned());
                 } else {
                     errors.push(d);
                 }
             }
-            if incomplete && errors.is_empty() {
-                return None;
+            if !unresolved.is_empty() && errors.is_empty() {
+                // A truncated window omits earlier declarations. Only suppress
+                // its artificial missing-name errors when the accepted IR
+                // locates those nets in the byte-identical skipped prefix.
+                // Never rely on a name merely appearing in a use or comment.
+                if omitted_lines.is_empty() {
+                    return None;
+                }
+                let previous = self.irs.get(target)?;
+                for net in &previous.nets {
+                    if omitted_lines.contains(&net.span.start_line)
+                        && net.span.file == previous.span.file
+                    {
+                        unresolved.remove(&net.name);
+                        if unresolved.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                if !unresolved.is_empty() {
+                    return None;
+                }
             }
         }
         Some((source, errors))
+    }
+
+    /// Recover a complete editor revision by exact source equality. Its IR is
+    /// moved to the worker and goes through the usual acceptance and lint path.
+    pub fn take_editor_undo(&mut self, path: &Path, text: &str) -> Option<PreparedEdit> {
+        let (source, edit) = self.previous_unit.as_ref()?;
+        let current = self.file_records.get(path)?;
+        if source != text
+            || edit.summary.path != current.path_str
+            || edit.baseline != current.content_hash
+        {
+            return None;
+        }
+        self.previous_unit.take().map(|(_, edit)| edit)
+    }
+
+    /// Evict a missed undo entry. The caller can drop the opaque allocation
+    /// on its existing compilation worker instead of blocking the editor.
+    pub fn retire_editor_history(&mut self) -> impl Send + 'static {
+        self.previous_unit.take()
     }
 
     /// Prepare the full compilation unit corresponding to an isolated preview.

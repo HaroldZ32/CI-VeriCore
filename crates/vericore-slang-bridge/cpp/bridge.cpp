@@ -136,34 +136,38 @@ std::string trimAscii(std::string_view sv) {
     return std::string(sv.substr(start, end - start));
 }
 
+// Resolve both ends before crossing the FFI. SourceManager owns the file
+// names for the duration of the call, so a range needs only one owned path.
+struct FilePosition {
+    std::string_view file;
+    uint32_t line = 1;
+    uint32_t column = 1;
+};
+
+FilePosition filePosition(const slang::SourceManager& sm, slang::SourceLocation loc,
+                          std::string_view fallbackFile) {
+    if (!loc.valid()) {
+        return {.file = fallbackFile};
+    }
+    const auto expanded = sm.getFullyExpandedLoc(loc);
+    if (!expanded.valid() || !sm.isFileLoc(expanded)) {
+        return {.file = fallbackFile};
+    }
+    const auto fname = sm.getFileName(expanded);
+    return {.file = fname.empty() ? fallbackFile : fname,
+            .line = std::max(1U, static_cast<uint32_t>(sm.getLineNumber(expanded))),
+            .column = std::max(1U, static_cast<uint32_t>(sm.getColumnNumber(expanded)))};
+}
+
 FfiSourceSpan makeSpan(const slang::SourceManager& sm, slang::SourceLocation loc,
                        std::string_view fallbackFile = "") {
+    const auto pos = filePosition(sm, loc, fallbackFile);
     FfiSourceSpan span;
-    span.file = std::string(fallbackFile);
-    span.start_line = 1;
-    span.start_col = 1;
-    span.end_line = 1;
-    span.end_col = 1;
-
-    if (!loc.valid()) {
-        return span;
+    if (!pos.file.empty()) {
+        span.file = rust::String(pos.file.data(), pos.file.size());
     }
-
-    const slang::SourceLocation expanded = sm.getFullyExpandedLoc(loc);
-    if (!expanded.valid() || !sm.isFileLoc(expanded)) {
-        return span;
-    }
-
-    const std::string_view fname = sm.getFileName(expanded);
-    if (!fname.empty()) {
-        span.file = std::string(fname);
-    }
-    const auto line = static_cast<uint32_t>(sm.getLineNumber(expanded));
-    const auto col = static_cast<uint32_t>(sm.getColumnNumber(expanded));
-    span.start_line = std::max<uint32_t>(1U, line);
-    span.start_col = std::max<uint32_t>(1U, col);
-    span.end_line = span.start_line;
-    span.end_col = span.start_col;
+    span.start_line = span.end_line = pos.line;
+    span.start_col = span.end_col = pos.column;
     return span;
 }
 
@@ -176,12 +180,12 @@ FfiSourceSpan makeRangeSpan(const slang::SourceManager& sm, slang::SourceRange r
     if (!range.end().valid()) {
         return startSpan;
     }
-    FfiSourceSpan endSpan = makeSpan(sm, range.end(), fallbackFile);
-    if (endSpan.file == startSpan.file &&
-        (endSpan.end_line > startSpan.start_line ||
-         (endSpan.end_line == startSpan.start_line && endSpan.end_col >= startSpan.start_col))) {
-        startSpan.end_line = endSpan.end_line;
-        startSpan.end_col = endSpan.end_col;
+    const auto endSpan = filePosition(sm, range.end(), fallbackFile);
+    if (endSpan.file == toSv(startSpan.file) &&
+        (endSpan.line > startSpan.start_line ||
+         (endSpan.line == startSpan.start_line && endSpan.column >= startSpan.start_col))) {
+        startSpan.end_line = endSpan.line;
+        startSpan.end_col = endSpan.column;
     }
     return startSpan;
 }
@@ -778,19 +782,25 @@ struct ExtractedTypeInfo {
     std::string typeText;
 };
 
+// A read only needs the bit width. Formatting the whole type for every
+// reference can dominate extraction in large expressions.
+uint32_t bitWidth(const slang::ast::Type& ty) {
+    if (ty.isError()) {
+        return 0;
+    }
+    const auto bw = ty.getBitWidth();
+    if (bw == 0 && ty.isFixedSize()) {
+        return static_cast<uint32_t>(std::min<uint64_t>(ty.getBitstreamWidth(), UINT32_MAX));
+    }
+    return static_cast<uint32_t>(bw);
+}
+
 ExtractedTypeInfo extractTypeInfo(const slang::ast::Type& ty) {
     ExtractedTypeInfo info;
     if (ty.isError()) {
         return info;
     }
-
-    auto bw = ty.getBitWidth();
-    if (bw == 0 && ty.isFixedSize()) {
-        const auto bsw = ty.getBitstreamWidth();
-        info.width = static_cast<uint32_t>(std::min<uint64_t>(bsw, UINT32_MAX));
-    } else {
-        info.width = static_cast<uint32_t>(bw);
-    }
+    info.width = bitWidth(ty);
 
     if (ty.hasFixedRange()) {
         const auto range = ty.getFixedRange();
@@ -814,8 +824,7 @@ std::pair<uint32_t, uint32_t> extractResolvedSlice(const slang::ast::Expression*
     }
     if (symType.isUnpackedArray()) {
         const auto* elemTy = symType.getArrayElementType();
-        const uint32_t elemW =
-            elemTy != nullptr ? std::max<uint32_t>(1U, extractTypeInfo(*elemTy).width) : 1U;
+        const uint32_t elemW = elemTy != nullptr ? std::max<uint32_t>(1U, bitWidth(*elemTy)) : 1U;
         uint32_t localMsb = elemW > 0 ? elemW - 1 : 0;
         uint32_t localLsb = 0;
         const slang::ast::Expression* inner = expr;
@@ -893,7 +902,7 @@ std::vector<ConcatSlice> buildConcatSlices(const slang::ast::Expression& expr) {
     for (size_t rev = leaves.size(); rev > 0; --rev) {
         const size_t idx = rev - 1;
         const auto* leaf = leaves[idx];
-        const uint32_t w = std::max<uint32_t>(1U, extractTypeInfo(*leaf->type).width);
+        const uint32_t w = std::max<uint32_t>(1U, bitWidth(*leaf->type));
         slices[idx] = ConcatSlice{
             .expr = leaf,
             .width = w,
@@ -921,13 +930,13 @@ void recordValueRead(const slang::ast::ValueSymbol& sym, uint32_t msb, uint32_t 
     if (name.empty()) {
         return;
     }
-    const auto span = makeRangeSpan(*ctx.sm, range, ctx.fallbackFile);
+    auto span = makeRangeSpan(*ctx.sm, range, ctx.fallbackFile);
 
     FfiBitLoadEdge load;
     load.source_net = rust::String(name);
     load.msb = msb;
     load.lsb = lsb;
-    load.consumer = rust::String(std::string(ctx.consumer));
+    load.consumer = rust::String(ctx.consumer.data(), ctx.consumer.size());
     load.span = span;
     ctx.loads->push_back(std::move(load));
 
@@ -942,7 +951,7 @@ void recordValueRead(const slang::ast::ValueSymbol& sym, uint32_t msb, uint32_t 
         ref.target_symbol_id = 0;
     }
     ref.context = FfiRefContext::Read;
-    ref.span = span;
+    ref.span = std::move(span);
     ctx.refs->push_back(std::move(ref));
 
     readSignals.emplace_back(name, msb, lsb);
@@ -989,7 +998,7 @@ bool tryRecordDirectSubSliceRead(
             const auto& nve = rs.value().as<slang::ast::NamedValueExpression>();
             const auto& ty = nve.symbol.getType();
             if (!ty.isError() && ty.isIntegral()) {
-                const uint32_t w = std::max<uint32_t>(1U, extractTypeInfo(ty).width);
+                const uint32_t w = std::max<uint32_t>(1U, bitWidth(ty));
                 const auto [baseMsb, baseLsb] = extractBitSlice(cur, w);
                 const uint32_t subLo = baseLsb + slice.lo;
                 const uint32_t subHi = std::min(baseMsb, baseLsb + slice.hi);
@@ -1106,7 +1115,7 @@ collectRhsReads(const slang::ast::Expression& expr, const RhsReadContext& ctx) {
                 const auto& nve = es.value().as<slang::ast::NamedValueExpression>();
                 const auto& ty = nve.symbol.getType();
                 if (!ty.isError() && (ty.isIntegral() || ty.isUnpackedArray())) {
-                    const uint32_t w = std::max<uint32_t>(1U, extractTypeInfo(ty).width);
+                    const uint32_t w = std::max<uint32_t>(1U, bitWidth(ty));
                     const auto [msb, lsb] = extractResolvedSlice(&es, ty, w);
                     recordValueRead(nve.symbol, msb, lsb, es.sourceRange, ctx, readSignals);
                     es.selector().visit(v);
@@ -1139,8 +1148,7 @@ collectRhsReads(const slang::ast::Expression& expr, const RhsReadContext& ctx) {
                 return;
             }
             const auto& ty = nve.symbol.getType();
-            const uint32_t w =
-                ty.isError() ? 1U : std::max<uint32_t>(1U, extractTypeInfo(ty).width);
+            const uint32_t w = std::max<uint32_t>(1U, bitWidth(ty));
             const uint32_t msb = w > 0 ? w - 1 : 0;
             recordValueRead(nve.symbol, msb, 0, nve.sourceRange, ctx, readSignals);
             v.visitDefault(nve);
@@ -1252,8 +1260,7 @@ class TopModuleExtractor final
                     if (portArg != nullptr &&
                         (portArg->kind == slang::ast::ExpressionKind::ElementSelect ||
                          portArg->kind == slang::ast::ExpressionKind::RangeSelect)) {
-                        const uint32_t symW =
-                            std::max<uint32_t>(1U, extractTypeInfo(vs->getType()).width);
+                        const uint32_t symW = std::max<uint32_t>(1U, bitWidth(vs->getType()));
                         const auto [argMsb, argLsb] =
                             extractResolvedSlice(portArg, vs->getType(), symW);
                         fc.expr_text = rust::String(connName + "[" + std::to_string(argMsb) + ":" +
@@ -1731,7 +1738,7 @@ class TopModuleExtractor final
         const std::string targetName(net.name);
         const std::string hier =
             std::string(moduleName_) + ".assign@" + std::to_string(++assignSeq_);
-        const auto span = makeRangeSpan(*sm_, init.sourceRange, targetFile_);
+        auto span = makeRangeSpan(*sm_, init.sourceRange, targetFile_);
         const uint32_t outMsb = width > 0 ? width - 1 : 0;
         const uint32_t outLsb = 0;
 
@@ -1755,7 +1762,7 @@ class TopModuleExtractor final
             wref.target_symbol_id = 0;
         }
         wref.context = FfiRefContext::Write;
-        wref.span = span;
+        wref.span = std::move(span);
         out_->references.push_back(std::move(wref));
 
         const RhsReadContext readCtx{
@@ -1873,8 +1880,7 @@ class TopModuleExtractor final
             }
             const std::string targetName(lhsSym->name);
             const auto& ty = lhsSym->getType();
-            const uint32_t targetW =
-                ty.isError() ? 1U : std::max<uint32_t>(1U, extractTypeInfo(ty).width);
+            const uint32_t targetW = std::max<uint32_t>(1U, bitWidth(ty));
             const auto [outMsb, outLsb] = extractResolvedSlice(lhsSlice.expr, ty, targetW);
 
             bool readsSelf = false;

@@ -1105,3 +1105,102 @@ fn cached_scc_split_merge_and_interrupted_update_match_cold_build() {
         assert_eq!(live.node_spans, cold.node_spans);
     }
 }
+
+#[test]
+fn pending_topology_survives_rewires_page_boundaries_and_line_shifts() {
+    use std::fmt::Write;
+    use vericore_ir::span::LineShift;
+
+    let mut session = SlangSession::new().unwrap();
+    let mut cache = vericore_graph::IncrementalGraph::default();
+    let opts = GraphBuildOptions::default();
+    let dirty = std::collections::BTreeSet::from(["leaf".to_owned()]);
+    let mut snapshots = Vec::new();
+    let file = "leaf.sv";
+    for (wire, rhs) in [
+        (0, "a"),
+        (255, "b"),
+        (256, "q256"),
+        (512, "a ^ b"),
+        (512, "b"),
+        (0, "a ^ b"),
+    ] {
+        let mut source = String::from("module leaf(input logic a, b, clk, output logic y);\n");
+        for i in 0..520 {
+            let input = if i == wire { rhs } else { "a" };
+            writeln!(source, "wire q{i} = {input};").unwrap();
+        }
+        source.push_str("always_ff @(posedge clk) y <= q512;\nendmodule\n");
+        session.upsert_file(file, &source, &[], &[]).unwrap();
+        let ir = session
+            .elaborate_module_sandbox(SandboxElabRequest {
+                target_module: "leaf",
+                target_file: file,
+                package_files: &[],
+                child_stubs: &[],
+                param_overrides: &[],
+            })
+            .unwrap();
+        let ilms = BTreeMap::from([("leaf".to_owned(), ir.ilm.clone())]);
+        let irs = BTreeMap::from([("leaf".to_owned(), ir)]);
+        let sources = BTreeMap::from([(file.to_owned(), source)]);
+        let cold = DesignGraph::build(&irs, &ilms, None, None, &sources, &[], &opts);
+        assert_eq!(!cold.issues.comb_loops.is_empty(), rhs == "q256");
+        let (live, topology) = cache
+            .update_deferred(
+                &irs,
+                &ilms,
+                None,
+                None,
+                &sources,
+                &[],
+                &opts,
+                &dirty,
+                || false,
+            )
+            .unwrap();
+        snapshots.push((live, topology, cold));
+        if wire == 0 && rhs == "a ^ b" {
+            // Keep published snapshots alive while relocating a shared page.
+            let shift = LineShift {
+                file,
+                canonical: file,
+                after: 300,
+                delta: 7,
+            };
+            cache.relocate(shift);
+            let mut moved = irs;
+            moved.get_mut("leaf").unwrap().relocate(shift);
+            let mut shifted_sources = sources;
+            let text = shifted_sources.get_mut(file).unwrap();
+            *text = text.replacen("wire q299", "\n\n\n\n\n\n\nwire q299", 1);
+            let shifted = cache
+                .update(
+                    &moved,
+                    &ilms,
+                    None,
+                    None,
+                    &shifted_sources,
+                    &[],
+                    &opts,
+                    &Default::default(),
+                    || false,
+                )
+                .unwrap();
+            let expected =
+                DesignGraph::build(&moved, &ilms, None, None, &shifted_sources, &[], &opts);
+            assert_eq!(shifted.edges, expected.edges);
+            assert_eq!(shifted.node_spans, expected.node_spans);
+            assert_eq!(shifted.issues, expected.issues);
+        }
+    }
+    for (mut live, topology, cold) in snapshots {
+        topology.materialize(&mut live);
+        assert_eq!(live.edges.len(), cold.edges.len());
+        for (idx, (actual, expected)) in live.edges.iter().zip(&cold.edges).enumerate() {
+            assert_eq!(actual, expected, "edge {idx}");
+        }
+        assert_eq!(live.node_spans, cold.node_spans);
+        assert_eq!(live.issues, cold.issues);
+    }
+}
