@@ -489,14 +489,13 @@ impl VeriCoreServer {
                 }
                 self.reset_worker();
             }
-            // Keep navigation independent of completed but as yet unpublished
-            // analysis. Snapshot requests are queued by the stream transport.
+            // Range-based navigation needs the current index, but never has
+            // to wait for the subsequent workspace graph analysis.
             if !reset
-                && self
-                    .preparing
-                    .as_ref()
-                    .is_some_and(|job| job.stream == stream)
+                && let Some(job) = &self.preparing
+                && job.stream == stream
                 && (requires_snapshot(method)
+                    || (job.preview.is_none() && returns_indexed_ranges(method))
                     || (editing
                         && msg
                             .pointer("/params/textDocument/uri")
@@ -805,24 +804,22 @@ impl VeriCoreServer {
             params
         };
 
-        // A save of the in-flight version is a persistence request. It
-        // neither cancels nor repeats compilation of that version.
+        // A syntax-only preview has current text but no updated symbol spans.
+        // Other streams and direct requests must also wait for those spans.
+        // Hover derives its range from the current token and can stay responsive.
         let navigation = matches!(
             method,
             "textDocument/hover"
                 | "shutdown"
                 | "exit"
                 | "textDocument/completion"
-                | "textDocument/definition"
-                | "textDocument/declaration"
-                | "textDocument/references"
-                | "textDocument/rename"
-                | "textDocument/inlayHint"
-                | "textDocument/documentSymbol"
                 | "textDocument/formatting"
-                | "workspace/symbol"
                 | "$/cancelRequest"
-        );
+        ) || (returns_indexed_ranges(method)
+            && self
+                .preparing
+                .as_ref()
+                .is_none_or(|job| job.preview.is_some()));
         if navigation {
             self.index_pending_preview();
         }
@@ -833,6 +830,7 @@ impl VeriCoreServer {
                 .and_then(uri_to_path);
             let same = uri_path == self.preview_path;
             let current = uri_path.as_ref().and_then(|p| self.open_buffers.get(p));
+            // Saving the in-flight version neither cancels nor repeats compilation.
             if same
                 && method == "textDocument/didSave"
                 && params["text"]
@@ -3320,6 +3318,19 @@ fn reply_opt(id: Option<Value>, res: Result<Value, (i32, String)>) -> Vec<Value>
     }
 }
 
+fn returns_indexed_ranges(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/definition"
+            | "textDocument/declaration"
+            | "textDocument/references"
+            | "textDocument/rename"
+            | "textDocument/inlayHint"
+            | "textDocument/documentSymbol"
+            | "workspace/symbol"
+    )
+}
+
 pub(super) fn requires_snapshot(method: &str) -> bool {
     (method.starts_with("vericore/analysis/") && method != "vericore/analysis/runLint")
         || method.starts_with("vericore/hierarchy/")
@@ -3339,4 +3350,79 @@ pub(super) fn rpc_error(id: Value, code: i32, message: &str) -> Value {
             "message": message,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_large_module_rename_uses_current_buffer_positions() {
+        let dir =
+            std::env::temp_dir().join(format!("vericore_pending_rename_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unit.sv");
+        let uri = path_to_uri(&path);
+        let source = format!(
+            "module unit(input logic a, output logic y);\nwire x = a;\nassign y = x;\n{}\nendmodule\n",
+            " ".repeat(64 * 1024)
+        );
+        fs::write(&path, &source).unwrap();
+        let mut server = VeriCoreServer::new(ServerConfig {
+            root_dir: Some(dir.clone()),
+            source_files: vec![path],
+            cache_dir: Some(dir.join("cache")),
+            ..Default::default()
+        });
+        server.build_stream_index().unwrap();
+        let cancel = AtomicBool::new(false);
+        let edited = source.replace("wire x", "wire spare;\nwire x");
+        let change = json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":1},"contentChanges":[{"text":edited}]
+        }});
+        server.stream_event(1, Some(change), &cancel);
+        // Dispatch directly without an idle poll, even if the worker is already done.
+        assert!(
+            server
+                .preparing
+                .as_ref()
+                .is_some_and(|job| job.preview.is_none())
+        );
+        let rename = json!({"id":1,"method":"textDocument/rename","params":{
+            "textDocument":{"uri":uri},"position":{"line":2,"character":5},"newName":"renamed"
+        }});
+        let (out, _, _) = server.stream_event(1, Some(rename), &cancel);
+        let reply = out.iter().find(|msg| msg["id"] == 1).unwrap();
+        let edits = reply["result"]["changes"][&uri].as_array().unwrap();
+        assert_eq!(edits.len(), 2);
+        for (edit, (line, col)) in edits.iter().zip([(2, 5), (3, 11)]) {
+            assert_eq!(
+                edit["range"],
+                json!({
+                    "start":{"line":line,"character":col},
+                    "end":{"line":line,"character":col+1}
+                })
+            );
+            assert_eq!(edit["newText"], "renamed");
+        }
+        // A second client shares the index. Move the declaration again,
+        // leaving the line count unchanged, and look it up from that client.
+        let change = json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":2},
+            "contentChanges":[{"text":edited.replace("wire x", "    wire x")}]
+        }});
+        server.stream_event(1, Some(change), &cancel);
+        let params = json!({"textDocument":{"uri":uri},"position":{"line":3,"character":11}});
+        let hover = json!({"id":2,"method":"textDocument/hover","params":params});
+        let (out, _, _) = server.stream_event(1, Some(hover), &cancel);
+        assert!(out[0]["result"]["contents"].is_object());
+        assert!(server.preparing.is_some());
+        let definition = json!({"id":3,"method":"textDocument/definition","params":params});
+        let (out, _, _) = server.stream_event(2, Some(definition), &cancel);
+        assert_eq!(
+            out[0]["result"][0]["range"]["start"],
+            json!({"line":2,"character":9})
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
