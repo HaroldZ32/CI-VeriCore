@@ -1,6 +1,6 @@
 //! Transport loops for `vericore-daemon` over stdio, TCP loopback, and Unix domain sockets.
 
-use crate::framing::{read_frame, write_frame};
+use crate::framing::{Outgoing, read_frame, write_frame};
 use crate::jobs::{Jobs, Route};
 use crate::server::{ServerConfig, VeriCoreServer};
 use serde_json::Value;
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
-type Batch = (Vec<Value>, bool, bool);
+type Batch = (Vec<Outgoing>, bool, bool);
 
 type JobResult = (Batch, Value);
 
@@ -69,15 +69,19 @@ impl ServerHandle {
                         ServerCmd::Full { id, msg, reply } => {
                             let request_id = msg["id"].clone();
                             let batch = server.stream_event(id, Some(msg), &AtomicBool::new(false));
-                            let status =
-                                match batch.0.iter().find(|v| v.get("id") == Some(&request_id)) {
-                                    Some(response) => server.jobs.finish(response),
-                                    None => server.jobs.finish(&crate::server::rpc_error(
-                                        request_id,
-                                        -32603,
-                                        "Missing analysis response",
-                                    )),
-                                };
+                            let status = match batch
+                                .0
+                                .iter()
+                                .filter_map(Outgoing::json)
+                                .find(|v| v.get("id") == Some(&request_id))
+                            {
+                                Some(response) => server.jobs.finish(response),
+                                None => server.jobs.finish(&crate::server::rpc_error(
+                                    request_id,
+                                    -32603,
+                                    "Missing analysis response",
+                                )),
+                            };
                             let _ = reply.send((batch, status));
                         }
                         ServerCmd::Stream {
@@ -144,7 +148,7 @@ impl ServerHandle {
             status
         };
         let reply = serde_json::json!({"jsonrpc":"2.0","id":request_id,"result":status});
-        Ok((vec![reply], false, false))
+        Ok((vec![Outgoing::Json(reply)], false, false))
     }
 
     /// Triggers an initial cold/warm index build on the server actor thread.
@@ -318,6 +322,7 @@ fn serve<R: Read + Send + 'static, W: Write>(
         })?;
     let mut writer = BufWriter::new(writer);
     let mut pending = false;
+    let mut check_ready = false;
     let mut background: Option<mpsc::Receiver<JobResult>> = None;
     // JSON-RPC responses may arrive out of order. Keep slow snapshot reads
     // here, off the workspace actor, so hover and newer edits can overtake.
@@ -335,8 +340,10 @@ fn serve<R: Read + Send + 'static, W: Write>(
                         &serde_json::json!({"jsonrpc":"2.0",
                         "method":"vericore/workspace/analysisFinished","params":status}),
                     )?;
-                    for out in responses.iter().filter(|v| v.get("id").is_none()) {
-                        write_frame(&mut writer, out)?;
+                    for out in responses {
+                        if out.json().is_none_or(|v| v.get("id").is_none()) {
+                            out.write(&mut writer)?;
+                        }
                     }
                     continue;
                 }
@@ -360,7 +367,15 @@ fn serve<R: Read + Send + 'static, W: Write>(
         } else if !pending && !deferred.is_empty() {
             None
         } else if pending {
-            match rx.recv_timeout(Duration::from_millis(3)) {
+            // A snapshot request may have arrived after the result was
+            // already ready. Poll once immediately, still giving queued
+            // cancellation and navigation messages priority.
+            let timeout = if std::mem::take(&mut check_ready) {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(3)
+            };
+            match rx.recv_timeout(timeout) {
                 Ok(frame) => Some(frame?),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) if !deferred.is_empty() => {
@@ -410,6 +425,7 @@ fn serve<R: Read + Send + 'static, W: Write>(
                 )
                 && deferred.len() < 64
             {
+                check_ready = true;
                 deferred.push_back(work);
                 continue;
             }
@@ -495,7 +511,7 @@ fn serve<R: Read + Send + 'static, W: Write>(
             if cancelled.load(Ordering::Acquire) {
                 break;
             }
-            if let Err(err) = write_frame(&mut writer, &out) {
+            if let Err(err) = out.write(&mut writer) {
                 if err.kind() == io::ErrorKind::BrokenPipe {
                     return Ok(());
                 }
@@ -660,7 +676,7 @@ mod tests {
                     hovered = true;
                 }
                 if let Some(id) = req.get("id") {
-                    return Ok((vec![json!({"id":id})], false, pending));
+                    return Ok((vec![Outgoing::Json(json!({"id":id}))], false, pending));
                 }
             } else if hovered {
                 pending = false;
@@ -755,9 +771,9 @@ mod tests {
                     assert!(start.elapsed().as_secs() < 5);
                     thread::yield_now();
                 }
-                Ok((vec![msg], false, false))
+                Ok((vec![Outgoing::Json(msg)], false, false))
             } else {
-                Ok((vec![msg], true, false))
+                Ok((vec![Outgoing::Json(msg)], true, false))
             }
         })
         .unwrap();

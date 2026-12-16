@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod analysis;
+mod diagnostics;
 pub mod framing;
 mod jobs;
 pub mod sarif;

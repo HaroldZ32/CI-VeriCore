@@ -432,3 +432,59 @@ fn changed_rhs_ranges_and_header_references_match_rebuilt_index() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn leaf_splices_match_fresh_index_for_paste_reorder_and_undo() {
+    let root = temp_dir("leaf_splice");
+    let path = root.join("leaf.sv");
+    let source = |ports: &str, middle: &str, rhs: &str| {
+        format!(
+            "module leaf({ports}, output logic y);\nwire x = a;\n{middle}wire tail = {rhs};\nassign y = tail;\nendmodule\n"
+        )
+    };
+    let ports = "input logic a, b";
+    let original = source(ports, "", "x ^ b");
+    let mut block = "wire head = x & b;\n".to_owned();
+    for i in 0..300 {
+        block.push_str(&format!("wire extra_{i} = head ^ x;\n"));
+    }
+    let paste = source(ports, &block, "extra_298 | extra_299");
+    fs::write(&path, &original).unwrap();
+    let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+        root_dir: root.clone(),
+        cache_dir: root.join("cache"),
+        source_files: vec![path.clone()],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut index = SymbolIndex::build_from_db(&mut db, &BTreeMap::new()).unwrap();
+    for text in [
+        paste.clone(),
+        original.clone(),
+        paste
+            .replace("extra_298", "swapped")
+            .replace("extra_299", "extra_298")
+            .replace("swapped", "extra_299"),
+        source(
+            "input bit b, input logic a",
+            "wire signed [3:0] wider = {4{x}};\n",
+            "wider[0]",
+        ),
+        source(ports, "wire head = x;\n", "head"),
+        original,
+    ] {
+        let edit = db.apply_buffer_edit(&path, &text).unwrap();
+        index
+            .update_modules_from_db(&mut db, &path, &text, &edit.reelaborated_modules)
+            .unwrap();
+        let cold =
+            SymbolIndex::build_from_db(&mut db, &BTreeMap::from([(path.clone(), text)])).unwrap();
+        assert_eq!(index.module_spans, cold.module_spans);
+        assert_eq!(index.ilms, cold.ilms);
+        assert!(index.irs == cold.irs);
+        assert!(index.symbols == cold.symbols);
+        assert!(index.file_symbols == cold.file_symbols);
+        assert!(index.file_refs == cold.file_refs);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

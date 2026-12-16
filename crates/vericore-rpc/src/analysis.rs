@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
+use vericore_db::LeafEdit;
 use vericore_graph::{DesignGraph, GraphBuildOptions};
 use vericore_ir::{LintIlm, ModuleIr};
 use vericore_libdb::LibDb;
@@ -23,8 +24,10 @@ pub(super) struct Inputs {
     pub tops: Vec<String>,
     pub options: GraphBuildOptions,
     pub cache: vericore_graph::IncrementalGraph,
+    pub initial: Option<ResultSet>,
 }
 
+#[derive(Clone)]
 pub(super) struct Shift {
     file: String,
     canonical: String,
@@ -75,31 +78,74 @@ pub(super) fn graph_input(ir: &ModuleIr) -> ModuleIr {
         nets: ir.nets.clone(),
         drivers: ir.drivers.clone(),
         loads: ir.loads.clone(),
-        symbols: ir
-            .symbols
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    vericore_ir::SymbolKind::Parameter | vericore_ir::SymbolKind::Localparam
-                )
-            })
-            .cloned()
-            .collect(),
+        symbols: parameters(ir).cloned().collect(),
         references: Vec::new(),
         diagnostics: Vec::new(),
     }
 }
 
+fn parameters(ir: &ModuleIr) -> impl Iterator<Item = &vericore_ir::SymbolDef> {
+    ir.symbols.iter().filter(|s| {
+        matches!(
+            s.kind,
+            vericore_ir::SymbolKind::Parameter | vericore_ir::SymbolKind::Localparam
+        )
+    })
+}
+
+// Compare the same projection as graph_input without cloning it on undo.
+fn same_graph_input(a: &ModuleIr, b: &ModuleIr) -> bool {
+    a.module_name == b.module_name
+        && a.source_file == b.source_file
+        && a.param_hash == b.param_hash
+        && a.span == b.span
+        && a.ilm == b.ilm
+        && a.instances == b.instances
+        && a.nets == b.nets
+        && a.drivers == b.drivers
+        && a.loads == b.loads
+        && parameters(a).eq(parameters(b))
+}
+
 #[derive(Clone)]
 pub(super) struct ResultSet {
-    pub graph: DesignGraph,
+    pub graph: Arc<DesignGraph>,
     pub topology: vericore_graph::DeferredTopology,
-    pub findings: Vec<RuleFinding>,
+    pub findings: Arc<Vec<RuleFinding>>,
+}
+
+struct Undo {
+    ir: ModuleIr,
+    text: String,
+    result: ResultSet,
+    // A full replacement may move the other declarations in its file.
+    shift: Option<Shift>,
+}
+
+impl Undo {
+    fn matches(&self, ir: &ModuleIr, text: &str, shift: Option<&Shift>) -> bool {
+        let reversed = match (&self.shift, shift) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.canonical == b.canonical
+                    && a.file == b.file
+                    && a.delta.checked_neg() == Some(b.delta)
+                    && a.after.checked_add_signed(a.delta) == Some(b.after)
+            }
+            _ => false,
+        };
+        reversed && self.text == text && same_graph_input(&self.ir, ir)
+    }
 }
 
 #[derive(Default)]
 struct Mailbox {
+    // Only queued on an empty mailbox, before all coalesced replacements.
+    leaf: Option<Arc<LeafEdit>>,
+    // A single displaced leaf. Move it back to delta on exact undo so the
+    // document owner need not construct a second full set of graph inputs.
+    undo: Option<Undo>,
+    restored: Option<ResultSet>,
     delta: Delta,
     generation: Option<u64>,
     stopped: bool,
@@ -128,12 +174,12 @@ impl Worker {
                 let engine = RuleEngine::new(inputs.policy);
                 let mut cache = inputs.cache;
                 let mut dirty = std::collections::BTreeSet::new();
-                // One reversible leaf transition. Keep topology fragments shared,
-                // never a second copy of the entire workspace or bit graph.
-                let mut last: Option<ResultSet> = None;
-                let mut undo: Option<(ModuleIr, String, ResultSet)> = None;
+                let mut last = inputs.initial;
+                // Structural leaf patches update the worker IR in place.
+                // Retain only the displaced text and shared solved snapshot.
+                let mut prior_leaf: Option<(String, String, ResultSet)> = None;
                 loop {
-                    let (generation, delta) = {
+                    let (generation, leaf, delta, retired, mut restored) = {
                         let Ok(lock) = state.queue.lock() else { break };
                         let Ok(mut queue) = state
                             .ready
@@ -146,18 +192,86 @@ impl Worker {
                         }
                         (
                             queue.generation.take().unwrap(),
+                            queue.leaf.take(),
                             std::mem::take(&mut queue.delta),
+                            queue.undo.take(),
+                            queue.restored.take(),
                         )
                     };
                     // Install the new baseline even if a newer generation
                     // has already arrived. Its patches are relative to this one.
-                    let reversible = delta.removed.is_empty()
+                    let no_replacements = delta.modules.is_empty()
+                        && delta.removed.is_empty()
                         && delta.shifts.is_empty()
+                        && delta.sources.is_empty();
+                    let obsolete = || state.latest.load(Ordering::Acquire) != generation;
+                    if no_replacements
+                        && leaf.is_none()
+                        && let Some(result) = &last
+                    {
+                        // A save can request a new revision of the same snapshot.
+                        if !obsolete() && tx.send((generation, result.clone())).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let undo_leaf = prior_leaf.take();
+                    let mut rewires = Vec::new();
+                    let structural = no_replacements
+                        && leaf.as_ref().is_some_and(|e| e.prefix_shift().is_some());
+                    if let Some(edit) = &leaf {
+                        // A cancelled solve, undo or coalesced replacement can
+                        // leave graph fragments from a different revision.
+                        if no_replacements && dirty.is_empty() && !structural {
+                            rewires.extend(edit.assignments());
+                        }
+                        let Some(ir) = inputs.irs.get_mut(edit.module()) else {
+                            break;
+                        };
+                        let Some(source) = inputs.sources.get_mut(edit.file()) else {
+                            break;
+                        };
+                        if structural
+                            && let Some(result) = last.take()
+                            && ir.nets.len()
+                                + ir.drivers.len()
+                                + ir.loads.len()
+                                + result.findings.len()
+                                <= 250_000
+                        {
+                            prior_leaf = Some((edit.file().to_owned(), source.clone(), result));
+                        }
+                        if !edit.update_graph_input(ir, source) {
+                            // A disconnected result channel makes the owner
+                            // rebuild from the accepted workspace.
+                            break;
+                        }
+                        if structural {
+                            // Each intervening input consumes the one-slot
+                            // history. No other file or policy can have changed.
+                            if let Some((path, old, result)) = undo_leaf
+                                && path == edit.file()
+                                && old == *source
+                            {
+                                restored = Some(result);
+                            } else if let Some(old) = &retired
+                                && old.matches(ir, source, None)
+                            {
+                                restored = Some(old.result.clone());
+                            }
+                        }
+                        dirty.insert(edit.module().to_owned());
+                    }
+                    let shift = delta.shifts.first().cloned();
+                    let reversible = leaf.is_none()
+                        && delta.removed.is_empty()
+                        && delta.shifts.len() <= 1
                         && delta.modules.len() == 1
                         && delta.sources.len() == 1
                         && delta.modules.iter().all(|(name, ir)| {
                             name == &ir.module_name
                                 && ir.instances.is_empty()
+                                && shift.as_ref().is_none_or(|s| s.canonical == ir.source_file)
                                 && delta.sources.get(&ir.source_file).is_some_and(|src| {
                                     (64 * 1024..=2 * 1024 * 1024).contains(&src.len())
                                 })
@@ -168,12 +282,15 @@ impl Worker {
                                             <= 250_000
                                 })
                         });
-                    // Keep the displaced snapshot alive through publication.
-                    // Its large vectors can be released while the owner serves
-                    // the reply, without adding a separate reclamation queue.
-                    let retired = undo.take();
-                    let mut restored = None;
+                    // A verified internal rewire cannot change any local issue.
+                    // An L3 finding on an edited line still needs a new fingerprint.
+                    let reuse =
+                        !rewires.is_empty() && leaf.as_ref().is_some_and(|e| e.internal_only());
+                    let mut prior = if reuse { last.take() } else { None };
                     if !reversible {
+                        if !structural {
+                            restored = None;
+                        }
                         last = None;
                     }
                     for key in delta.removed {
@@ -204,23 +321,56 @@ impl Worker {
                         dirty.insert(name.clone());
                         inputs.ilms.insert(name.clone(), ir.ilm.clone());
                         if reversible {
-                            if let Some((prior, src, result)) = &retired
-                                && delta.sources.get(&ir.source_file) == Some(src)
-                                && &ir == prior
+                            if let Some(old) = &retired
+                                && let Some(text) = delta.sources.get(&ir.source_file)
+                                && old.matches(&ir, text, shift.as_ref())
                             {
-                                restored = Some(result.clone());
+                                restored = Some(old.result.clone());
                             }
-                            if let Some(result) = last.take()
+                            if let Some(result) = last.take().filter(|r| r.findings.len() < 4096)
                                 && let Some(old_src) = inputs.sources.remove(&ir.source_file)
                                 && let Some(old) = inputs.irs.remove(&name)
                             {
-                                undo = Some((old, old_src, result));
+                                let Ok(mut queue) = state.queue.lock() else {
+                                    return;
+                                };
+                                queue.undo = Some(Undo {
+                                    ir: old,
+                                    text: old_src,
+                                    result,
+                                    shift: shift.clone(),
+                                });
                             }
                         }
                         inputs.irs.insert(name, ir);
                     }
                     inputs.sources.extend(delta.sources);
-                    let obsolete = || state.latest.load(Ordering::Acquire) != generation;
+                    // Keep the leaf topology in sync even if a newer
+                    // edit arrived. Only the current revision may publish.
+                    if let Some(mut result) = prior.take()
+                        && let Some(edit) = &leaf
+                        && let Some(ir) = inputs.irs.get(edit.module())
+                        && !result.findings.iter().any(|f| {
+                            (f.span.file == edit.file() || f.span.file == ir.span.file)
+                                && rewires.iter().any(|(i, _)| {
+                                    ir.drivers[*i].span.start_line == f.span.start_line
+                                })
+                        })
+                        && cache.try_rewire_leaf(
+                            ir,
+                            &inputs.sources[edit.file()],
+                            &rewires,
+                            edit.registered_outputs(),
+                            &mut result.topology,
+                        )
+                    {
+                        dirty.clear();
+                        last = Some(result.clone());
+                        if !obsolete() && tx.send((generation, result)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     if obsolete() {
                         continue;
                     }
@@ -233,7 +383,7 @@ impl Worker {
                         }
                         continue;
                     }
-                    let Some((graph, topology)) = cache.update_deferred(
+                    let Some((graph, topology)) = cache.update_rewired_deferred(
                         &inputs.irs,
                         &inputs.ilms,
                         inputs.library.as_ref(),
@@ -242,6 +392,7 @@ impl Worker {
                         &inputs.tops,
                         &inputs.options,
                         &dirty,
+                        &rewires,
                         obsolete,
                     ) else {
                         continue;
@@ -252,11 +403,11 @@ impl Worker {
                     }
                     let findings = engine.evaluate_design_l3(&graph, &inputs.sources);
                     let result = ResultSet {
-                        graph,
+                        graph: Arc::new(graph),
                         topology,
-                        findings,
+                        findings: Arc::new(findings),
                     };
-                    if reversible && result.findings.len() < 4096 {
+                    if reversible || leaf.is_some() {
                         last = Some(result.clone());
                     }
                     if !obsolete() && tx.send((generation, result)).is_err() {
@@ -271,9 +422,54 @@ impl Worker {
         self.shared.latest.store(generation, Ordering::Release);
     }
 
+    pub fn submit_leaf(&self, generation: u64, edit: &Arc<LeafEdit>) -> bool {
+        let Ok(mut queue) = self.shared.queue.lock() else {
+            return false;
+        };
+        if queue.generation.is_some() || queue.stopped {
+            return false;
+        }
+        self.supersede(generation);
+        queue.leaf = Some(Arc::clone(edit));
+        queue.generation = Some(generation);
+        self.shared.ready.notify_one();
+        true
+    }
+
+    pub fn submit_undo(&self, generation: u64, ir: &ModuleIr, source: &str) -> bool {
+        let Ok(mut queue) = self.shared.queue.lock() else {
+            return false;
+        };
+        if queue.generation.is_some()
+            || queue.stopped
+            || !queue
+                .undo
+                .as_ref()
+                .is_some_and(|old| old.matches(ir, source, None))
+        {
+            return false;
+        }
+        let Undo {
+            ir: old,
+            text,
+            result,
+            ..
+        } = queue.undo.take().unwrap();
+        self.supersede(generation);
+        queue.delta.sources.insert(old.source_file.clone(), text);
+        queue.delta.modules.insert(old.module_name.clone(), old);
+        queue.restored = Some(result);
+        queue.generation = Some(generation);
+        self.shared.ready.notify_one();
+        true
+    }
+
     pub fn submit(&self, generation: u64, delta: Delta) {
         self.supersede(generation);
         if let Ok(mut queue) = self.shared.queue.lock() {
+            // Preserve queued inputs, but a coalesced delta invalidates the
+            // exact-snapshot shortcut even if the dirty name is unchanged.
+            queue.restored = None;
             for name in delta.removed {
                 queue.delta.modules.remove(&name);
                 queue.delta.removed.insert(name);

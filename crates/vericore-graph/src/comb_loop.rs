@@ -28,7 +28,7 @@ const INOUT_BIND_EDGE: u8 = 0x80;
 /// Edge weights (low 7 bits) distinguish combinational logic (`1`) from pure hierarchy port crossings (`0`).
 struct BitGraph {
     sig_ids: HashMap<String, HashMap<String, u32>>,
-    sigs: Vec<(String, String)>,
+    sigs: Arc<Vec<(String, String)>>,
     bit_ids: HashMap<(u32, u32), u32>,
     bits: Vec<(u32, u32)>,
     adj: Vec<Vec<(u32, u8)>>,
@@ -187,7 +187,7 @@ impl BitGraph {
     fn new() -> Self {
         Self {
             sig_ids: HashMap::new(),
-            sigs: Vec::new(),
+            sigs: Arc::default(),
             bit_ids: HashMap::new(),
             bits: Vec::new(),
             adj: Vec::new(),
@@ -206,7 +206,7 @@ impl BitGraph {
             return id;
         }
         let id = self.sigs.len() as u32;
-        self.sigs.push((hier.to_owned(), net.to_owned()));
+        Arc::make_mut(&mut self.sigs).push((hier.to_owned(), net.to_owned()));
         names.insert(net.to_owned(), id);
         id
     }
@@ -271,12 +271,17 @@ pub(crate) fn analyze_comb_loops_and_depth(
         .collect();
     let adj = std::mem::take(&mut graph.adj);
     let nodes = (0..graph.len()).map(|v| graph.node_sig(v as u32)).collect();
-    solve(
-        RegionGraph { nodes, adj },
+    let solved = solve(
+        RegionGraph {
+            nodes,
+            adj,
+            shared: Vec::new(),
+        },
         &hier_to_module,
         &|key| node_spans.get(key).cloned(),
         opts.max_logic_depth,
-    )
+    );
+    (solved.loops, solved.depths)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,7 +427,13 @@ fn add_instances<'a>(
                 if let Some(batch) = &mut assignments {
                     batch.push(assignment);
                 } else {
-                    word_edges.push(assignment.edge(&inst.hier));
+                    word_edges.push(assignment_edge(
+                        &inst.hier,
+                        drv,
+                        &load.source_net,
+                        load.msb,
+                        load.lsb,
+                    ));
                 }
 
                 if let Some(dst_sig_id) = dst_sig {
@@ -639,7 +650,7 @@ fn solve(
     hier_to_module: &HashMap<String, String>,
     lookup: &impl Fn(&(String, String)) -> Option<SourceSpan>,
     budget: u32,
-) -> (Vec<CombLoopIssue>, Vec<LogicDepthIssue>) {
+) -> RegionIssues {
     graph.finalize();
     // 2. Run Tarjan's SCC over compact integer graph to find all true bit-level combinational loops.
     let sccs = tarjan_scc(&graph);
@@ -723,9 +734,14 @@ fn solve(
     }
 
     // 3. Estimate longest acyclic combinational depth per net using Kahn's topological order.
-    let depth_issues = compute_logic_depth(&graph, &is_loop_vid, hier_to_module, lookup, budget);
+    let (depths, boundary) =
+        compute_logic_depth(&graph, &is_loop_vid, hier_to_module, lookup, budget);
 
-    (loop_issues, depth_issues)
+    RegionIssues {
+        loops: loop_issues,
+        depths,
+        boundary,
+    }
 }
 
 fn loads_for_driver<'a, 'b>(
@@ -1084,15 +1100,25 @@ fn tarjan_scc(graph: &RegionGraph<'_>) -> Vec<Vec<u32>> {
     sccs
 }
 
+// The same boundary can occur in several fragments. Store its solved
+// arrival once per region. Scalar leaf rewires only need bit zero.
+#[derive(Default)]
+struct BoundaryDepth {
+    worst: u32,
+    positive: Vec<(String, String, u32)>,
+    has_inout: bool,
+}
+
 fn compute_logic_depth(
     graph: &RegionGraph<'_>,
     is_loop_vid: &[bool],
     hier_to_module: &HashMap<String, String>,
     lookup: &impl Fn(&(String, String)) -> Option<SourceSpan>,
     budget: u32,
-) -> Vec<LogicDepthIssue> {
+) -> (Vec<LogicDepthIssue>, BoundaryDepth) {
+    let mut boundary = BoundaryDepth::default();
     if budget == 0 {
-        return Vec::new();
+        return (Vec::new(), boundary);
     }
 
     let n = graph.len();
@@ -1103,6 +1129,7 @@ fn compute_logic_depth(
         }
         for &(v_u32, w) in nbrs {
             let v = v_u32 as usize;
+            boundary.has_inout |= (w & INOUT_BIND_EDGE) != 0;
             if is_loop_vid[v] || u == v || (w & INOUT_BIND_EDGE) != 0 {
                 continue;
             }
@@ -1140,38 +1167,48 @@ fn compute_logic_depth(
     }
 
     // Collapse per `(hier, net)` keeping maximum depth.
-    let mut max_per_net: BTreeMap<(String, String), u32> = BTreeMap::new();
+    let mut max_per_net: BTreeMap<(&str, &str), u32> = BTreeMap::new();
     for (vid, &d) in depth.iter().enumerate() {
         if d > budget {
             let (h, net, _) = graph.node_sig(vid as u32);
-            let entry = max_per_net
-                .entry((h.to_string(), net.to_string()))
-                .or_insert(0);
+            let entry = max_per_net.entry((h, net)).or_insert(0);
             if d > *entry {
                 *entry = d;
             }
         }
     }
 
-    max_per_net
+    for &v in &graph.shared {
+        let arrival = depth[v as usize];
+        boundary.worst = boundary.worst.max(arrival);
+        if arrival > 0
+            && let (h, n, 0) = graph.node_sig(v)
+        {
+            boundary
+                .positive
+                .push((h.to_owned(), n.to_owned(), arrival));
+        }
+    }
+    let issues = max_per_net
         .into_iter()
         .map(|((hier, net), d)| {
             let module_name = hier_to_module
-                .get(&hier)
+                .get(hier)
                 .cloned()
-                .unwrap_or_else(|| hier.rsplit('.').next().unwrap_or(&hier).to_string());
-            let span = lookup(&(hier.clone(), net.clone()))
-                .unwrap_or_else(|| SourceSpan::synthetic("<graph>"));
+                .unwrap_or_else(|| hier.rsplit('.').next().unwrap_or(hier).to_string());
+            let key = (hier.to_owned(), net.to_owned());
+            let span = lookup(&key).unwrap_or_else(|| SourceSpan::synthetic("<graph>"));
             LogicDepthIssue {
                 hier_path: format!("{hier}.{net}"),
                 module_name,
-                net,
+                net: key.1,
                 depth: d,
                 budget,
                 span,
             }
         })
-        .collect()
+        .collect();
+    (issues, boundary)
 }
 
 // Per-instance extraction and per-connected-region SCC/depth cache. Keep all
@@ -1183,69 +1220,471 @@ struct Part {
 struct InstanceGraph {
     module: String,
     bits: BitGraph,
+    wiring: Vec<Wire>,
     parts: Vec<Part>,
     topology: Arc<FragmentTopology>,
     local: crate::GraphIssues,
+}
+
+// A continuous scalar leaf has one vertex per active signal. Validate the
+// complete assignment stream before touching the old adjacency lists. The
+// generic builder handles procedural initializers, slices and port bindings.
+impl InstanceGraph {
+    fn scalar_leaf(
+        previous: &mut Option<Self>,
+        inst: &InstNode,
+        ir: &ModuleIr,
+        lines: &[&str],
+        next: &mut u64,
+    ) -> Option<Self> {
+        let hier = &inst.hier;
+        if ir.drivers.iter().any(|d| {
+            d.msb != 0
+                || d.lsb != 0
+                || (!d.is_sequential
+                    && !d
+                        .driver_hier
+                        .split_once('@')
+                        .is_some_and(|(base, _)| base.ends_with(".assign")))
+        }) {
+            return None;
+        }
+        // Match the port-first, first-declaration-wins anchors of add_instances.
+        // Keep the immutable map alive for outstanding topology and undo queries.
+        let declarations = ir
+            .ilm
+            .ports
+            .iter()
+            .map(|p| (&p.name, &p.span))
+            .chain(ir.nets.iter().map(|n| (&n.name, &n.span)));
+        let old = previous.as_ref().filter(|o| o.module == inst.module_name);
+        let reuse = old.is_some_and(|o| {
+            let spans = &o.topology.spans;
+            let Some(ids) = o.bits.sig_ids.get(hier) else {
+                return false;
+            };
+            if !Arc::ptr_eq(&spans.names, &o.bits.sigs) {
+                return false;
+            }
+            // Require the same unique declarations in the same order. A
+            // repeated net declaration after its port adds no new anchor.
+            let mut seen = 0;
+            for (name, span) in declarations.clone() {
+                let Some(&id) = ids.get(name) else {
+                    return false;
+                };
+                if id as usize == seen {
+                    if spans.positions[seen] != *span {
+                        return false;
+                    }
+                    seen += 1;
+                } else if id as usize > seen {
+                    return false;
+                }
+            }
+            seen == spans.positions.len()
+        });
+        let mut fresh = BitGraph::new();
+        let mut positions = Vec::new();
+        let signals = if reuse {
+            old?.bits.sig_ids.get(hier)?
+        } else {
+            // Build the declaration anchors in signal order. Sharing their
+            // names avoids a second owned and sorted index per leaf.
+            let count = ir.ilm.ports.len() + ir.nets.len();
+            let mut ids = HashMap::with_capacity(count);
+            let mut names = Vec::with_capacity(count);
+            positions.reserve(count);
+            for (name, span) in declarations {
+                if let std::collections::hash_map::Entry::Vacant(entry) = ids.entry(name.clone()) {
+                    entry.insert(names.len() as u32);
+                    names.push((hier.clone(), name.clone()));
+                    positions.push(span.clone());
+                }
+            }
+            fresh.sigs = Arc::new(names);
+            fresh.sig_ids.entry(hier.clone()).or_insert(ids)
+        };
+        let mut loads = ir.loads.as_slice();
+        let mut assignments = Vec::with_capacity(loads.len());
+        let mut wiring = Vec::with_capacity(loads.len());
+        let mut last_seq = 0;
+        let file = ir.source_file.to_ascii_lowercase();
+        let vhdl = file.ends_with(".vhd") || file.ends_with(".vhdl");
+        for drv in &ir.drivers {
+            let label = &drv.driver_hier;
+            let seq = driver_seq_id(label)?;
+            // Strictly increasing statement IDs and complete consumption prove
+            // this walk matches the general consumer lookup and stable line sort.
+            if seq <= last_seq {
+                return None;
+            }
+            last_seq = seq;
+            let count = loads.iter().take_while(|l| l.consumer == *label).count();
+            let (row, rest) = loads.split_at(count);
+            loads = rest;
+            if ((drv.is_sequential || row.is_empty()) && !signals.contains_key(&drv.target_net))
+                || !row.is_sorted_by_key(|l| l.span.start_line)
+            {
+                return None;
+            }
+            assignments.extend(row.iter().map(|load| Assignment { drv, load }));
+            scalar_wires(signals, lines, vhdl, drv, row, &mut wiring)?;
+        }
+        if !loads.is_empty() {
+            return None;
+        }
+        let pages = assignment_pages(&assignments, old.map_or(&[], |o| &o.topology.assignments));
+        let (bits, parts, spans) = if reuse {
+            let prior = previous.take()?;
+            (prior.bits, prior.parts, prior.topology.spans.clone())
+        } else {
+            let spans = Anchors {
+                names: Arc::clone(&fresh.sigs),
+                positions,
+            };
+            (fresh, Vec::new(), Arc::new(spans))
+        };
+        let mut leaf = Self {
+            module: inst.module_name.clone(),
+            bits,
+            parts,
+            wiring,
+            topology: Arc::new(FragmentTopology {
+                hier: hier.clone(),
+                assignments: pages,
+                edges: Vec::new(),
+                spans,
+            }),
+            local: Default::default(),
+        };
+        leaf.patch_edges(next);
+        if let Some(old) = previous.as_ref().filter(|o| o.module == inst.module_name) {
+            old.reuse_matching_parts(&mut leaf.parts, &leaf.bits, &leaf.topology.spans);
+        }
+        Some(leaf)
+    }
+
+    // A verified rewire preserves declared signals, driver IDs and the source
+    // line of each assignment. Only read the new consumers of changed drivers.
+    fn splice_leaf(
+        &mut self,
+        hier: &str,
+        ir: &ModuleIr,
+        lines: &[&str],
+        changes: &[(usize, std::ops::Range<usize>)],
+        proof: Option<DepthProof>,
+        next: &mut u64,
+    ) -> Option<()> {
+        if self.wiring.is_empty() {
+            return None;
+        }
+        let signals = self.bits.sig_ids.get(hier)?;
+        let mut pages = self.topology.assignments.clone();
+        let mut updates = Vec::with_capacity(changes.len());
+        let mut limit = self.wiring.len();
+        for (index, old) in changes.iter().rev() {
+            let drv = ir.drivers.get(*index)?;
+            if old.is_empty() || old.end > limit || drv.is_sequential {
+                return None;
+            }
+            limit = old.start;
+            let line = drv.span.start_line;
+            let start = ir.loads.partition_point(|l| l.span.start_line < line);
+            let end = start + ir.loads[start..].partition_point(|l| l.span.start_line == line);
+            let row = &ir.loads[start..end];
+            if row.is_empty() || row.iter().any(|l| l.consumer != drv.driver_hier) {
+                return None;
+            }
+            let mut wires = Vec::with_capacity(row.len());
+            scalar_wires(signals, lines, false, drv, row, &mut wires)?;
+            let driver = Arc::new(drv.clone());
+            let edges = row.iter().map(|load| StoredAssignment::new(&driver, load));
+            replace_edges(&mut pages, old.clone(), edges)?;
+            updates.push((old, wires));
+        }
+        let mut wiring = self.wiring.clone();
+        for (old, wires) in updates {
+            // A cycle through an output would have to include a new arc.
+            // A positive weight strictly increases the proven depth along it.
+            if matches!(proof, Some(DepthProof::Equal(_)))
+                && wires.iter().flatten().any(|&(_, _, weight)| weight == 0)
+            {
+                return None;
+            }
+            wiring.splice(old.clone(), wires);
+        }
+        match proof {
+            Some(DepthProof::Sink(max)) => {
+                scalar_depths(&wiring, vec![0; self.bits.sigs.len()], max)?;
+            }
+            Some(DepthProof::Equal(inputs)) => {
+                if scalar_depths(&self.wiring, inputs.clone(), u32::MAX)?
+                    != scalar_depths(&wiring, inputs, u32::MAX)?
+                {
+                    return None;
+                }
+            }
+            None => {}
+        }
+        self.wiring = wiring;
+        self.topology = Arc::new(FragmentTopology {
+            hier: hier.to_owned(),
+            assignments: pages,
+            edges: Vec::new(),
+            spans: Arc::clone(&self.topology.spans),
+        });
+        self.patch_edges(next);
+        Some(())
+    }
+
+    fn patch_edges(&mut self, next: &mut u64) {
+        // Signal IDs survive a rewire, but first use (and hence the cold bit
+        // traversal order) can change. Replay just integer endpoints in order.
+        let mut ids = vec![u32::MAX; self.bits.sigs.len()];
+        let mut vertices = Vec::with_capacity(self.bits.len());
+        let mut vertex = |sig: u32| {
+            let id = &mut ids[sig as usize];
+            if *id == u32::MAX {
+                *id = vertices.len() as u32;
+                vertices.push((sig, 0));
+            }
+            *id
+        };
+        let capacity = self.bits.sigs.len();
+        self.bits.adj.resize_with(capacity, Vec::new);
+        let mut counts = vec![0; capacity];
+        let mut changed = vec![false; capacity];
+        for &(src, dst, weight) in self.wiring.iter().flatten() {
+            let v = vertex(src) as usize;
+            let dst = vertex(dst);
+            let edges = &mut self.bits.adj[v];
+            let slot = counts[v];
+            let edge = (dst, weight);
+            if let Some(old) = edges.get_mut(slot) {
+                if *old != edge {
+                    *old = edge;
+                    changed[v] = true;
+                }
+            } else {
+                edges.push(edge);
+                changed[v] = true;
+            }
+            counts[v] += 1;
+        }
+        self.bits.adj.truncate(vertices.len());
+        if self.bits.bits != vertices {
+            self.bits.bits = vertices;
+            // Every cached part can refer to the previous vertex numbering.
+            changed.fill(true);
+        }
+        for (v, edges) in self.bits.adj.iter_mut().enumerate() {
+            if counts[v] < edges.len() {
+                edges.truncate(counts[v]);
+                changed[v] = true;
+            }
+        }
+        if !changed.contains(&true) {
+            return;
+        }
+        // A removal can split a component and an insertion can merge two.
+        // Only identical vertex sets with unchanged outgoing edges keep an ID.
+        let mut parts = self.bits.parts(next);
+        self.reuse_parts(&mut parts, |v| !changed[v]);
+        self.parts = parts;
+    }
+
+    fn reuse_matching_parts(&self, parts: &mut [Part], bits: &BitGraph, spans: &Anchors) {
+        self.reuse_parts(parts, |v| {
+            bits.node_sig(v as u32) == self.bits.node_sig(v as u32)
+                && bits.adj[v] == self.bits.adj[v]
+                && spans.at(bits, v) == self.topology.spans.at(&self.bits, v)
+        });
+    }
+
+    fn reuse_parts(&self, parts: &mut [Part], unchanged: impl Fn(usize) -> bool) {
+        let prior: HashMap<_, _> = self.parts.iter().map(|p| (p.vertices[0], p)).collect();
+        for part in parts {
+            if let Some(p) = prior.get(&part.vertices[0])
+                && p.vertices == part.vertices
+                && part.vertices.iter().copied().all(&unchanged)
+            {
+                part.id = p.id;
+            }
+        }
+    }
 }
 
 // In a fragment all intra-module assignments precede the binding edges.
 // Compare borrowed IR records before allocating path strings for every edge.
 // Pages are immutable across published, pending and undo snapshots.
 const EDGE_PAGE: usize = 256;
-type EdgePage = Arc<[GraphEdge]>;
+type EdgePage = Arc<[StoredAssignment]>;
 
 struct Assignment<'a> {
     drv: &'a BitDriverEdge,
     load: &'a BitLoadEdge,
 }
 
-impl Assignment<'_> {
-    fn kind(&self) -> EdgeKind {
-        if self.drv.is_sequential {
-            EdgeKind::SeqAssign
-        } else {
-            EdgeKind::CombAssign
+// Store the hierarchy once per fragment and share a driver's span and
+// statement label across all its operands. Only topology consumers need
+// the expanded GraphEdge strings.
+#[derive(Clone)]
+struct StoredAssignment {
+    driver: Arc<BitDriverEdge>,
+    source: Box<str>,
+    msb: u32,
+    lsb: u32,
+}
+
+impl StoredAssignment {
+    fn new(driver: &Arc<BitDriverEdge>, load: &BitLoadEdge) -> Self {
+        Self {
+            driver: Arc::clone(driver),
+            source: load.source_net.as_str().into(),
+            msb: load.msb,
+            lsb: load.lsb,
         }
     }
 
-    fn edge(&self, hier: &str) -> GraphEdge {
-        GraphEdge {
-            from_hier: hier.to_owned(),
-            from_net: self.load.source_net.clone(),
-            from_msb: self.load.msb,
-            from_lsb: self.load.lsb,
-            to_hier: hier.to_owned(),
-            to_net: self.drv.target_net.clone(),
-            to_msb: self.drv.msb,
-            to_lsb: self.drv.lsb,
-            kind: self.kind(),
-            span: self.drv.span.clone(),
-            label: strip_init_marker(&self.drv.driver_hier).0.to_owned(),
-        }
-    }
-
-    fn matches(&self, edge: &GraphEdge, hier: &str) -> bool {
-        edge.from_hier == hier
-            && edge.to_hier == hier
-            && edge.from_net == self.load.source_net
-            && edge.from_msb == self.load.msb
-            && edge.from_lsb == self.load.lsb
-            && edge.to_net == self.drv.target_net
-            && edge.to_msb == self.drv.msb
-            && edge.to_lsb == self.drv.lsb
-            && edge.kind == self.kind()
-            && edge.span == self.drv.span
-            && edge.label == strip_init_marker(&self.drv.driver_hier).0
+    fn matches(&self, assignment: &Assignment<'_>) -> bool {
+        self.driver.as_ref() == assignment.drv
+            && self.source.as_ref() == assignment.load.source_net
+            && self.msb == assignment.load.msb
+            && self.lsb == assignment.load.lsb
     }
 }
 
-fn assignment_pages(hier: &str, assignments: &[Assignment<'_>], old: &[EdgePage]) -> Vec<EdgePage> {
+fn assignment_edge(hier: &str, drv: &BitDriverEdge, net: &str, msb: u32, lsb: u32) -> GraphEdge {
+    GraphEdge {
+        from_hier: hier.to_owned(),
+        from_net: net.to_owned(),
+        from_msb: msb,
+        from_lsb: lsb,
+        to_hier: hier.to_owned(),
+        to_net: drv.target_net.clone(),
+        to_msb: drv.msb,
+        to_lsb: drv.lsb,
+        kind: if drv.is_sequential {
+            EdgeKind::SeqAssign
+        } else {
+            EdgeKind::CombAssign
+        },
+        span: drv.span.clone(),
+        label: strip_init_marker(&drv.driver_hier).0.to_owned(),
+    }
+}
+
+// One slot per word-level load. Sequential edges appear in RCA but have
+// no combinational arc. Store signal IDs, independent of bit traversal order.
+type Wire = Option<(u32, u32, u8)>;
+
+enum DepthProof {
+    // No combinational output. Every input starts at the previous worst
+    // arrival and all paths must fit within the remaining budget.
+    Sink(u32),
+    // Same depth on every signal, including all combinational outputs.
+    Equal(Vec<u32>),
+}
+
+// Require a topological assignment stream with contiguous drivers. A
+// forward or self reference requires the ordinary SCC/depth solver.
+fn scalar_depths(wiring: &[Wire], mut depth: Vec<u32>, budget: u32) -> Option<Vec<u32>> {
+    let mut last = None;
+    for &(_, dst, _) in wiring.iter().flatten() {
+        if last != Some(dst) && depth[dst as usize] == u32::MAX {
+            return None;
+        }
+        last = Some(dst);
+        depth[dst as usize] = u32::MAX;
+    }
+    for &(src, dst, weight) in wiring.iter().flatten() {
+        let arrival = depth[src as usize];
+        if src == dst || arrival == u32::MAX {
+            return None;
+        }
+        let candidate = arrival.checked_add(u32::from(weight))?;
+        if candidate > budget || candidate == u32::MAX {
+            return None;
+        }
+        let value = &mut depth[dst as usize];
+        if *value == u32::MAX || *value < candidate {
+            *value = candidate;
+        }
+    }
+    Some(depth)
+}
+
+fn scalar_wires(
+    signals: &HashMap<String, u32>,
+    lines: &[&str],
+    vhdl: bool,
+    drv: &BitDriverEdge,
+    row: &[BitLoadEdge],
+    out: &mut Vec<Wire>,
+) -> Option<()> {
+    if row.is_empty() {
+        return Some(());
+    }
+    if drv.is_sequential {
+        out.resize(out.len() + row.len(), None);
+        return Some(());
+    }
+    let dst = *signals.get(&drv.target_net)?;
+    let weight =
+        comb_assign_logic_weight(false, vhdl, lines, drv.span.start_line, drv.span.end_line);
+    for load in row {
+        if load.msb != 0 || load.lsb != 0 {
+            return None;
+        }
+        out.push(Some((*signals.get(&load.source_net)?, dst, weight)));
+    }
+    Some(())
+}
+
+// Rebuild only overlapping pages. Absorb a short neighbour on shrink so
+// repeated insertions and deletions cannot fragment the assignment stream.
+fn replace_edges(
+    pages: &mut Vec<EdgePage>,
+    range: std::ops::Range<usize>,
+    new: impl Iterator<Item = StoredAssignment>,
+) -> Option<()> {
+    let mut offset = 0;
+    let first = pages.iter().position(|p| {
+        if offset + p.len() > range.start {
+            true
+        } else {
+            offset += p.len();
+            false
+        }
+    })?;
+    let mut end = first;
+    let mut after = offset;
+    while after < range.end {
+        after += pages.get(end)?.len();
+        end += 1;
+    }
+    let mut chunk = pages[first][..range.start - offset].to_vec();
+    chunk.extend(new);
+    let last = &pages[end - 1];
+    chunk.extend_from_slice(&last[last.len() - (after - range.end)..]);
+    if chunk.len() < EDGE_PAGE / 2 && end < pages.len() {
+        chunk.extend_from_slice(&pages[end]);
+        end += 1;
+    }
+    let count = chunk.len().div_ceil(EDGE_PAGE);
+    let size = chunk.len().div_ceil(count);
+    let mut edges = chunk.into_iter();
+    pages.splice(
+        first..end,
+        (0..count).map(|_| edges.by_ref().take(size).collect::<EdgePage>()),
+    );
+    Some(())
+}
+
+fn assignment_pages(assignments: &[Assignment<'_>], old: &[EdgePage]) -> Vec<EdgePage> {
     let matches = |page: &EdgePage, chunk: &[Assignment<'_>]| {
-        page.len() == chunk.len()
-            && chunk
-                .iter()
-                .zip(page.iter())
-                .all(|(a, e)| a.matches(e, hier))
+        page.len() == chunk.len() && chunk.iter().zip(page.iter()).all(|(a, e)| e.matches(a))
     };
     // Adding an operand changes page alignment, but the remaining drivers
     // usually keep their labels and spans. Match whole pages from the end.
@@ -1271,18 +1710,52 @@ fn assignment_pages(hier: &str, assignments: &[Assignment<'_>], old: &[EdgePage]
         {
             pages.push(Arc::clone(page));
         } else {
-            pages.push(chunk.iter().map(|a| a.edge(hier)).collect());
+            let mut rows = Vec::with_capacity(chunk.len());
+            for operands in chunk.chunk_by(|a, b| std::ptr::eq(a.drv, b.drv)) {
+                let driver = Arc::new(operands[0].drv.clone());
+                rows.extend(
+                    operands
+                        .iter()
+                        .map(|a| StoredAssignment::new(&driver, a.load)),
+                );
+            }
+            pages.push(rows.into());
         }
     }
     pages.extend_from_slice(&old[tail..]);
     pages
 }
 
+// Scalar leaves share the bit graph's signal order. General fragments
+// can anchor external port bindings and inactive signals, and retain the
+// sorted key order of the general builder's declaration map.
+#[derive(Clone)]
+struct Anchors {
+    names: Arc<Vec<(String, String)>>,
+    positions: Vec<SourceSpan>,
+}
+
+impl Anchors {
+    fn at(&self, bits: &BitGraph, vertex: usize) -> Option<&SourceSpan> {
+        let id = bits.bits[vertex].0 as usize;
+        if Arc::ptr_eq(&self.names, &bits.sigs) {
+            return self.positions.get(id);
+        }
+        let index = self.names.binary_search(&bits.sigs[id]).ok()?;
+        self.positions.get(index)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&(String, String), &SourceSpan)> {
+        self.names.iter().zip(&self.positions)
+    }
+}
+
 #[derive(Clone)]
 struct FragmentTopology {
+    hier: String,
     assignments: Vec<EdgePage>,
     edges: Vec<GraphEdge>,
-    spans: BTreeMap<(String, String), SourceSpan>,
+    spans: Arc<Anchors>,
 }
 
 /// Immutable word-level connectivity in hierarchy traversal order. Ordinary
@@ -1303,10 +1776,13 @@ impl DeferredTopology {
         );
         for part in self.0 {
             for page in &part.assignments {
-                graph.edges.extend_from_slice(page);
+                graph.edges.extend(
+                    page.iter()
+                        .map(|e| assignment_edge(&part.hier, &e.driver, &e.source, e.msb, e.lsb)),
+                );
             }
             graph.edges.extend_from_slice(&part.edges);
-            for (key, span) in &part.spans {
+            for (key, span) in part.spans.iter() {
                 graph
                     .node_spans
                     .entry(key.clone())
@@ -1366,36 +1842,78 @@ impl BitGraph {
 // names from the instance fragments instead of building a second interner.
 type Node<'a> = (&'a str, &'a str, u32);
 
+// Only signals also named by another instance need interning at a region
+// boundary. Use the actual foreign keys (including black boxes and inouts),
+// not assumptions about the set of ports in a possibly incomplete design.
+fn shared_signals(instances: &HashMap<String, InstanceGraph>) -> HashMap<&str, Vec<bool>> {
+    let mut shared: HashMap<_, _> = instances
+        .iter()
+        .map(|(hier, f)| (hier.as_str(), vec![false; f.bits.sigs.len()]))
+        .collect();
+    for (hier, f) in instances {
+        for (other, nets) in &f.bits.sig_ids {
+            if hier == other {
+                continue;
+            }
+            let flags = shared.get_mut(hier.as_str()).unwrap();
+            for &id in nets.values() {
+                flags[id as usize] = true;
+            }
+            if let Some(local) = instances.get(other).and_then(|f| f.bits.sig_ids.get(other)) {
+                let flags = shared.get_mut(other.as_str()).unwrap();
+                for net in nets.keys() {
+                    if let Some(&id) = local.get(net) {
+                        flags[id as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    shared
+}
+
+type RegionPart<'a> = (&'a BitGraph, &'a Part, &'a [bool]);
+
 struct RegionGraph<'a> {
     nodes: Vec<Node<'a>>,
+    shared: Vec<u32>,
     adj: Vec<Vec<(u32, u8)>>,
 }
 
 impl<'a> RegionGraph<'a> {
-    fn merge(group: &[(&'a BitGraph, &Part)], remap: &mut Vec<u32>) -> Self {
-        let capacity = group.iter().map(|(_, p)| p.vertices.len()).sum();
-        let mut ids = HashMap::with_capacity(capacity);
+    fn merge(group: &[RegionPart<'a>], remap: &mut Vec<u32>) -> Self {
+        let capacity = group.iter().map(|(_, p, _)| p.vertices.len()).sum();
+        let mut ids = HashMap::new();
         let mut nodes = Vec::with_capacity(capacity);
         let mut adj = Vec::with_capacity(capacity);
-        for &(source, part) in group {
+        for &(source, part, shared) in group {
             if remap.len() < source.len() {
                 remap.resize(source.len(), 0);
             }
             for &v in &part.vertices {
                 let node = source.node_sig(v as u32);
-                remap[v] = *ids.entry(node).or_insert_with(|| {
-                    let id = nodes.len() as u32;
-                    nodes.push(node);
-                    adj.push(Vec::with_capacity(source.adj[v].len()));
-                    id
-                });
+                let id = nodes.len() as u32;
+                if shared[source.bits[v].0 as usize] {
+                    let existing = *ids.entry(node).or_insert(id);
+                    if existing != id {
+                        remap[v] = existing;
+                        continue;
+                    }
+                }
+                remap[v] = id;
+                nodes.push(node);
+                adj.push(Vec::with_capacity(source.adj[v].len()));
             }
             for &v in &part.vertices {
                 adj[remap[v] as usize]
                     .extend(source.adj[v].iter().map(|&(u, w)| (remap[u as usize], w)));
             }
         }
-        Self { nodes, adj }
+        Self {
+            nodes,
+            adj,
+            shared: ids.into_values().collect(),
+        }
     }
 
     fn len(&self) -> usize {
@@ -1420,7 +1938,11 @@ impl<'a> RegionGraph<'a> {
     }
 }
 
-type RegionIssues = (Vec<CombLoopIssue>, Vec<LogicDepthIssue>);
+struct RegionIssues {
+    loops: Vec<CombLoopIssue>,
+    depths: Vec<LogicDepthIssue>,
+    boundary: BoundaryDepth,
+}
 
 /// Persistent graph for a single workspace, policy, library and constraint
 /// configuration. Callers must invalidate modules changed since the last update.
@@ -1428,35 +1950,114 @@ type RegionIssues = (Vec<CombLoopIssue>, Vec<LogicDepthIssue>);
 pub struct IncrementalGraph {
     instances: HashMap<String, InstanceGraph>,
     solved: HashMap<Vec<u64>, RegionIssues>,
+    sink_budget: Option<u32>,
+    exact_depths: bool,
     next: u64,
 }
 
 impl IncrementalGraph {
+    /// Reuse findings for a verified internal scalar leaf rewire. The caller
+    /// guarantees unchanged port roles, declarations and inputs to clock,
+    /// reset and connectivity checks. A sink has only registered outputs.
+    pub fn try_rewire_leaf(
+        &mut self,
+        ir: &ModuleIr,
+        source: &str,
+        changes: &[(usize, std::ops::Range<usize>)],
+        sink: bool,
+        prior: &mut DeferredTopology,
+    ) -> bool {
+        let mut matches = self
+            .instances
+            .iter_mut()
+            .filter(|(_, f)| f.module == ir.module_name);
+        let Some((hier, fragment)) = matches.next() else {
+            return false;
+        };
+        if matches.next().is_some() || changes.is_empty() {
+            return false;
+        }
+        let mut slots = prior
+            .0
+            .iter_mut()
+            .filter(|f| Arc::ptr_eq(f, &fragment.topology));
+        let Some(slot) = slots.next() else {
+            return false;
+        };
+        if slots.next().is_some() {
+            return false;
+        }
+        let proof = if sink && let Some(budget) = self.sink_budget {
+            DepthProof::Sink(budget)
+        } else if self.exact_depths {
+            let Some(signals) = fragment.bits.sig_ids.get(hier) else {
+                return false;
+            };
+            let mut inputs = vec![0; fragment.bits.sigs.len()];
+            for region in self.solved.values() {
+                for (path, name, arrival) in &region.boundary.positive {
+                    if path == hier
+                        && let Some(&id) = signals.get(name)
+                    {
+                        inputs[id as usize] = *arrival;
+                    }
+                }
+            }
+            DepthProof::Equal(inputs)
+        } else {
+            return false;
+        };
+        let lines: Vec<_> = source.lines().collect();
+        if fragment
+            .splice_leaf(hier, ir, &lines, changes, Some(proof), &mut self.next)
+            .is_none()
+        {
+            return false;
+        }
+        *slot = Arc::clone(&fragment.topology);
+        true
+    }
+
     /// Move spans in unchanged fragments before replacing the edited module.
     pub fn relocate(&mut self, shift: vericore_ir::span::LineShift<'_>) {
         for fragment in self.instances.values_mut() {
             let part = &mut fragment.topology;
             // Arc::make_mut would otherwise copy every untouched hierarchy
             // fragment when the last published topology is still in use.
-            let affected = |page: &EdgePage| page.iter().any(|edge| shift.affects(&edge.span));
+            let affected =
+                |page: &EdgePage| page.iter().any(|edge| shift.affects(&edge.driver.span));
             if !part.assignments.iter().any(affected)
                 && !part.edges.iter().any(|edge| shift.affects(&edge.span))
-                && !part.spans.values().any(|span| shift.affects(span))
+                && !part.spans.positions.iter().any(|span| shift.affects(span))
             {
-                crate::relocate_fragment(&mut [], &mut BTreeMap::new(), &mut fragment.local, shift);
+                crate::relocate_fragment(&mut [], std::iter::empty(), &mut fragment.local, shift);
                 continue;
             }
             let part = Arc::make_mut(part);
             for page in &mut part.assignments {
                 if affected(page) {
-                    for edge in Arc::make_mut(page) {
-                        shift.apply(&mut edge.span);
+                    for group in
+                        Arc::make_mut(page).chunk_by_mut(|a, b| Arc::ptr_eq(&a.driver, &b.driver))
+                    {
+                        if shift.affects(&group[0].driver.span) {
+                            let mut moved = (*group[0].driver).clone();
+                            shift.apply(&mut moved.span);
+                            let driver = Arc::new(moved);
+                            for edge in group {
+                                edge.driver = Arc::clone(&driver);
+                            }
+                        }
                     }
                 }
             }
-            crate::relocate_fragment(&mut part.edges, &mut part.spans, &mut fragment.local, shift);
+            crate::relocate_fragment(
+                &mut part.edges,
+                &mut Arc::make_mut(&mut part.spans).positions,
+                &mut fragment.local,
+                shift,
+            );
         }
-        for (loops, depths) in self.solved.values_mut() {
+        for RegionIssues { loops, depths, .. } in self.solved.values_mut() {
             for issue in loops {
                 shift.apply(&mut issue.span);
             }
@@ -1510,6 +2111,41 @@ impl IncrementalGraph {
         dirty: &std::collections::BTreeSet<String>,
         obsolete: impl Fn() -> bool,
     ) -> Option<(crate::DesignGraph, DeferredTopology)> {
+        self.update_rewired_deferred(
+            irs,
+            ilms,
+            library,
+            constraints,
+            sources,
+            tops,
+            opts,
+            dirty,
+            &[],
+            obsolete,
+        )
+    }
+
+    /// Like update_deferred, with an optional complete list of changed
+    /// continuous assignment indices and their *old* load ranges. Only supply
+    /// this for an isolated scalar SV leaf with unchanged declarations, ILM,
+    /// driver order and line numbers, relative to the last completed update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_rewired_deferred(
+        &mut self,
+        irs: &BTreeMap<String, ModuleIr>,
+        ilms: &BTreeMap<String, LintIlm>,
+        library: Option<&vericore_libdb::LibDb>,
+        constraints: Option<&ConstraintSet>,
+        sources: &BTreeMap<String, String>,
+        tops: &[String],
+        opts: &GraphBuildOptions,
+        dirty: &std::collections::BTreeSet<String>,
+        rewires: &[(usize, std::ops::Range<usize>)],
+        obsolete: impl Fn() -> bool,
+    ) -> Option<(crate::DesignGraph, DeferredTopology)> {
+        self.sink_budget = None;
+        self.exact_depths = false;
+        let isolated = !rewires.is_empty() && dirty.len() == 1 && constraints.is_none();
         let mut topology = DeferredTopology::default();
         let top_modules = crate::resolve_top_modules(irs, constraints, tops);
         let nodes = crate::expand_hierarchy(&top_modules, irs);
@@ -1518,8 +2154,9 @@ impl IncrementalGraph {
             top_modules,
             ..Default::default()
         };
-        let mut active = HashMap::new();
-        let mut seen = HashSet::new();
+        let mut names = HashMap::with_capacity(nodes.len());
+        let mut repeated = Vec::new();
+        let mut seen = HashSet::with_capacity(nodes.len());
         for inst in &nodes {
             if obsolete() {
                 return None;
@@ -1527,85 +2164,106 @@ impl IncrementalGraph {
             let Some(ir) = irs.get(&inst.module_name) else {
                 continue;
             };
-            let previous = self.instances.remove(&inst.hier);
-            let cached = previous.as_ref().is_some_and(|old| {
+            if names
+                .insert(inst.hier.clone(), clean_module_name(&inst.module_name))
+                .is_some()
+            {
+                repeated.push(&inst.hier);
+            }
+            // Keep completed fragments in the cache on cancellation. The
+            // owner carries all dirty modules into the next generation.
+            let cached = self.instances.get(&inst.hier).is_some_and(|old| {
                 old.module == inst.module_name
                     && !dirty.contains(&inst.module_name)
-                    && !ir.instances.iter().any(|c| dirty.contains(&c.module_name))
+                    && (isolated || !ir.instances.iter().any(|c| dirty.contains(&c.module_name)))
             });
-            let fragment = if cached {
-                previous.expect("checked cached instance")
-            } else {
-                let mut bits = BitGraph::new();
-                let mut spans = BTreeMap::new();
-                let mut edges = vec![];
-                let mut assignments = Vec::with_capacity(ir.loads.len());
-                let one = std::slice::from_ref(inst);
-                add_instances(
-                    one,
-                    irs,
-                    ilms,
-                    constraints,
-                    &mut lines,
-                    opts,
-                    &mut edges,
-                    Some(&mut assignments),
-                    &mut spans,
-                    &mut bits,
-                );
-                let assignments = assignment_pages(
-                    &inst.hier,
-                    &assignments,
-                    previous
-                        .as_ref()
-                        .map_or(&[], |old| &old.topology.assignments),
-                );
-                // These lookup tables are build scratch. Cached fragments are
-                // traversed exclusively by vertex ID.
-                bits.sig_ids = HashMap::new();
-                bits.bit_ids = HashMap::new();
-                let mut parts = bits.parts(&mut self.next);
-                if let Some(old) = previous.filter(|old| old.module == inst.module_name) {
-                    // Even within a dirty instance, independent unchanged cones
-                    // keep their SCC/depth results. Vertex order is deterministic.
-                    // Reject reuse on a split, merge, remap or changed anchor.
-                    let prior: HashMap<_, _> =
-                        old.parts.iter().map(|p| (p.vertices[0], p)).collect();
-                    for part in &mut parts {
-                        if let Some(p) = prior.get(&part.vertices[0])
-                            && p.vertices == part.vertices
-                            && part.vertices.iter().all(|&v| {
-                                let key = &bits.sigs[bits.bits[v].0 as usize];
-                                bits.node_sig(v as u32) == old.bits.node_sig(v as u32)
-                                    && bits.adj[v] == old.bits.adj[v]
-                                    && spans.get(key) == old.topology.spans.get(key)
-                            })
-                        {
-                            part.id = p.id;
-                        }
+            if !cached {
+                let mut previous = self.instances.remove(&inst.hier);
+                let scalar = if constraints.is_none() && ir.instances.is_empty() {
+                    let src = lines.get(&ir.source_file);
+                    if isolated
+                        && previous.as_mut().is_some_and(|old| {
+                            old.module == inst.module_name
+                                && old
+                                    .splice_leaf(&inst.hier, ir, src, rewires, None, &mut self.next)
+                                    .is_some()
+                        })
+                    {
+                        previous.take()
+                    } else {
+                        InstanceGraph::scalar_leaf(&mut previous, inst, ir, src, &mut self.next)
                     }
-                }
-                let mut local = crate::GraphIssues::default();
+                } else {
+                    None
+                };
+                let mut fragment = if let Some(leaf) = scalar {
+                    leaf
+                } else {
+                    let mut bits = BitGraph::new();
+                    let mut spans = BTreeMap::new();
+                    let mut edges = vec![];
+                    let mut assignments = Vec::with_capacity(ir.loads.len());
+                    let one = std::slice::from_ref(inst);
+                    add_instances(
+                        one,
+                        irs,
+                        ilms,
+                        constraints,
+                        &mut lines,
+                        opts,
+                        &mut edges,
+                        Some(&mut assignments),
+                        &mut spans,
+                        &mut bits,
+                    );
+                    let assignments = assignment_pages(
+                        &assignments,
+                        previous
+                            .as_ref()
+                            .map_or(&[], |old| &old.topology.assignments),
+                    );
+                    // Keep name lookups for boundary joins. Per-bit lookup is build scratch.
+                    bits.bit_ids = HashMap::new();
+                    let mut parts = bits.parts(&mut self.next);
+                    let (names, positions) = spans.into_iter().unzip();
+                    let spans = Anchors {
+                        names: Arc::new(names),
+                        positions,
+                    };
+                    if let Some(old) = previous.filter(|old| old.module == inst.module_name) {
+                        // Even within a dirty instance, independent unchanged cones
+                        // keep their SCC/depth results. Vertex order is deterministic.
+                        // Reject reuse on a split, merge, remap or changed anchor.
+                        old.reuse_matching_parts(&mut parts, &bits, &spans);
+                    }
+                    InstanceGraph {
+                        module: inst.module_name.clone(),
+                        bits,
+                        wiring: Vec::new(),
+                        parts,
+                        topology: Arc::new(FragmentTopology {
+                            hier: inst.hier.clone(),
+                            assignments,
+                            edges,
+                            spans: Arc::new(spans),
+                        }),
+                        local: crate::GraphIssues::default(),
+                    }
+                };
                 if constraints.is_none() {
+                    let one = std::slice::from_ref(inst);
+                    let mut local = crate::GraphIssues::default();
                     crate::connectivity::analyze_connectivity(
                         one, irs, ilms, library, None, &mut lines, &mut local,
                     );
                     crate::clk_rst::analyze_clock_reset_hygiene(
                         one, irs, ilms, library, None, &mut lines, &mut local,
                     );
+                    fragment.local = local;
                 }
-                InstanceGraph {
-                    module: inst.module_name.clone(),
-                    bits,
-                    parts,
-                    topology: Arc::new(FragmentTopology {
-                        assignments,
-                        edges,
-                        spans,
-                    }),
-                    local,
-                }
-            };
+                self.instances.insert(inst.hier.clone(), fragment);
+            }
+            let fragment = &self.instances[&inst.hier];
             topology.0.push(fragment.topology.clone());
             if constraints.is_none() && seen.insert(&inst.module_name) {
                 macro_rules! append {
@@ -1627,9 +2285,10 @@ impl IncrementalGraph {
                     const_flops
                 );
             }
-            active.insert(inst.hier.clone(), fragment);
         }
-        self.instances = active;
+        if self.instances.len() > names.len() {
+            self.instances.retain(|hier, _| names.contains_key(hier));
+        }
         if constraints.is_some() {
             crate::connectivity::analyze_connectivity(
                 &nodes,
@@ -1650,24 +2309,34 @@ impl IncrementalGraph {
                 &mut result.issues,
             );
         }
+        let mut shared = shared_signals(&self.instances);
         let mut regions = Regions::default();
         let mut boundary = HashMap::new();
         let mut parts = Vec::new();
-        let mut names = HashMap::new();
+        // Repeated roots can refer to the same fragment more than once.
+        for hier in repeated {
+            if let Some(flags) = shared.get_mut(hier.as_str()) {
+                flags.fill(true);
+            }
+        }
         for inst in &nodes {
             let Some(fragment) = self.instances.get(&inst.hier) else {
                 continue;
             };
-            names.insert(inst.hier.clone(), clean_module_name(&inst.module_name));
+            let flags = shared[inst.hier.as_str()].as_slice();
             for part in &fragment.parts {
                 let key = regions.add();
                 for &v in &part.vertices {
-                    let sig = &fragment.bits.sigs[fragment.bits.bits[v].0 as usize];
+                    let id = fragment.bits.bits[v].0 as usize;
+                    if !flags[id] {
+                        continue;
+                    }
+                    let sig = &fragment.bits.sigs[id];
                     if let Some(other) = boundary.insert(sig, key) {
                         regions.join(key, other);
                     }
                 }
-                parts.push((&fragment.bits, part));
+                parts.push((&fragment.bits, part, flags));
             }
         }
         let mut groups = BTreeMap::new();
@@ -1684,7 +2353,7 @@ impl IncrementalGraph {
             let index = spans.get_or_init(|| {
                 let mut index = HashMap::new();
                 for part in &topology.0 {
-                    for (name, span) in &part.spans {
+                    for (name, span) in part.spans.iter() {
                         index.entry(name).or_insert(span);
                     }
                 }
@@ -1693,25 +2362,47 @@ impl IncrementalGraph {
             index.get(key).copied().cloned()
         };
         let mut solved = HashMap::new();
+        let mut arrival = 0;
+        let mut has_inout = false;
         let mut remap = Vec::new();
         for group in groups.into_values() {
             if obsolete() {
                 return None;
             }
-            let key: Vec<_> = group.iter().map(|(_, p)| p.id).collect();
+            let key: Vec<_> = group.iter().map(|(_, p, _)| p.id).collect();
             let issues = self.solved.remove(&key).unwrap_or_else(|| {
                 let bits = RegionGraph::merge(&group, &mut remap);
                 solve(bits, &names, &lookup, opts.max_logic_depth)
             });
-            result.issues.comb_loops.extend_from_slice(&issues.0);
-            result.issues.logic_depth.extend_from_slice(&issues.1);
+            arrival = arrival.max(issues.boundary.worst);
+            has_inout |= issues.boundary.has_inout;
+            result.issues.comb_loops.extend_from_slice(&issues.loops);
+            result.issues.logic_depth.extend_from_slice(&issues.depths);
             solved.insert(key, issues);
         }
         self.solved = solved;
+        if constraints.is_none() && result.issues.comb_loops.is_empty() {
+            // Inout bounces are omitted from Kahn's pass. Their depths
+            // cannot prove absence of a new cycle across a port boundary.
+            self.exact_depths = !has_inout && opts.max_logic_depth != 0;
+            if result.issues.logic_depth.is_empty() {
+                self.sink_budget = Some(if opts.max_logic_depth == 0 {
+                    u32::MAX
+                } else {
+                    opts.max_logic_depth.saturating_sub(arrival)
+                });
+            }
+        }
+        // Match the cold (instance, net) order even when one instance
+        // name is a prefix of another, or the net itself contains a dot.
+        fn depth_key(issue: &LogicDepthIssue) -> (&str, &str) {
+            let len = issue.hier_path.len() - issue.net.len() - 1;
+            (&issue.hier_path[..len], &issue.net)
+        }
         result
             .issues
             .logic_depth
-            .sort_by(|a, b| a.hier_path.cmp(&b.hier_path));
+            .sort_by(|a, b| depth_key(a).cmp(&depth_key(b)));
         Some((result, topology))
     }
 }

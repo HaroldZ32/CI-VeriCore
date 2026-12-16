@@ -385,18 +385,23 @@ pub fn scan_file_l1(
     module_hint: Option<&str>,
     policy: &PolicyConfig,
 ) -> Vec<RuleFinding> {
-    scan_tokens_l1(file_path, source, module_hint, policy, &tokenize_sv(source))
+    scan_tokens_l1(
+        file_path,
+        &source.lines().collect::<Vec<_>>(),
+        module_hint,
+        policy,
+        &tokenize_sv(source),
+    )
 }
 
 pub(crate) fn scan_tokens_l1(
     file_path: &str,
-    source: &str,
+    lines: &[&str],
     module_hint: Option<&str>,
     policy: &PolicyConfig,
     tokens: &[Token],
 ) -> Vec<RuleFinding> {
     let mut findings = Vec::new();
-    let lines: Vec<&str> = source.lines().collect();
     let scope = module_hint.unwrap_or("");
 
     // 1. VC-L1-LINE-STYLE
@@ -457,8 +462,11 @@ pub(crate) fn scan_tokens_l1(
                 }
             }
 
-            let char_len = trimmed_cr.chars().count();
-            if policy.style.max_line_length > 0 && char_len > policy.style.max_line_length {
+            if policy.style.max_line_length > 0 && trimmed_cr.len() > policy.style.max_line_length {
+                let char_len = trimmed_cr.chars().count();
+                if char_len <= policy.style.max_line_length {
+                    continue;
+                }
                 let start_col = (policy.style.max_line_length + 1) as u32;
                 let end_col = char_len as u32;
                 let span = SourceSpan::clamped(file_path, line_no, start_col, line_no, end_col);

@@ -84,6 +84,19 @@ impl RuleEngine {
         self.evaluate_group(modules, Some(source), Some(cache.tokens(source)))
     }
 
+    /// Evaluate a verified scalar leaf using a source view that elides
+    /// only plain wire declarations and continuous assignments with no
+    /// literals, directives, comments or other statement types. Retain the
+    /// complete source for line style, fingerprints and positional checks.
+    pub fn evaluate_sv_rewire(
+        &self,
+        ir: &ModuleIr,
+        source: &str,
+        view: &str,
+    ) -> BTreeMap<String, Vec<RuleFinding>> {
+        self.evaluate_group(&[ir], Some(source), Some(&tokenize_sv(view)))
+    }
+
     fn evaluate_group(
         &self,
         modules: &[&ModuleIr],
@@ -158,7 +171,7 @@ impl RuleEngine {
                 if let Some(owner) = file_owner {
                     findings.extend(scan_tokens_l1(
                         &ir.source_file,
-                        src,
+                        source_lines,
                         Some(owner),
                         &self.policy,
                         tokens,

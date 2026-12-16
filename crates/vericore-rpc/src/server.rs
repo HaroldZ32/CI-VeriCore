@@ -1,6 +1,8 @@
 //! Unified LSP 3.17 + `vericore/*` JSON-RPC 2.0 request/notification dispatcher.
 
-use crate::analysis::{Delta, GraphInputs, Inputs, Worker};
+use crate::analysis::{Delta, GraphInputs, Inputs, ResultSet, Worker};
+use crate::diagnostics::{Publication, diagnostic, publication, range};
+use crate::framing::Outgoing;
 use crate::sarif::export_sarif_with_clusters;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -97,9 +99,50 @@ impl ServerConfig {
     }
 }
 
-struct PreparedUnit {
-    edit: vericore_db::PreparedEdit,
-    findings: Option<BTreeMap<String, Vec<RuleFinding>>>,
+// Resolve complete diagnostic pages after attaching document versions.
+// Synchronous clients need a Value, streams can encode borrowed records once.
+enum Response {
+    Json(Value),
+    File {
+        path: PathBuf,
+        tier: u8,
+        version: Option<i64>,
+    },
+}
+
+impl Response {
+    fn file(path: &Path, tier: u8) -> Self {
+        Self::File {
+            path: path.to_owned(),
+            tier,
+            version: None,
+        }
+    }
+
+    fn path(&self) -> Option<PathBuf> {
+        match self {
+            Self::File { path, .. } => Some(path.clone()),
+            Self::Json(v) => v
+                .pointer("/params/uri")
+                .and_then(Value::as_str)
+                .and_then(uri_to_path),
+        }
+    }
+
+    fn set_version(&mut self, v: i64) {
+        match self {
+            Self::File { version, .. } => *version = Some(v),
+            Self::Json(value) => value["params"]["version"] = json!(v),
+        }
+    }
+}
+
+enum PreparedUnit {
+    Full {
+        edit: Box<vericore_db::PreparedEdit>,
+        findings: Option<BTreeMap<String, Vec<RuleFinding>>>,
+    },
+    Leaf(Arc<vericore_db::LeafEdit>),
 }
 
 struct PendingEdit {
@@ -130,10 +173,10 @@ pub struct VeriCoreServer {
     vcilm_archives: Vec<VcIlmArchive>,
     db: Option<VeriCoreDb>,
     index: SymbolIndex,
-    design_graph: DesignGraph,
+    design_graph: Arc<DesignGraph>,
     topology: Option<vericore_graph::DeferredTopology>,
     module_findings: BTreeMap<String, Vec<RuleFinding>>,
-    l3_findings: Vec<RuleFinding>,
+    l3_findings: Arc<Vec<RuleFinding>>,
     l3_by_file: HashMap<String, Vec<usize>>,
     clusters: Vec<RootCauseCluster>,
     finding_clusters: BTreeMap<usize, String>,
@@ -150,7 +193,7 @@ pub struct VeriCoreServer {
     stream: Option<u64>,
     worker: Option<Worker>,
     scheduled: Option<(u64, u64)>,
-    completed_push: Option<(u64, u64, Vec<Value>)>,
+    completed_push: Option<(u64, u64, Vec<Outgoing>)>,
     dirty_graph: BTreeSet<String>,
     specialization_deps: BTreeSet<String>,
     overlay_keys: BTreeSet<String>,
@@ -200,10 +243,10 @@ impl VeriCoreServer {
             vcilm_archives: Vec::new(),
             db: None,
             index: SymbolIndex::default(),
-            design_graph: DesignGraph::default(),
+            design_graph: Arc::default(),
             topology: None,
             module_findings: BTreeMap::new(),
-            l3_findings: Vec::new(),
+            l3_findings: Arc::default(),
             l3_by_file: HashMap::new(),
             clusters: Vec::new(),
             finding_clusters: BTreeMap::new(),
@@ -258,55 +301,68 @@ impl VeriCoreServer {
         text: &str,
         preview: Option<vericore_db::ModulePreview>,
         needs_syntax: bool,
+        leaf: Option<vericore_db::LeafEdit>,
     ) {
         let Some(db) = &mut self.db else { return };
-        let target = match &preview {
-            Some(p) => &p.ir.module_name,
-            None => match db.large_single_module(&path, text) {
-                Some(name) => name,
-                None => return,
-            },
-        };
         let (syntax, early) = mpsc::channel();
-        let Some(compile) = db.prepare_editor_unit(
-            &path,
-            text.to_owned(),
-            target,
-            needs_syntax.then_some(syntax),
-        ) else {
-            return;
-        };
-        let undo = db.take_editor_undo(&path, text);
-        let retired = db.retire_editor_history();
-        let lock = self.unit_lock.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let token = cancel.clone();
         let (tx, result) = mpsc::channel();
-        let source = self.constraints.is_none().then(|| text.to_owned());
-        let policy = self.policy.clone();
-        if std::thread::Builder::new()
-            .name("vericore-unit".into())
-            .spawn(move || {
-                // Bound memory while a superseded Slang call runs to completion.
-                let Ok(mut tokens) = lock.lock() else { return };
-                let Some(edit) = undo.or_else(|| compile(&token)) else {
-                    return;
-                };
-                if token.load(Ordering::Acquire) {
-                    return;
-                }
-                let findings = source.as_deref().and_then(|src| {
-                    let modules = edit.complete_modules()?;
-                    Some(RuleEngine::new(policy).evaluate_cached_sv(&modules, src, &mut tokens))
-                });
-                let _ = tx.send(Some(PreparedUnit { edit, findings }));
-                // Keep reclamation off the index owner. The unit lock also
-                // bounds the lifetime of discarded IR during typing bursts.
-                drop(retired);
-            })
-            .is_err()
-        {
-            return;
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(edit) = leaf {
+            // Use the same supersession and commit path as a completed
+            // background job. A newer edit can still discard these rows.
+            let _ = tx.send(Some(PreparedUnit::Leaf(Arc::new(edit))));
+        } else {
+            let target = match &preview {
+                Some(p) => &p.ir.module_name,
+                None => match db.large_single_module(&path, text) {
+                    Some(name) => name,
+                    None => return,
+                },
+            };
+            let Some(compile) = db.prepare_editor_unit(
+                &path,
+                text.to_owned(),
+                target,
+                needs_syntax.then_some(syntax),
+            ) else {
+                return;
+            };
+            let undo = db.take_editor_undo(&path, text);
+            let retired = db.retire_editor_history();
+            let lock = self.unit_lock.clone();
+            let token = cancel.clone();
+            let source = self.constraints.is_none().then(|| text.to_owned());
+            let policy = self.policy.clone();
+            if std::thread::Builder::new()
+                .name("vericore-unit".into())
+                .spawn(move || {
+                    // Bound memory while a superseded Slang call runs to completion.
+                    let Ok(mut tokens) = lock.lock() else { return };
+                    if token.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(edit) = undo.or_else(|| compile(&token)) else {
+                        return;
+                    };
+                    if token.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let findings = source.as_deref().and_then(|src| {
+                        let modules = edit.complete_modules()?;
+                        Some(RuleEngine::new(policy).evaluate_cached_sv(&modules, src, &mut tokens))
+                    });
+                    let _ = tx.send(Some(PreparedUnit::Full {
+                        edit: Box::new(edit),
+                        findings,
+                    }));
+                    // Keep reclamation off the index owner. The unit lock also
+                    // bounds the lifetime of discarded IR during typing bursts.
+                    drop(retired);
+                })
+                .is_err()
+            {
+                return;
+            }
         }
         let key = normalize_file_key(&path);
         // Defer sibling relocation with the rest of the transient index.
@@ -365,7 +421,7 @@ impl VeriCoreServer {
         }
     }
 
-    fn finish_preparation(&mut self, wait: bool) -> Vec<Value> {
+    fn finish_preparation(&mut self, wait: bool) -> Vec<Response> {
         let Some(job) = self.preparing.as_ref() else {
             return Vec::new();
         };
@@ -425,14 +481,9 @@ impl VeriCoreServer {
         out
     }
 
-    fn tag_version(&self, n: &mut Value) {
-        if let Some(v) = n
-            .pointer("/params/uri")
-            .and_then(Value::as_str)
-            .and_then(uri_to_path)
-            .and_then(|p| self.versions.get(&p))
-        {
-            n["params"]["version"] = json!(v);
+    fn tag_version(&self, n: &mut Response) {
+        if let Some(v) = n.path().and_then(|p| self.versions.get(&p)) {
+            n.set_version(*v);
         }
     }
 
@@ -444,7 +495,7 @@ impl VeriCoreServer {
         stream: u64,
         msg: Option<Value>,
         cancelled: &AtomicBool,
-    ) -> (Vec<Value>, bool, bool) {
+    ) -> (Vec<Outgoing>, bool, bool) {
         self.stream = Some(stream);
         let mut out = Vec::new();
         let mut exit = false;
@@ -506,7 +557,11 @@ impl VeriCoreServer {
                             .and_then(uri_to_path)
                             != self.preview_path))
             {
-                out.extend(self.finish_preparation(true));
+                out.extend(
+                    self.finish_preparation(true)
+                        .into_iter()
+                        .map(|r| self.stream_response(r)),
+                );
             }
             if requires_snapshot(method) && self.scheduled.is_some_and(|(owner, _)| owner == stream)
             {
@@ -514,7 +569,7 @@ impl VeriCoreServer {
             }
             let before = self.revision;
             let closing = method == "textDocument/didClose";
-            let (mut responses, done) = self.handle_cancellable(msg, cancelled);
+            let (mut responses, done) = self.dispatch(msg, cancelled);
             if editing || reset {
                 for n in &mut responses {
                     self.tag_version(n);
@@ -523,11 +578,7 @@ impl VeriCoreServer {
             exit = done;
             if editing && self.revision != before && self.db.is_some() {
                 for notification in responses.iter().filter(|_| !closing) {
-                    if let Some(path) = notification
-                        .pointer("/params/uri")
-                        .and_then(Value::as_str)
-                        .and_then(uri_to_path)
-                    {
+                    if let Some(path) = notification.path() {
                         self.deliver.insert(path);
                     }
                 }
@@ -537,9 +588,13 @@ impl VeriCoreServer {
                     self.deliver.clear();
                 }
             }
-            out.extend(responses);
+            out.extend(responses.into_iter().map(|r| self.stream_response(r)));
         } else if self.preparing.as_ref().is_some_and(|p| p.stream == stream) {
-            out.extend(self.finish_preparation(false));
+            out.extend(
+                self.finish_preparation(false)
+                    .into_iter()
+                    .map(|r| self.stream_response(r)),
+            );
         } else if self.scheduled.is_some_and(|(owner, _)| owner == stream) {
             out.extend(self.poll_design(false));
         }
@@ -612,7 +667,7 @@ impl VeriCoreServer {
         if starting {
             let (sources, options) = self.graph_sources();
             let specialized = self.specialized_inputs();
-            self.start_worker(sources, options, Default::default(), specialized);
+            self.start_worker(sources, options, Default::default(), specialized, None);
         }
         let replace = !starting
             && self.dirty_graph.iter().any(|name| {
@@ -662,7 +717,7 @@ impl VeriCoreServer {
         self.scheduled = Some((stream, self.revision));
     }
 
-    fn poll_design(&mut self, wait: bool) -> Vec<Value> {
+    fn poll_design(&mut self, wait: bool) -> Vec<Outgoing> {
         let Some((_, generation)) = self.scheduled else {
             return vec![];
         };
@@ -674,6 +729,14 @@ impl VeriCoreServer {
         let mut targets = BTreeSet::new();
         match result {
             Ok(None) => return vec![],
+            Ok(Some(result)) if Arc::ptr_eq(&self.l3_findings, &result.findings) => {
+                // The graph worker proved unchanged L3 findings, including
+                // source fingerprints. Never keep materialized obsolete edges.
+                self.scheduled = None;
+                self.topology = Some(result.topology);
+                self.design_graph = result.graph;
+                self.refresh_evaluated_findings();
+            }
             Ok(Some(result)) => {
                 self.scheduled = None;
                 let previous = std::mem::take(&mut self.l3_findings);
@@ -712,11 +775,9 @@ impl VeriCoreServer {
         targets
             .into_iter()
             .map(|path| {
-                let mut notification = self.build_publish_notification_for_file(&path, 1);
-                if let Some(version) = self.versions.get(&path) {
-                    notification["params"]["version"] = json!(version);
-                }
-                notification
+                let notification =
+                    self.file_publication(&path, 1, self.versions.get(&path).copied());
+                Outgoing::Notification(serde_json::to_vec(&notification))
             })
             .collect()
     }
@@ -727,11 +788,20 @@ impl VeriCoreServer {
         options: GraphBuildOptions,
         cache: vericore_graph::IncrementalGraph,
         specialized: Option<GraphInputs>,
+        initial: Option<ResultSet>,
     ) {
-        let (irs, ilms) =
-            specialized.unwrap_or_else(|| (self.index.irs.clone(), self.index.ilms.clone()));
+        let (irs, ilms) = specialized.unwrap_or_else(|| {
+            let irs = self
+                .index
+                .irs
+                .iter()
+                .map(|(name, ir)| (name.clone(), crate::analysis::graph_input(ir)))
+                .collect();
+            (irs, self.index.ilms.clone())
+        });
         self.worker = Worker::start(Inputs {
             cache,
+            initial,
             irs,
             ilms,
             sources,
@@ -744,11 +814,40 @@ impl VeriCoreServer {
         .ok();
     }
 
+    fn stream_response(&self, response: Response) -> Outgoing {
+        match response {
+            Response::Json(value) => Outgoing::Json(value),
+            Response::File {
+                path,
+                tier,
+                version,
+            } => Outgoing::Notification(serde_json::to_vec(
+                &self.file_publication(&path, tier, version),
+            )),
+        }
+    }
+
     pub(crate) fn handle_cancellable(
         &mut self,
         msg: Value,
         cancelled: &AtomicBool,
     ) -> (Vec<Value>, bool) {
+        let (responses, done) = self.dispatch(msg, cancelled);
+        let values = responses
+            .into_iter()
+            .map(|response| match response {
+                Response::Json(value) => value,
+                Response::File {
+                    path,
+                    tier,
+                    version,
+                } => json!(self.file_publication(&path, tier, version)),
+            })
+            .collect();
+        (values, done)
+    }
+
+    fn dispatch(&mut self, msg: Value, cancelled: &AtomicBool) -> (Vec<Response>, bool) {
         if cancelled.load(Ordering::Acquire) {
             return (Vec::new(), false);
         }
@@ -756,7 +855,11 @@ impl VeriCoreServer {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             if let Some(req_id) = id {
                 return (
-                    vec![rpc_error(req_id, -32600, "missing 'method' field")],
+                    vec![Response::Json(rpc_error(
+                        req_id,
+                        -32600,
+                        "missing 'method' field",
+                    ))],
                     false,
                 );
             }
@@ -995,7 +1098,14 @@ impl VeriCoreServer {
                 let changed = self.on_did_close(params);
                 let clear = params.pointer("/textDocument/uri").and_then(Value::as_str)
                     .map(|uri| json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[]}}));
-                (clear.into_iter().chain(changed).collect(), false)
+                (
+                    clear
+                        .into_iter()
+                        .map(Response::Json)
+                        .chain(changed)
+                        .collect(),
+                    false,
+                )
             }
 
             // ---------------- Standard LSP 3.17 Navigation & Editing ----------------
@@ -1083,11 +1193,11 @@ impl VeriCoreServer {
             _ => {
                 if let Some(req_id) = id {
                     (
-                        vec![rpc_error(
+                        vec![Response::Json(rpc_error(
                             req_id,
                             -32601,
                             &format!("method not found: {method}"),
-                        )],
+                        ))],
                         false,
                     )
                 } else {
@@ -1502,7 +1612,10 @@ impl VeriCoreServer {
         }))
     }
 
-    fn on_build_index(&mut self, static_lint: bool) -> (Result<Value, (i32, String)>, Vec<Value>) {
+    fn on_build_index(
+        &mut self,
+        static_lint: bool,
+    ) -> (Result<Value, (i32, String)>, Vec<Response>) {
         match self.build_workspace(static_lint) {
             Ok(summary) => {
                 let notifs = self.build_all_publish_notifications(1);
@@ -1549,7 +1662,7 @@ impl VeriCoreServer {
     fn on_reload_constraints(
         &mut self,
         params: &Value,
-    ) -> (Result<Value, (i32, String)>, Vec<Value>) {
+    ) -> (Result<Value, (i32, String)>, Vec<Response>) {
         self.jobs.stage("inputs");
         if let Err(error) = self.reload_inputs(params) {
             return (Err(error), Vec::new());
@@ -1569,7 +1682,7 @@ impl VeriCoreServer {
         )
     }
 
-    fn on_did_open(&mut self, params: &Value) -> Vec<Value> {
+    fn on_did_open(&mut self, params: &Value) -> Vec<Response> {
         let Some(td) = params.get("textDocument") else {
             return Vec::new();
         };
@@ -1592,12 +1705,12 @@ impl VeriCoreServer {
         if let Some(version) = self.versions.get(&path)
             && let Some(first) = notices.first_mut()
         {
-            first["params"]["version"] = json!(version);
+            first.set_version(*version);
         }
         notices
     }
 
-    fn on_did_change(&mut self, params: &Value, cancelled: &AtomicBool) -> Vec<Value> {
+    fn on_did_change(&mut self, params: &Value, cancelled: &AtomicBool) -> Vec<Response> {
         let Some(uri) = params
             .get("textDocument")
             .and_then(|t| t.get("uri"))
@@ -1622,16 +1735,31 @@ impl VeriCoreServer {
         self.open_buffers
             .insert(path.clone(), last_text.to_string());
         if let Some(stream) = self.stream
-            && let Some(db) = &self.db
+            && let Some(db) = &mut self.db
             && db.vcilm_archives().is_empty()
             && let Some(canon) = db.resolve_path(&path)
             && db.large_single_module(&canon, last_text).is_some()
         {
-            let prefix = db.preview_window(&canon, last_text);
+            let leaf = if self.constraints.is_none() && self.config.vhdl_files.is_empty() {
+                db.prepare_leaf_edit(&canon, last_text)
+            } else {
+                None
+            };
+            let prefix = match &leaf {
+                Some(edit) => Some((edit.preview().to_owned(), Vec::new())),
+                None => db.preview_window(&canon, last_text),
+            };
             if cancelled.load(Ordering::Acquire) {
                 return Vec::new();
             }
-            self.start_preparing(stream, canon.clone(), last_text, None, prefix.is_none());
+            self.start_preparing(
+                stream,
+                canon.clone(),
+                last_text,
+                None,
+                prefix.is_none(),
+                leaf,
+            );
             if self.preparing.is_some() {
                 self.revision += 1;
                 if let Some(worker) = &self.worker {
@@ -1678,7 +1806,7 @@ impl VeriCoreServer {
                 self.preview_path = Some(path.clone());
                 let notice = self.publish_edited_file(&canon, 1, Some((&preview, local)));
                 if let Some(stream) = self.stream {
-                    self.start_preparing(stream, canon, last_text, Some(preview), false);
+                    self.start_preparing(stream, canon, last_text, Some(preview), false, None);
                     if self.preparing.is_none() {
                         // A worker could not be started. Still complete the edit
                         // without requiring the client to request a snapshot.
@@ -1695,10 +1823,12 @@ impl VeriCoreServer {
             }
             self.apply_cancellable_buffer(&path, last_text, false, cancelled, None)
         };
-        if let Some(version) = params.pointer("/textDocument/version")
+        if let Some(version) = params
+            .pointer("/textDocument/version")
+            .and_then(Value::as_i64)
             && let Some(first) = notifications.first_mut()
         {
-            first["params"]["version"] = version.clone();
+            first.set_version(version);
         }
         notifications
     }
@@ -1708,19 +1838,19 @@ impl VeriCoreServer {
         path: &Path,
         source: Option<&str>,
         errors: &[vericore_ir::Diagnostic],
-    ) -> Value {
+    ) -> Response {
         let engine = RuleEngine::new(self.policy.clone());
         let mut findings = source
             .map(|src| engine.evaluate_file_tier0(&path.to_string_lossy(), src))
             .unwrap_or_default();
         engine.append_frontend_errors(&mut findings, errors.iter(), &[], self.constraints.as_ref());
-        let diagnostics = apply_waivers_owned(&self.waivers, findings)
-            .0
+        let (evals, _) = apply_waivers_owned(&self.waivers, findings);
+        let diagnostics = evals
             .iter()
             .filter(|e| e.waived_by.is_none())
-            .map(|e| evaluated_to_lsp_diag(e, 0, self.revision, None))
+            .map(|e| diagnostic(e, 0, self.revision, None))
             .collect();
-        publish_notification(path, diagnostics)
+        Response::Json(json!(publication(path_to_uri(path), None, diagnostics)))
     }
 
     fn commit_preview(
@@ -1748,11 +1878,11 @@ impl VeriCoreServer {
         let positions_only = unchanged && preview.trivia_after.is_some();
         if positions_only {
             if let Some(topology) = self.topology.take() {
-                topology.materialize(&mut self.design_graph);
+                topology.materialize(Arc::make_mut(&mut self.design_graph));
             }
-            self.design_graph.relocate(shift);
+            Arc::make_mut(&mut self.design_graph).relocate(shift);
             for &i in self.l3_by_file.get(&key).into_iter().flatten() {
-                let f = &mut self.l3_findings[i];
+                let f = &mut Arc::make_mut(&mut self.l3_findings)[i];
                 relocate_finding(f, shift);
             }
             self.findings_dirty = true;
@@ -1826,7 +1956,7 @@ impl VeriCoreServer {
         true
     }
 
-    fn on_did_save(&mut self, params: &Value) -> Vec<Value> {
+    fn on_did_save(&mut self, params: &Value) -> Vec<Response> {
         let Some(uri) = params
             .get("textDocument")
             .and_then(|t| t.get("uri"))
@@ -1863,7 +1993,7 @@ impl VeriCoreServer {
         Vec::new()
     }
 
-    fn on_did_close(&mut self, params: &Value) -> Vec<Value> {
+    fn on_did_close(&mut self, params: &Value) -> Vec<Response> {
         if let Some(uri) = params
             .get("textDocument")
             .and_then(|t| t.get("uri"))
@@ -1898,7 +2028,7 @@ impl VeriCoreServer {
 
     // Header edits can add or remove entire declarations. Rebuild the
     // navigation and lint snapshot only after every consumer has been updated.
-    fn refresh_header(&mut self, path: &Path, text: Option<&str>) -> Option<Vec<Value>> {
+    fn refresh_header(&mut self, path: &Path, text: Option<&str>) -> Option<Vec<Response>> {
         let db = self.db.as_mut()?;
         let header = db.included_header(path)?;
         let refresh = (|| {
@@ -1916,8 +2046,10 @@ impl VeriCoreServer {
         let files = match refresh {
             Ok(files) => files,
             Err(err) => {
-                return Some(vec![json!({"jsonrpc":"2.0","method":"window/logMessage",
-                "params":{"type":1,"message":err.to_string()}})]);
+                return Some(vec![Response::Json(
+                    json!({"jsonrpc":"2.0","method":"window/logMessage",
+                "params":{"type":1,"message":err.to_string()}}),
+                )]);
             }
         };
         self.recompute_all_findings();
@@ -1928,7 +2060,7 @@ impl VeriCoreServer {
             text.map(|_| path.to_owned())
                 .into_iter()
                 .chain(targets)
-                .map(|p| self.build_publish_notification_for_file(&p, 2))
+                .map(|p| Response::file(&p, 2))
                 .collect(),
         )
     }
@@ -1938,7 +2070,7 @@ impl VeriCoreServer {
         path: &Path,
         text: &str,
         refresh_l3_graph: bool,
-    ) -> Vec<Value> {
+    ) -> Vec<Response> {
         self.apply_cancellable_buffer(path, text, refresh_l3_graph, &AtomicBool::new(false), None)
     }
 
@@ -1949,7 +2081,7 @@ impl VeriCoreServer {
         refresh_l3_graph: bool,
         cancelled: &AtomicBool,
         prepared: Option<PreparedUnit>,
-    ) -> Vec<Value> {
+    ) -> Vec<Response> {
         self.revision += 1;
         let file_key = normalize_file_key(path);
 
@@ -1966,13 +2098,33 @@ impl VeriCoreServer {
             let old_modules = db.dag().file_to_modules.get(&canon).cloned();
             let provisional = prepared.is_some();
             let mut prepared_findings = None;
-            let result = if let Some(ready) = prepared {
-                prepared_findings = ready.findings;
-                db.accept_editor_edit(&canon, text, ready.edit, refresh_l3_graph)
-            } else if refresh_l3_graph {
-                db.apply_file_edit(&canon, text)
-            } else {
-                db.apply_buffer_edit_cancellable(&canon, text, cancelled)
+            let mut leaf = None;
+            let result = match prepared {
+                Some(PreparedUnit::Full { edit, findings }) => {
+                    prepared_findings = findings;
+                    db.accept_editor_edit(&canon, text, *edit, refresh_l3_graph)
+                }
+                pending => {
+                    let accepted = if let Some(PreparedUnit::Leaf(edit)) = pending {
+                        match db.accept_leaf_edit(&canon, text, &edit, refresh_l3_graph) {
+                            Ok(Some(report)) => {
+                                leaf = Some(edit);
+                                Some(Ok(report))
+                            }
+                            Ok(None) => None,
+                            Err(e) => Some(Err(e)),
+                        }
+                    } else {
+                        None
+                    };
+                    accepted.unwrap_or_else(|| {
+                        if refresh_l3_graph {
+                            db.apply_file_edit(&canon, text)
+                        } else {
+                            db.apply_buffer_edit_cancellable(&canon, text, cancelled)
+                        }
+                    })
+                }
             };
             if let Ok(edit_report) = result {
                 if edit_report.tier == EditTier::NoOp && cancelled.load(Ordering::Acquire) {
@@ -2007,7 +2159,7 @@ impl VeriCoreServer {
                 // its siblings have already moved. A parent whose only delta
                 // is a replicated frontend diagnostic needs no reindex or SCC work.
                 let mut changed = edit_report.reelaborated_modules.clone();
-                if provisional && incremental {
+                if provisional && incremental && leaf.is_none() {
                     changed.retain(|name| {
                         if let Some(ir) = db.get_ir(name)
                             && let Some(old) = self.index.irs.get_mut(name)
@@ -2036,14 +2188,20 @@ impl VeriCoreServer {
                     && let Some(ir) = db.get_ir(name)
                     && ir.instances.is_empty()
                 {
-                    let mut delta = Delta::default();
-                    delta
-                        .modules
-                        .insert(name.clone(), crate::analysis::graph_input(ir));
-                    delta
-                        .sources
-                        .insert(ir.source_file.clone(), text.to_owned());
-                    worker.submit(self.revision, delta);
+                    if !leaf
+                        .as_ref()
+                        .is_some_and(|edit| worker.submit_leaf(self.revision, edit))
+                        && !worker.submit_undo(self.revision, ir, text)
+                    {
+                        let mut delta = Delta::default();
+                        delta
+                            .modules
+                            .insert(name.clone(), crate::analysis::graph_input(ir));
+                        delta
+                            .sources
+                            .insert(ir.source_file.clone(), text.to_owned());
+                        worker.submit(self.revision, delta);
+                    }
                     self.scheduled = Some((stream, self.revision));
                     self.dirty_graph.clear();
                     submitted = true;
@@ -2052,10 +2210,24 @@ impl VeriCoreServer {
                     if let Ok(new_idx) = SymbolIndex::build_from_db(db, &self.open_buffers) {
                         self.index = new_idx;
                     }
-                } else if !changed.is_empty() {
+                } else if !changed.is_empty()
+                    && !leaf
+                        .as_ref()
+                        .is_some_and(|edit| self.index.update_leaf(edit))
+                {
                     let _ = self
                         .index
                         .update_modules_from_db(db, &canon, text, &changed);
+                }
+                if let Some(edit) = &leaf
+                    && let Some(ir) = db.get_ir(edit.module())
+                {
+                    prepared_findings =
+                        Some(RuleEngine::new(self.policy.clone()).evaluate_sv_rewire(
+                            ir,
+                            text,
+                            edit.preview(),
+                        ));
                 }
 
                 if tier2 && !incremental {
@@ -2103,7 +2275,7 @@ impl VeriCoreServer {
 
                 return dirty_files
                     .iter()
-                    .map(|fp| self.build_publish_notification_for_file(fp, tier))
+                    .map(|fp| Response::file(fp, tier))
                     .collect();
             }
         }
@@ -2128,19 +2300,16 @@ impl VeriCoreServer {
             );
         }
         let (evals, _) = apply_waivers_owned(&self.waivers, l1);
-        let diags: Vec<Value> = evals
+        let diags = evals
             .iter()
             .filter(|e| e.waived_by.is_none())
-            .map(|e| evaluated_to_lsp_diag(e, tier, self.revision, None))
+            .map(|e| diagnostic(e, tier, self.revision, None))
             .collect();
-        vec![json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/publishDiagnostics",
-            "params": {
-                "uri": path_to_uri(path),
-                "diagnostics": diags,
-            }
-        })]
+        vec![Response::Json(json!(publication(
+            path_to_uri(path),
+            None,
+            diags
+        )))]
     }
 
     fn recompute_dirty_module_findings(&mut self, dirty_modules: &[String]) {
@@ -2189,17 +2358,30 @@ impl VeriCoreServer {
         path: &Path,
         tier: u8,
         preview: Option<(&vericore_db::ModulePreview, Vec<RuleFinding>)>,
-    ) -> Value {
+    ) -> Response {
         let Some(db) = &self.db else {
-            return self.build_publish_notification_for_file(path, tier);
+            return Response::file(path, tier);
         };
         let key = normalize_file_key(path);
-        let matches_file = |file: &str| file == key || normalize_file_key(Path::new(file)) == key;
-        let unaffected = |span: &SourceSpan| {
-            matches_file(&span.file)
-                && preview.as_ref().is_none_or(|(p, _)| {
-                    span.start_line < p.previous.start_line || span.start_line > p.previous.end_line
-                })
+        // One leaf diagnostic can be repeated by every ancestor in this
+        // compilation unit. Reject stale lines before resolving any paths
+        // and canonicalize each alternate spelling only once per notice.
+        let mut aliases = HashMap::new();
+        let mut matches_file = |file: &str| {
+            if file == key {
+                return true;
+            }
+            if let Some(&same) = aliases.get(file) {
+                return same;
+            }
+            let same = normalize_file_key(Path::new(file)) == key;
+            aliases.insert(file.to_owned(), same);
+            same
+        };
+        let mut unaffected = |span: &SourceSpan| {
+            preview.as_ref().is_none_or(|(p, _)| {
+                span.start_line < p.previous.start_line || span.start_line > p.previous.end_line
+            }) && matches_file(&span.file)
         };
         let mut findings: Vec<_> = db
             .dag()
@@ -2263,17 +2445,17 @@ impl VeriCoreServer {
         } else {
             apply_waivers_owned(&self.waivers, findings).0
         };
-        let diagnostics: Vec<_> = evaluated
+        let diagnostics = evaluated
             .iter()
             .filter(|e| e.waived_by.is_none())
-            .map(|e| evaluated_to_lsp_diag(e, tier, self.revision, None))
+            .map(|e| diagnostic(e, tier, self.revision, None))
             .collect();
-        publish_notification(path, diagnostics)
+        Response::Json(json!(publication(path_to_uri(path), None, diagnostics)))
     }
 
     fn materialize_topology(&mut self) {
         if let Some(topology) = self.topology.take() {
-            topology.materialize(&mut self.design_graph);
+            topology.materialize(Arc::make_mut(&mut self.design_graph));
         }
     }
 
@@ -2284,7 +2466,7 @@ impl VeriCoreServer {
             .module_findings
             .values()
             .flatten()
-            .chain(&self.l3_findings)
+            .chain(self.l3_findings.iter())
             .collect();
         let mut extra = Vec::new();
         if let Some(db) = &self.db {
@@ -2308,14 +2490,19 @@ impl VeriCoreServer {
             && effective_waivers.waivers.is_empty()
             && self.last_audit.usages.is_empty()
             && self.last_audit.stale_waivers.is_empty()
-            && ordered
-                .iter()
-                .copied()
-                .eq(self.evaluated_findings.iter().map(|e| &e.finding))
+            && self.clusters.is_empty()
             && !ordered
                 .iter()
                 .any(|f| vericore_rca::is_root_cause_rule(&f.rule_id))
         {
+            // No root-cause or waiver metadata depends on the surrounding
+            // findings. Keep both sides of the edited interval in place.
+            let reindex = update_active_findings(&mut self.evaluated_findings, &ordered);
+            self.last_audit.total_findings = ordered.len();
+            self.last_audit.active_findings = ordered.len();
+            if reindex {
+                self.rebuild_finding_indexes();
+            }
             self.findings_dirty = false;
             self.pending_workspace_edit = EditTier::NoOp;
             return;
@@ -2455,8 +2642,8 @@ impl VeriCoreServer {
             .unwrap_or((&self.index.irs, &self.index.ilms));
         let mut cache = vericore_graph::IncrementalGraph::default();
         let graph = if self.stream.is_some() {
-            cache
-                .update(
+            let (graph, topology) = cache
+                .update_deferred(
                     irs,
                     ilms,
                     self.lib_db.as_ref(),
@@ -2467,8 +2654,11 @@ impl VeriCoreServer {
                     &BTreeSet::new(),
                     || false,
                 )
-                .expect("initial analysis is never cancelled")
+                .expect("initial analysis is never cancelled");
+            self.topology = Some(topology);
+            graph
         } else {
+            self.topology = None;
             DesignGraph::build(
                 irs,
                 ilms,
@@ -2479,15 +2669,26 @@ impl VeriCoreServer {
                 &graph_opts,
             )
         };
-        let findings = engine.evaluate_design_l3(&graph, &sources_by_file);
-        if self.stream.is_some() {
-            self.start_worker(sources_by_file, graph_opts, cache, specialized);
+        let graph = Arc::new(graph);
+        let findings = Arc::new(engine.evaluate_design_l3(&graph, &sources_by_file));
+        if let Some(topology) = &self.topology {
+            let initial = ResultSet {
+                graph: graph.clone(),
+                topology: topology.clone(),
+                findings: findings.clone(),
+            };
+            self.start_worker(
+                sources_by_file,
+                graph_opts,
+                cache,
+                specialized,
+                Some(initial),
+            );
         }
-        self.topology = None;
         self.install_design(graph, findings);
     }
 
-    fn install_design(&mut self, graph: DesignGraph, findings: Vec<RuleFinding>) {
+    fn install_design(&mut self, graph: Arc<DesignGraph>, findings: Arc<Vec<RuleFinding>>) {
         self.l3_findings = findings;
         self.l3_by_file.clear();
         let mut paths = HashMap::new();
@@ -2501,7 +2702,7 @@ impl VeriCoreServer {
         self.refresh_evaluated_findings();
     }
 
-    fn build_all_publish_notifications(&self, tier: u8) -> Vec<Value> {
+    fn build_all_publish_notifications(&self, tier: u8) -> Vec<Response> {
         let mut files: Vec<PathBuf> = self
             .db
             .as_ref()
@@ -2516,10 +2717,7 @@ impl VeriCoreServer {
         }
         files.sort();
 
-        files
-            .iter()
-            .map(|fp| self.build_publish_notification_for_file(fp, tier))
-            .collect()
+        files.iter().map(|fp| Response::file(fp, tier)).collect()
     }
 
     fn file_findings(&self, path: &Path) -> impl Iterator<Item = (usize, &EvaluatedFinding)> {
@@ -2530,15 +2728,15 @@ impl VeriCoreServer {
             .map(|&index| (index, &self.evaluated_findings[index]))
     }
 
-    fn build_publish_notification_for_file(&self, path: &Path, tier: u8) -> Value {
+    fn file_publication(&self, path: &Path, tier: u8, version: Option<i64>) -> Publication<'_> {
         let diags = self
             .file_findings(path)
             .map(|(idx, e)| {
                 let cid = self.finding_clusters.get(&idx).map(String::as_str);
-                evaluated_to_lsp_diag(e, tier, self.revision, cid)
+                diagnostic(e, tier, self.revision, cid)
             })
             .collect();
-        publish_notification(path, diags)
+        publication(path_to_uri(path), version, diags)
     }
 
     fn get_doc_path_and_text(
@@ -3252,16 +3450,7 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 fn span_to_lsp_range(span: &SourceSpan) -> Value {
-    json!({
-        "start": {
-            "line": span.start_line.saturating_sub(1),
-            "character": span.start_col.saturating_sub(1),
-        },
-        "end": {
-            "line": span.end_line.saturating_sub(1),
-            "character": span.end_col,
-        }
-    })
+    json!(range(span))
 }
 
 fn text_edit_to_lsp(edit: &TextEdit) -> Value {
@@ -3290,6 +3479,37 @@ fn finding_order(a: &RuleFinding, b: &RuleFinding) -> std::cmp::Ordering {
         .then_with(|| a.rule_id.cmp(&b.rule_id))
 }
 
+// Returns whether the offsets or keys used by the file and module indexes
+// have changed. Both snapshots consist exclusively of active findings.
+fn update_active_findings(old: &mut Vec<EvaluatedFinding>, new: &[&RuleFinding]) -> bool {
+    let prefix = old
+        .iter()
+        .zip(new)
+        .take_while(|&(a, &b)| &a.finding == b)
+        .count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|&(a, &b)| &a.finding == b)
+        .count();
+    let range = prefix..old.len() - suffix;
+    let updated = &new[prefix..new.len() - suffix];
+    let reindex = range.len() != updated.len()
+        || old[range.clone()]
+            .iter()
+            .zip(updated)
+            .any(|(a, b)| a.finding.span.file != b.span.file || a.finding.hier_path != b.hier_path);
+    old.splice(
+        range,
+        updated.iter().map(|&f| EvaluatedFinding {
+            finding: f.clone(),
+            waived_by: None,
+        }),
+    );
+    reindex
+}
+
 fn relocate_finding(f: &mut RuleFinding, shift: vericore_ir::span::LineShift<'_>) {
     shift.apply(&mut f.span);
     if let Some(fix) = &mut f.quick_fix {
@@ -3297,48 +3517,6 @@ fn relocate_finding(f: &mut RuleFinding, shift: vericore_ir::span::LineShift<'_>
             shift.apply(&mut edit.span);
         }
     }
-}
-
-fn publish_notification(path: &Path, diagnostics: Vec<Value>) -> Value {
-    let mut msg = json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/publishDiagnostics",
-        "params": { "uri": path_to_uri(path) }
-    });
-    // Move large arrays into the envelope without serializing them a second time.
-    msg["params"]["diagnostics"] = Value::Array(diagnostics);
-    msg
-}
-
-fn evaluated_to_lsp_diag(
-    ef: &EvaluatedFinding,
-    tier: u8,
-    revision: u64,
-    cluster_id: Option<&str>,
-) -> Value {
-    let f = &ef.finding;
-    let sev = match f.severity {
-        DiagSeverity::Error => 1,
-        DiagSeverity::Warning => 2,
-        DiagSeverity::Info => 3,
-        DiagSeverity::Hint => 4,
-    };
-    json!({
-        "range": span_to_lsp_range(&f.span),
-        "severity": sev,
-        "code": f.rule_id,
-        "source": "vericore",
-        "message": f.message,
-        "data": {
-            "tier": tier,
-            "revision": revision,
-            "hier_path": f.hier_path.as_str(),
-            "signal": f.signal,
-            "ast_fingerprint": f.ast_fingerprint,
-            "waived_by": ef.waived_by,
-            "cluster_id": cluster_id,
-        }
-    })
 }
 
 fn lsp_symbol_kind(kind: SymbolKind) -> u32 {
@@ -3354,7 +3532,7 @@ fn lsp_symbol_kind(kind: SymbolKind) -> u32 {
     }
 }
 
-fn reply_opt(id: Option<Value>, res: Result<Value, (i32, String)>) -> Vec<Value> {
+fn reply_opt(id: Option<Value>, res: Result<Value, (i32, String)>) -> Vec<Response> {
     let Some(req_id) = id else {
         return Vec::new();
     };
@@ -3362,9 +3540,9 @@ fn reply_opt(id: Option<Value>, res: Result<Value, (i32, String)>) -> Vec<Value>
         Ok(result) => {
             let mut response = json!({ "jsonrpc": "2.0", "id": req_id });
             response["result"] = result;
-            vec![response]
+            vec![Response::Json(response)]
         }
-        Err((code, msg)) => vec![rpc_error(req_id, code, &msg)],
+        Err((code, msg)) => vec![Response::Json(rpc_error(req_id, code, &msg))],
     }
 }
 
@@ -3449,7 +3627,11 @@ mod tests {
                 json!({"id":3,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":uri}}}),
             ] {
                 let (messages, _, _) = live.stream_event(1, Some(query.clone()), &cancel);
-                let reply = messages.iter().find(|m| m["id"] == query["id"]).unwrap();
+                let reply = messages
+                    .iter()
+                    .filter_map(Outgoing::json)
+                    .find(|m| m["id"] == query["id"])
+                    .unwrap();
                 assert!(reply.get("error").is_none(), "{reply}");
                 let mut expected = cold.handle_message(query).0.remove(0);
                 // Revision numbers are local to each server instance.
@@ -3464,6 +3646,174 @@ mod tests {
             assert_eq!(live.index.symbols, cold.index.symbols, "edit {i}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_leaf_updates_publish_the_same_snapshot_as_a_fresh_server() {
+        let root =
+            std::env::temp_dir().join(format!("vericore_leaf_publish_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("leaf.sv");
+        let other = root.join("other.sv");
+        let uri = path_to_uri(&path);
+        let source = format!(
+            "module leaf(input logic clk, a, b, output logic y);\nwire x = a;\nwire n = x ^ b;\nalways_ff @(posedge clk) y <= n;\n{}\nendmodule\n",
+            " ".repeat(64 * 1024)
+        );
+        let second = "module other(input logic a, output logic y); assign y = a; endmodule\n";
+        fs::write(&path, &source).unwrap();
+        fs::write(&other, second).unwrap();
+        let cfg = ServerConfig {
+            root_dir: Some(root.clone()),
+            source_files: vec![path.clone(), other.clone()],
+            cache_dir: Some(root.join("live")),
+            ..Default::default()
+        };
+        let mut live = VeriCoreServer::new(cfg.clone());
+        live.build_stream_index().unwrap();
+        let cancel = AtomicBool::new(false);
+        let change = |path: &Path, version: usize, text: &str| {
+            json!({"method":"textDocument/didChange","params":{
+                "textDocument":{"uri":path_to_uri(path),"version":version},"contentChanges":[{"text":text}]
+            }})
+        };
+        let first = source.replace("x ^ b", "a | b");
+        let paste = source
+            .replace("wire x", "wire extra = a ^ b;\nwire x")
+            .replace("x ^ b", "x");
+        let cycle = source.replace("x ^ b", "n ^ a");
+        let clock = source.replace("x ^ b", "clk & b");
+        for (i, text) in [
+            &first, &paste, &first, &paste, &clock, &cycle, &source, &clock, &first,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Discard a prepared revision and interleave a second file while
+            // the first snapshot is outstanding. No old version may escape.
+            let version = 2 * i + 2;
+            if i == 1 || i == 5 {
+                let abandoned = source.replace("x ^ b", "x | a");
+                live.stream_event(1, Some(change(&path, version - 1, &abandoned)), &cancel);
+            }
+            fs::write(&path, text).unwrap();
+            let (preview, _, _) = live.stream_event(1, Some(change(&path, version, text)), &cancel);
+            assert_eq!(preview[0].json().unwrap()["params"]["version"], version);
+            let save =
+                json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":uri}}});
+            live.stream_event(1, Some(save), &cancel);
+            if i == 4 {
+                let replacement = second.replace("y = a", "y = y");
+                fs::write(&other, &replacement).unwrap();
+                live.stream_event(1, Some(change(&other, 1, &replacement)), &cancel);
+            }
+            let request = json!({"id":10,"method":"vericore/analysis/getDiagnostics","params":{}});
+            let (batch, _, pending) = live.stream_event(1, Some(request), &cancel);
+            assert!(!pending);
+            let mut cold = VeriCoreServer::new(ServerConfig {
+                cache_dir: Some(root.join(format!("cold{i}"))),
+                ..cfg.clone()
+            });
+            cold.build_index().unwrap();
+            assert_eq!(live.index.irs, cold.index.irs);
+            assert_eq!(live.index.symbols, cold.index.symbols);
+            assert_eq!(live.index.file_symbols, cold.index.file_symbols);
+            assert_eq!(live.index.file_refs, cold.index.file_refs);
+            assert_eq!(live.module_findings, cold.module_findings);
+            assert_eq!(live.evaluated_findings, cold.evaluated_findings);
+            live.materialize_topology();
+            assert_eq!(live.design_graph.edges, cold.design_graph.edges);
+            assert_eq!(live.design_graph.issues, cold.design_graph.issues);
+            assert_eq!(live.design_graph.node_spans, cold.design_graph.node_spans);
+
+            let mut frames = Vec::new();
+            for msg in batch {
+                msg.write(&mut frames).unwrap();
+            }
+            let mut stream = frames.as_slice();
+            let mut packets = Vec::new();
+            while let Some(packet) = crate::read_frame(&mut stream).unwrap() {
+                if packet["params"]["uri"] == uri {
+                    packets.push(packet);
+                }
+            }
+            cold.revision = live.revision;
+            let expected = json!(cold.file_publication(&path, 1, Some(version as i64)));
+            assert_eq!(packets, [expected], "revision {i}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multi_module_undo_preserves_ancestor_diagnostics_and_sibling_positions() {
+        let root = std::env::temp_dir().join(format!("vericore_siblings_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("chain.sv");
+        let uri = path_to_uri(&path);
+        // The leaf sorts between its ancestors in the file-wide indexes.
+        let source = format!(
+            "`define SIGNAL a\nmodule middle(input logic clk,a,b, output logic y);\n\
+            wire x = `SIGNAL;\nwire n = x ^ b;\nalways_ff @(posedge clk) y <= n;\nendmodule\n\
+            module upper(input logic clk,a,b, output logic y);\n\
+            middle u(.clk(clk),.a(a),.b(b),.y(y));\nendmodule\n\
+            module above(input logic clk,a,b, output logic y);\n\
+            upper u(.clk(clk),.a(a),.b(b),.y(y));\n// {}\nendmodule\n",
+            "-".repeat(64 * 1024)
+        );
+        fs::write(&path, &source).unwrap();
+        let cfg = ServerConfig {
+            root_dir: Some(root.clone()),
+            source_files: vec![path.clone()],
+            cache_dir: Some(root.join("live")),
+            ..Default::default()
+        };
+        let mut live = VeriCoreServer::new(cfg.clone());
+        live.build_stream_index().unwrap();
+        let initial = live.l3_findings.clone();
+        let cancel = AtomicBool::new(false);
+        let pasted = source.replace("wire n", "wire extra = a & b;\nwire n");
+        let cycle = source.replace("x ^ b", "n ^ x");
+        let changed = pasted.replace("a & b", "clk & b");
+        for (i, text) in [&pasted, &source, &pasted, &changed, &cycle, &source, &cycle]
+            .into_iter()
+            .enumerate()
+        {
+            fs::write(&path, text).unwrap();
+            let edit = json!({"method":"textDocument/didChange","params":{
+                "textDocument":{"uri":uri, "version":i+1},"contentChanges":[{"text":text}]
+            }});
+            live.stream_event(1, Some(edit), &cancel);
+            let req = json!({"id":1,"method":"vericore/analysis/getDiagnostics","params":{}});
+            let (_, _, pending) = live.stream_event(1, Some(req), &cancel);
+            assert!(!pending);
+            if i == 1 {
+                assert!(Arc::ptr_eq(&initial, &live.l3_findings));
+            }
+            let mut cold = VeriCoreServer::new(ServerConfig {
+                cache_dir: Some(root.join(format!("cold{i}"))),
+                ..cfg.clone()
+            });
+            cold.build_index().unwrap();
+            assert_eq!(live.index.irs, cold.index.irs, "edit {i}");
+            assert_eq!(live.index.file_symbols, cold.index.file_symbols, "edit {i}");
+            assert_eq!(live.index.file_refs, cold.index.file_refs, "edit {i}");
+            assert_eq!(
+                live.index.port_bindings, cold.index.port_bindings,
+                "edit {i}"
+            );
+            assert_eq!(live.evaluated_findings, cold.evaluated_findings, "edit {i}");
+            assert_eq!(live.active_by_module, cold.active_by_module);
+            assert_eq!(live.active_by_file, cold.active_by_file);
+            assert_eq!(live.last_audit, cold.last_audit);
+            live.materialize_topology();
+            assert_eq!(live.design_graph.edges, cold.design_graph.edges, "edit {i}");
+            assert_eq!(
+                live.design_graph.issues, cold.design_graph.issues,
+                "edit {i}"
+            );
+            assert_eq!(live.design_graph.node_spans, cold.design_graph.node_spans);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3502,7 +3852,11 @@ mod tests {
             "textDocument":{"uri":uri},"position":{"line":2,"character":5},"newName":"renamed"
         }});
         let (out, _, _) = server.stream_event(1, Some(rename), &cancel);
-        let reply = out.iter().find(|msg| msg["id"] == 1).unwrap();
+        let reply = out
+            .iter()
+            .filter_map(Outgoing::json)
+            .find(|msg| msg["id"] == 1)
+            .unwrap();
         let edits = reply["result"]["changes"][&uri].as_array().unwrap();
         assert_eq!(edits.len(), 2);
         for (edit, (line, col)) in edits.iter().zip([(2, 5), (3, 11)]) {
@@ -3525,12 +3879,12 @@ mod tests {
         let params = json!({"textDocument":{"uri":uri},"position":{"line":3,"character":11}});
         let hover = json!({"id":2,"method":"textDocument/hover","params":params});
         let (out, _, _) = server.stream_event(1, Some(hover), &cancel);
-        assert!(out[0]["result"]["contents"].is_object());
+        assert!(out[0].json().unwrap()["result"]["contents"].is_object());
         assert!(server.preparing.is_some());
         let definition = json!({"id":3,"method":"textDocument/definition","params":params});
         let (out, _, _) = server.stream_event(2, Some(definition), &cancel);
         assert_eq!(
-            out[0]["result"][0]["range"]["start"],
+            out[0].json().unwrap()["result"][0]["range"]["start"],
             json!({"line":2,"character":9})
         );
         fs::remove_dir_all(dir).unwrap();
