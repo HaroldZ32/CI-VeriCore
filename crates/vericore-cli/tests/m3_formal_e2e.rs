@@ -209,3 +209,182 @@ exit 0\n",
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn formal_preserves_project_context_and_reports_solver_errors() {
+    let dir = temp_dir("context");
+    let inc = dir.join("project headers");
+    fs::create_dir(&inc).unwrap();
+    fs::write(inc.join("opts.vh"), "`define WIDTH 8\n").unwrap();
+    fs::write(
+        dir.join("dut.v"),
+        r#"`include "opts.vh"
+module dut(input clk, input en, input [`WIDTH-1:0] den, output reg [7:0] q);
+    always @(posedge clk) begin
+        if (en) q <= #1 `VALUE;
+    end
+endmodule
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("dut.f"),
+        "\"+incdir+project headers\"\n+define+VALUE=42\ndut.v\n",
+    )
+    .unwrap();
+    let yosys = write_exec(
+        &dir,
+        "yosys",
+        r#"#!/bin/sh
+set -eu
+test -f inc_1/opts.vh
+grep -q -- '-Iinc_1' run.ys
+grep -q 'define VALUE 42' dut_formal.sv
+grep -Fq "if (1'b1) vc_prop_dead_0: cover" dut_formal.sv
+if grep -q '<= #1' dut_formal.sv; then exit 1; fi
+grep -q 'write_btor -c covers.btor2' run.ys
+echo '2 bad 1 vc_prop_dead_0' > covers.btor2
+"#,
+    );
+    let solver = write_exec(
+        &dir,
+        "rIC3",
+        r#"#!/bin/sh
+if [ "$*" != "check --ui false --cex covers.btor2 bmc --end 7 --prop 0" ]; then exit 3; fi
+echo 'SAT(p0)'
+"#,
+    );
+    let run = || {
+        let output = Command::new(cli_bin())
+            .current_dir(&dir)
+            .args([
+                "formal",
+                "--filelist",
+                "dut.f",
+                "--module",
+                "dut",
+                "--max-depth",
+                "7",
+                "--json-out",
+                "result.json",
+            ])
+            .arg("--yosys")
+            .arg(&yosys)
+            .arg("--solver")
+            .arg(&solver)
+            .output()
+            .unwrap();
+        let rep: Value =
+            serde_json::from_slice(&fs::read(dir.join("result.json")).unwrap()).unwrap();
+        (output.status.success(), rep)
+    };
+    let (ok, report) = run();
+    assert!(ok, "{report}");
+    assert_eq!(report["results"][0]["verdict"], "proved");
+    assert_eq!(report["findings"], serde_json::json!([]));
+    write_exec(
+        &dir,
+        "rIC3",
+        "#!/bin/sh\necho 'invalid argument' >&2\nexit 2\n",
+    );
+    let (ok, report) = run();
+    assert!(!ok);
+    assert_eq!(report["status"], "error");
+    assert!(
+        report["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("invalid argument")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ric3_interruption_keeps_completed_verdicts_waveform_and_failure_exit() {
+    let dir = temp_dir("partial_ric3");
+    fs::write(dir.join("mixed.f"), "mixed.sv\n").unwrap();
+    fs::write(
+        dir.join("mixed.sv"),
+        r#"
+module mixed(input [7:0] num, den, input a, b, c, output [7:0] q, output reg y);
+    assign q = num / den;
+    always @* begin
+        y = 0;
+        if (a) y = 1;
+        if (b) y = 0;
+        if (c) y = 1;
+    end
+endmodule
+"#,
+    )
+    .unwrap();
+    let yosys = write_exec(
+        &dir,
+        "yosys",
+        r#"#!/bin/sh
+printf '1 sort bitvec 8\n2 input 1 den\n3 bad 2 vc_prop_div0_0\n' > assertions.btor2
+printf '2 bad 1 vc_prop_dead_1\n3 bad 1 vc_prop_dead_2\n4 bad 1 vc_prop_dead_3\n' > covers.btor2
+"#,
+    );
+    let solver = write_exec(
+        &dir,
+        "rIC3",
+        r#"#!/bin/sh
+case "$*" in
+  *assertions.btor2*) printf 'SAT(p0)\nsat\nb0\n@0\n0 00000000 den\n.\n' ;;
+  *'--prop 0') echo 'SAT(p0)' ;;
+  *'--prop 1') if [ "$STOP" = timed_out ]; then exec sleep 10; fi
+               echo 'out of memory' >&2; exit 1 ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    for (status, unfinished) in [
+        ("timed_out", "unknown_timeout"),
+        ("resource_limit", "resource_limit"),
+    ] {
+        let output = Command::new(cli_bin())
+            .current_dir(&dir)
+            .env("STOP", status)
+            .args([
+                "formal",
+                "--filelist",
+                "mixed.f",
+                "--module",
+                "mixed",
+                "--timeout",
+                "1",
+                "--fail-on-finding",
+                "--json-out",
+                "report.json",
+                "--vcd-dir",
+                "waves",
+            ])
+            .arg("--yosys")
+            .arg(&yosys)
+            .arg("--solver")
+            .arg(&solver)
+            .output()
+            .unwrap();
+        let rep: Value =
+            serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(rep["status"], status);
+        assert_eq!(rep["results"][0]["verdict"], "falsified");
+        assert_eq!(rep["results"][1]["verdict"], "proved");
+        for idx in [2, 3] {
+            assert_eq!(rep["results"][idx]["verdict"], unfinished);
+            assert!(rep["results"][idx]["counterexample"].is_null());
+        }
+        assert_eq!(rep["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(rep["vcd_artifacts"].as_array().unwrap().len(), 1);
+        let trace = &rep["results"][0]["counterexample"];
+        assert_eq!(trace, &rep["vcd_artifacts"][0]);
+        let waveform = fs::read_to_string(dir.join(trace["vcd_path"].as_str().unwrap())).unwrap();
+        assert!(waveform.contains("$enddefinitions"));
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("1 functional violation"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -24,6 +24,13 @@ vericore-cli formal --filelist chip.f --module alu --profile LINT_FUNCTIONAL_RTL
 
 `rule-list` 列出整个目录，`enabled` 和 `severity` 显示当前生效值，JSON 还保留 `default_severity`。TOML 输出包含当前策略和可取消注释的单条规则示例。请输出到新文件，避免重定向清空正在读取的配置。
 
+### 解读模块级 Formal 报告
+
+- `formal` 和 `runFormal` 使用当前模块的源文件目录、工程 include 目录和宏定义。工作副本按周期建模，忽略形如 `q <= #1 d;` 的整数非阻塞赋值延时并在 `notes` 中记录数量。其他时序控制仍由前端检查。
+- 自动生成的属性仅覆盖所选模块。检查 `synthesized_properties` 和各项 `results[].verdict`。零条属性表示本次没有可求解的目标，顶层的 `completed` 不代表子模块均通过。
+- 使用 rIC3 1.5 的 `check` 接口时，断言和覆盖目标按名称分别求解，共享求解超时。断言存在反例时返回 `falsified`，覆盖目标可达时返回 `proved`。求解器返回 `UNKNOWN` 时，该项保留为 `unknown_timeout`，不能据此判定分支不可达。
+- 前端或求解器执行错误时，报告状态为 `error`，RPC 任务状态为 `failed`，CLI 写完报告后以非零状态退出。缺少可选工具时仍返回 `degraded_tool_missing`。如需让已检出的功能问题导致 CLI 失败，传入 `--fail-on-finding`。
+
 ### 加载与覆盖
 
 - `--config` 或工作区 `policy_path` 显式指定文件。省略时从文件列表所在目录、RPC 工程根目录或 `rule-list` 的当前目录向上查找最近的 `.vericore.toml`，到达用户主目录时停止。缺失自动发现的配置时使用默认策略。显式路径无法读取、字段拼错、规则 ID 未知或严重度无效时会报告错误。

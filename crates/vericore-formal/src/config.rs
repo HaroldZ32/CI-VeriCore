@@ -126,6 +126,12 @@ pub struct FormalConfig {
     pub explicit_solver: Option<PathBuf>,
     /// Workspace root directory for local-checkout tool discovery.
     pub workspace_root: Option<PathBuf>,
+    /// Project include search order, resolved before entering the worker directory.
+    #[serde(default)]
+    pub include_dirs: Vec<PathBuf>,
+    /// Filelist and workspace preprocessor definitions (NAME or NAME=value).
+    #[serde(default)]
+    pub defines: Vec<String>,
     /// Directory where generated VCD counterexamples are persisted for external waveform viewers.
     pub artifact_dir: Option<PathBuf>,
     /// Bounded model checking depth in clock cycles (default: 16).
@@ -151,6 +157,8 @@ impl Default for FormalConfig {
             explicit_yosys: None,
             explicit_solver: None,
             workspace_root: None,
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
             artifact_dir: None,
             max_depth: DEFAULT_MAX_DEPTH,
             timeout_sec: DEFAULT_TIMEOUT_SEC,

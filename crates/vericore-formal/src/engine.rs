@@ -349,6 +349,28 @@ impl FormalEngine {
                 "run.ys".to_string(),
             ];
         } else {
+            let (inc_count, prelude) = match crate::context::stage_context(
+                &sandbox,
+                &self.config,
+                Path::new(&req.source_file),
+            ) {
+                Ok(context) => context,
+                Err(err) => {
+                    notes.push(format!(
+                        "Failed to prepare formal compilation context: {err}"
+                    ));
+                    return self.error_report(
+                        req,
+                        start,
+                        toolchain,
+                        properties,
+                        fsms,
+                        refutations,
+                        notes,
+                        FormalRunStatus::Error,
+                    );
+                }
+            };
             let mut pkg_files = Vec::new();
             let mut seen_contents: std::collections::HashSet<&str> =
                 std::collections::HashSet::new();
@@ -360,7 +382,7 @@ impl FormalEngine {
                     continue;
                 }
                 let fname = format!("pkg_{idx}.sv");
-                if let Err(err) = sandbox.write_file(&fname, content) {
+                if let Err(err) = sandbox.write_file(&fname, &format!("{prelude}{content}")) {
                     notes.push(format!("Failed to write package file '{fname}': {err}"));
                     return self.error_report(
                         req,
@@ -399,9 +421,15 @@ impl FormalEngine {
                 stub_files.push(fname);
             }
 
-            let bundle = build_formal_harness(
+            let (source, delays) = crate::context::cycle_source(&req.source_text);
+            if delays > 0 {
+                notes.push(format!(
+                    "Cycle model ignores {delays} literal nonblocking assignment delay(s)."
+                ));
+            }
+            let mut bundle = build_formal_harness(
                 &req.module_name,
-                &req.source_text,
+                &source,
                 req.module_ir.as_ref(),
                 req.constraints.as_ref(),
                 &properties,
@@ -412,8 +440,12 @@ impl FormalEngine {
                 &self.config,
             );
 
+            bundle.add_include_dirs(inc_count);
             if let Err(err) = sandbox
-                .write_file("dut_formal.sv", &bundle.instrumented_sv)
+                .write_file(
+                    "dut_formal.sv",
+                    &format!("{prelude}{}", bundle.instrumented_sv),
+                )
                 .and_then(|_| sandbox.write_file("run.ys", &bundle.yosys_script))
                 .and_then(|_| sandbox.write_file("run.sby", &bundle.sby_script))
                 .and_then(|_| {
@@ -562,6 +594,10 @@ impl FormalEngine {
             let mut args = build_solver_args(sk, self.config.max_depth);
             if cover {
                 args.insert(0, "-c".into());
+                if sandbox.path().join("covers.smt2").is_file() {
+                    args.pop();
+                    args.push("covers.smt2".into());
+                }
                 // A reached cover is not an assertion counterexample.
                 args.retain(|a| a != "--dump-vcd" && a != "cex.vcd");
             }
@@ -576,7 +612,38 @@ impl FormalEngine {
         };
         let mut parsed = BTreeMap::new();
         let mut solver_outcome = None;
-        if sk == FormalSolverKind::YosysSmtbmc {
+        if sk == FormalSolverKind::RIc3
+            && ["assertions.btor2", "covers.btor2"]
+                .iter()
+                .any(|name| sandbox.path().join(name).is_file())
+        {
+            match run_ric3(
+                &solver_bin,
+                sandbox.path(),
+                &req.module_name,
+                &instrumented_properties,
+                &self.config,
+                &mut parsed,
+            ) {
+                Ok(()) => {
+                    return self.finalize_solver_output(
+                        req,
+                        start,
+                        toolchain,
+                        sandbox.path(),
+                        properties,
+                        parsed,
+                        &omitted_reasons,
+                        fsms,
+                        refutations,
+                        &solver_refute_map,
+                        "",
+                        notes,
+                    );
+                }
+                Err(outcome) => solver_outcome = Some(outcome),
+            }
+        } else if sk == FormalSolverKind::YosysSmtbmc {
             let (covers, assertions): (Vec<_>, Vec<_>) = instrumented_properties
                 .into_iter()
                 .partition(|p| p.check_mode == PropertyCheckMode::ReachabilityCover);
@@ -601,54 +668,28 @@ impl FormalEngine {
         }
         let solver_outcome = solver_outcome.unwrap_or_else(|| run_solver(false));
 
-        match solver_outcome {
-            SubprocessOutcome::TimedOut { elapsed_ms, .. } => {
-                notes.push(format!(
+        let (status, verdict, detail) = match solver_outcome {
+            SubprocessOutcome::TimedOut { elapsed_ms, .. } => (
+                FormalRunStatus::TimedOut,
+                FormalVerdict::UnknownTimeout,
+                format!(
                     "Formal solver timed out after {elapsed_ms:.0}ms (limit {}s); worker terminated safely.",
                     self.config.timeout_sec
-                ));
-                self.circuit_breaker_report(
-                    req,
-                    start,
-                    toolchain,
-                    properties,
-                    fsms,
-                    refutations,
-                    notes,
-                    FormalRunStatus::TimedOut,
-                    FormalVerdict::UnknownTimeout,
-                )
-            }
-            SubprocessOutcome::ResourceLimit { elapsed_ms, .. } => {
-                notes.push(format!(
+                ),
+            ),
+            SubprocessOutcome::ResourceLimit { elapsed_ms, .. } => (
+                FormalRunStatus::ResourceLimit,
+                FormalVerdict::ResourceLimit,
+                format!(
                     "Formal solver exceeded memory limit ({} MiB) after {elapsed_ms:.0}ms; worker degraded safely.",
                     self.config.max_mem_mb
-                ));
-                self.circuit_breaker_report(
-                    req,
-                    start,
-                    toolchain,
-                    properties,
-                    fsms,
-                    refutations,
-                    notes,
-                    FormalRunStatus::ResourceLimit,
-                    FormalVerdict::ResourceLimit,
-                )
-            }
-            SubprocessOutcome::SpawnError(msg) => {
-                notes.push(format!("Formal solver spawn failed: {msg}"));
-                self.error_report(
-                    req,
-                    start,
-                    toolchain,
-                    properties,
-                    fsms,
-                    refutations,
-                    notes,
-                    FormalRunStatus::Error,
-                )
-            }
+                ),
+            ),
+            SubprocessOutcome::SpawnError(msg) => (
+                FormalRunStatus::Error,
+                FormalVerdict::Error,
+                format!("Formal solver spawn failed: {msg}"),
+            ),
             SubprocessOutcome::Exited {
                 exit_code,
                 stdout,
@@ -663,7 +704,7 @@ impl FormalEngine {
                         exit_code,
                     ));
                 }
-                self.finalize_solver_output(
+                return self.finalize_solver_output(
                     req,
                     start,
                     toolchain,
@@ -676,9 +717,56 @@ impl FormalEngine {
                     &solver_refute_map,
                     &stdout,
                     notes,
-                )
+                );
             }
+        };
+
+        if parsed.is_empty() {
+            notes.push(detail);
+            return self.circuit_breaker_report(
+                req,
+                start,
+                toolchain,
+                properties,
+                fsms,
+                refutations,
+                notes,
+                status,
+                verdict,
+            );
         }
+
+        // A later process can exhaust the shared budget after an earlier
+        // check has produced a witness. Persist those traces before the
+        // sandbox is dropped, and mark only outstanding targets interrupted.
+        for prop in &properties {
+            parsed
+                .entry(prop.id.clone())
+                .or_insert_with(|| ParsedPropOutcome {
+                    verdict,
+                    detail: detail.clone(),
+                    vcd_file: None,
+                });
+        }
+        let mut report = self.finalize_solver_output(
+            req,
+            start,
+            toolchain,
+            sandbox.path(),
+            properties,
+            parsed,
+            &omitted_reasons,
+            fsms,
+            refutations,
+            &solver_refute_map,
+            "",
+            notes,
+        );
+        report.status = status;
+        if report.notes.first() != Some(&detail) {
+            report.notes.insert(0, detail);
+        }
+        report
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -841,10 +929,17 @@ impl FormalEngine {
             });
         }
 
+        let status =
+            if let Some(failure) = results.iter().find(|r| r.verdict == FormalVerdict::Error) {
+                notes.insert(0, failure.detail.clone());
+                FormalRunStatus::Error
+            } else {
+                FormalRunStatus::Completed
+            };
         FormalRunReport {
             module_name: req.module_name.clone(),
             source_file: req.source_file.clone(),
-            status: FormalRunStatus::Completed,
+            status,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             max_depth: self.config.max_depth,
             toolchain,
@@ -871,7 +966,12 @@ impl FormalEngine {
         status: FormalRunStatus,
         verdict: FormalVerdict,
     ) -> FormalRunReport {
-        let note_msg = notes.last().cloned().unwrap_or_default();
+        let mut notes = notes;
+        // The caller appends the failure after any informational notes.
+        if !notes.is_empty() {
+            notes.rotate_right(1);
+        }
+        let note_msg = notes.first().cloned().unwrap_or_default();
         let results = properties
             .iter()
             .map(|p| PropertyResult {
@@ -936,14 +1036,155 @@ impl FormalEngine {
     }
 }
 
+/// Yosys reorders properties and rIC3 BMC checks one bad node per process.
+/// Match emitted symbols, never source order, and share a single time budget.
+fn run_ric3(
+    solver: &Path,
+    dir: &Path,
+    module: &str,
+    properties: &[SynthesizedProperty],
+    config: &FormalConfig,
+    results: &mut BTreeMap<String, ParsedPropOutcome>,
+) -> Result<(), SubprocessOutcome> {
+    let start = Instant::now();
+    let timeout = Duration::from_secs(config.timeout_sec.max(1));
+    for (file, mode) in [
+        ("assertions.btor2", PropertyCheckMode::SafetyAssert),
+        ("covers.btor2", PropertyCheckMode::ReachabilityCover),
+    ] {
+        let expected: BTreeMap<_, _> = properties
+            .iter()
+            .filter(|p| p.check_mode == mode)
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        if expected.is_empty() {
+            continue;
+        }
+        let model = fs::read_to_string(dir.join(file))
+            .map_err(|e| SubprocessOutcome::SpawnError(format!("Cannot read {file}: {e}")))?;
+        let bad_nodes = model.lines().filter_map(|l| {
+            let mut fields = l.split(';').next()?.split_whitespace();
+            (fields.nth(1)? == "bad").then(|| fields.nth(1).unwrap_or("").trim_start_matches('\\'))
+        });
+        for (idx, name) in bad_nodes.enumerate() {
+            if !expected.contains_key(name) {
+                continue;
+            }
+            let args = vec![
+                "check".into(),
+                "--ui".into(),
+                "false".into(),
+                "--cex".into(),
+                file.into(),
+                "bmc".into(),
+                "--end".into(),
+                config.max_depth.to_string(),
+                "--prop".into(),
+                idx.to_string(),
+            ];
+            let outcome = run_isolated_command(
+                solver,
+                &args,
+                dir,
+                timeout.saturating_sub(start.elapsed()),
+                config.max_mem_mb,
+                None,
+            );
+            let SubprocessOutcome::Exited {
+                exit_code,
+                stdout,
+                stderr,
+                ..
+            } = outcome
+            else {
+                return Err(outcome);
+            };
+            let mut vcd_file = None;
+            let has_result = |key: &str| {
+                let tag = format!("{key}(p{idx})");
+                stdout.lines().any(|l| l.trim() == tag)
+            };
+            let cover = mode == PropertyCheckMode::ReachabilityCover;
+            let (verdict, detail) = if exit_code != Some(0) {
+                (
+                    FormalVerdict::Error,
+                    format!(
+                        "rIC3 exited with {exit_code:?}: {}",
+                        truncate_log(&format!("{stderr} {stdout}"))
+                    ),
+                )
+            } else if has_result("SAT") {
+                if cover {
+                    (FormalVerdict::Proved, format!("rIC3 reached cover {name}."))
+                } else {
+                    let trace = format!("assertion_{idx}.trace");
+                    if looks_like_btor2_witness(&stdout)
+                        && write_btor2_witness_vcd(module, &model, &stdout, &dir.join(&trace))
+                            .is_ok()
+                    {
+                        vcd_file = Some(trace);
+                    }
+                    (
+                        FormalVerdict::Falsified,
+                        format!("rIC3 found a counterexample for {name}."),
+                    )
+                }
+            } else if has_result("UNSAT") {
+                (
+                    if cover {
+                        FormalVerdict::Falsified
+                    } else {
+                        FormalVerdict::Proved
+                    },
+                    format!("rIC3 proved bad node {idx} unreachable."),
+                )
+            } else if has_result("UNKNOWN") {
+                (
+                    FormalVerdict::UnknownTimeout,
+                    format!("rIC3 returned UNKNOWN for {name} at the configured bound."),
+                )
+            } else {
+                (
+                    FormalVerdict::Error,
+                    format!("Missing rIC3 result for {name}: {}", truncate_log(&stdout)),
+                )
+            };
+            results.insert(
+                name.into(),
+                ParsedPropOutcome {
+                    verdict,
+                    detail,
+                    vcd_file,
+                },
+            );
+            if verdict == FormalVerdict::Error {
+                return Ok(());
+            }
+        }
+        for name in expected.keys() {
+            results
+                .entry((*name).to_string())
+                .or_insert_with(|| ParsedPropOutcome {
+                    verdict: FormalVerdict::Unsupported,
+                    detail: format!("No named BTOR2 target for {name} in {file}."),
+                    vcd_file: None,
+                });
+        }
+    }
+    Ok(())
+}
+
 fn build_solver_args(solver_kind: FormalSolverKind, max_depth: u32) -> Vec<String> {
     match solver_kind {
         FormalSolverKind::RIc3 => vec![
-            "-e".to_string(),
-            "bmc".to_string(),
-            "--step".to_string(),
+            "check".into(),
+            "--ui".into(),
+            "false".into(),
+            "--cex".into(),
+            "model.btor2".into(),
+            "bmc".into(),
+            "--end".into(),
             max_depth.to_string(),
-            "model.btor2".to_string(),
         ],
         FormalSolverKind::Btormc => vec![
             "-kmax".to_string(),
@@ -1038,7 +1279,10 @@ fn parse_solver_verdicts(
     let mut matched_named = false;
     for prop in properties {
         if combined.contains(&prop.id) {
-            let prop_lines: Vec<&str> = combined.lines().filter(|l| l.contains(&prop.id)).collect();
+            let prop_lines: Vec<&str> = combined
+                .lines()
+                .filter(|l| crate::fsm::find_whole_word(l, &prop.id).is_some())
+                .collect();
             let joined = prop_lines.join(" | ");
             let joined_lower = joined.to_ascii_lowercase();
             let failed = joined_lower.contains("assert failed")
@@ -1200,6 +1444,9 @@ fn collect_vcds_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let p = entry.path();
+        if p.is_symlink() {
+            continue;
+        }
         if p.is_dir() {
             collect_vcds_recursive(&p, out);
         } else if p
@@ -1310,7 +1557,14 @@ fn truncate_log(s: &str) -> String {
     if trimmed.len() <= 240 {
         trimmed.replace('\n', " ")
     } else {
-        format!("{}...", trimmed[..240].replace('\n', " "))
+        format!(
+            "{}...",
+            trimmed
+                .chars()
+                .take(240)
+                .collect::<String>()
+                .replace('\n', " ")
+        )
     }
 }
 
