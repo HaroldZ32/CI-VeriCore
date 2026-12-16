@@ -17,6 +17,8 @@ pub const LIBDB_SCHEMA_VERSION: u32 = 1;
 /// Errors produced while loading, parsing, or caching Liberty libraries.
 #[derive(Debug, Error)]
 pub enum LibError {
+    #[error("invalid or truncated binary .libdb cache")]
+    InvalidBinary,
     #[error("I/O error at '{path}': {source}")]
     Io {
         path: PathBuf,
@@ -402,13 +404,21 @@ impl LibDb {
 
     /// Persists `self` atomically to `path` as a `.libdb` cache file.
     pub fn save_libdb(&self, path: &Path) -> Result<(), LibError> {
+        Self::save_bytes(path, &serde_json::to_vec(self)?)
+    }
+
+    /// Opt-in binary format for local caches. Older readers require JSON.
+    pub fn save_binary_libdb(&self, path: &Path) -> Result<(), LibError> {
+        Self::save_bytes(path, &crate::binary::encode(self)?)
+    }
+
+    fn save_bytes(path: &Path, bytes: &[u8]) -> Result<(), LibError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|source| LibError::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-        let bytes = serde_json::to_vec(self)?;
         let tmp_path = path.with_extension(format!("libdb.tmp.{}", std::process::id()));
         fs::write(&tmp_path, bytes).map_err(|source| LibError::Io {
             path: tmp_path.clone(),
@@ -427,7 +437,11 @@ impl LibDb {
             path: path.to_path_buf(),
             source,
         })?;
-        let db: Self = serde_json::from_slice(&bytes)?;
+        let db: Self = if let Some(payload) = bytes.strip_prefix(crate::binary::MAGIC) {
+            crate::binary::decode(payload)?
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
         if db.schema_version != LIBDB_SCHEMA_VERSION {
             return Err(LibError::UnsupportedSchema {
                 expected: LIBDB_SCHEMA_VERSION,

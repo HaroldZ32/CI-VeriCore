@@ -22,13 +22,14 @@ pub(crate) struct Token {
     end_col: u32,
 }
 
-/// Keep one editor unit, independent of the number of files in the project.
-/// A physical line is a safe restart point only when no multiline lexical
-/// construct can straddle it. Otherwise use the ordinary full scanner.
+/// Keep one editor unit. Checkpoints mark (byte offset, one-based line)
+/// immediately after a newline in the lexer's ordinary state. Comments,
+/// strings and continued directives never create interior checkpoints.
 #[derive(Default)]
 pub struct TokenCache {
     source: String,
     tokens: Vec<Token>,
+    checkpoints: Vec<(usize, u32)>,
 }
 
 impl TokenCache {
@@ -36,50 +37,61 @@ impl TokenCache {
         if text == self.source {
             return &self.tokens;
         }
-        let simple = |s: &str| !s.contains("/*") && !s.contains(['"', '\\']);
-        if self.source.is_empty() || !simple(text) || !simple(&self.source) {
-            self.tokens = tokenize_sv(text);
-        } else {
-            let old = self.source.split_inclusive('\n');
-            let new = text.split_inclusive('\n');
-            let mut offset = 0;
-            let mut shared = 0u32;
-            for (a, b) in old.zip(new).take_while(|(a, b)| a == b) {
-                offset += a.len();
-                shared += 1;
-                // A final unterminated line can only be shared when it is
-                // the end of both documents (handled by equality above).
-                debug_assert!(b.ends_with('\n'));
-            }
-            let mut end = text.len();
-            let mut suffix = 0u32;
-            for (a, b) in self.source[offset..]
-                .split_inclusive('\n')
-                .rev()
-                .zip(text[offset..].split_inclusive('\n').rev())
+        let prefix = text
+            .bytes()
+            .zip(self.source.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = text.as_bytes()[prefix..]
+            .iter()
+            .rev()
+            .zip(self.source.as_bytes()[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let keep = self
+            .checkpoints
+            .partition_point(|&(byte, _)| byte <= prefix);
+        let (start, line) = keep.checked_sub(1).map_or((0, 1), |i| self.checkpoints[i]);
+        let mut resume = None;
+        let mut marks = Vec::new();
+        let changed = tokenize_from(&text[start..], line, |offset, next_line| {
+            let byte = start + offset;
+            marks.push((byte, next_line));
+            // Both versions must be in normal lexical state at the same
+            // location in the unchanged tail. Otherwise keep scanning.
+            let remaining = text.len() - byte;
+            if remaining <= suffix
+                && let Ok(i) = self
+                    .checkpoints
+                    .binary_search_by_key(&(self.source.len() - remaining), |&(pos, _)| pos)
             {
-                if a != b {
-                    break;
-                }
-                end -= b.len();
-                suffix += 1;
+                resume = Some((i, next_line));
+                return true;
             }
-            let old_end = self.source.len() - (text.len() - end);
-            let removed = self.source[offset..old_end].split_inclusive('\n').count() as u32;
-            let added = text[offset..end].split_inclusive('\n').count() as u32;
-            let first = self.tokens.partition_point(|t| t.line <= shared);
-            let last = self.tokens.partition_point(|t| t.line <= shared + removed);
-            if suffix != 0 && added != removed {
+            false
+        });
+        let first = self.tokens.partition_point(|t| t.line < line);
+        let (last, end) = if let Some((i, next)) = resume {
+            let (old_byte, old_line) = self.checkpoints[i];
+            let new_byte = marks.last().unwrap().0;
+            let last = self.tokens.partition_point(|t| t.line < old_line);
+            if old_line != next {
                 for t in &mut self.tokens[last..] {
-                    t.line = t.line - removed + added;
+                    t.line = t.line - old_line + next;
                 }
             }
-            let mut changed = tokenize_sv(&text[offset..end]);
-            for t in &mut changed {
-                t.line += shared;
+            if old_byte != new_byte || old_line != next {
+                for (pos, number) in &mut self.checkpoints[i + 1..] {
+                    *pos = *pos - old_byte + new_byte;
+                    *number = *number - old_line + next;
+                }
             }
-            self.tokens.splice(first..last, changed);
-        }
+            (last, i + 1)
+        } else {
+            (self.tokens.len(), self.checkpoints.len())
+        };
+        self.tokens.splice(first..last, changed);
+        self.checkpoints.splice(keep..end, marks);
         self.source.clear();
         self.source.push_str(text);
         &self.tokens
@@ -105,14 +117,50 @@ fn token_splices_match_cold_scans() {
     }
 }
 
+#[test]
+fn multiline_restarts_match_cold_scans() {
+    let mut cache = TokenCache::default();
+    let parts = [
+        "wire a;\n",
+        "/* 注释\n",
+        "a = b; */\n",
+        "/*\n",
+        "*/\n",
+        "string s = \"open\\\n",
+        "tail\";\n",
+        "`define FOO \\\n",
+        "x+y\n",
+        "// 💡\r\n",
+        "// 💢\r\n",
+        "wire \\escaped ;\n",
+        "end",
+        "",
+    ];
+    for a in parts {
+        for b in parts {
+            for c in parts {
+                let text = format!("module m;\n{a}{b}{c}\nwire tail;\nendmodule");
+                assert_eq!(cache.tokens(&text), tokenize_sv(&text), "{text:?}");
+            }
+        }
+    }
+}
+
 /// Tokenizes SystemVerilog source while skipping `//` comments, `/* ... */` block comments,
 /// string literals `"..."`, and compiler directive lines starting with `` ` ``.
 pub(crate) fn tokenize_sv(source: &str) -> Vec<Token> {
+    tokenize_from(source, 1, |_, _| false)
+}
+
+fn tokenize_from(
+    source: &str,
+    mut line: u32,
+    mut checkpoint: impl FnMut(usize, u32) -> bool,
+) -> Vec<Token> {
     let mut tokens = Vec::new();
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut line: u32 = 1;
     let mut col: u32 = 1;
 
     while i < len {
@@ -122,6 +170,9 @@ pub(crate) fn tokenize_sv(source: &str) -> Vec<Token> {
             i += 1;
             line += 1;
             col = 1;
+            if checkpoint(i, line) {
+                break;
+            }
             continue;
         }
         if b.is_ascii_whitespace() {

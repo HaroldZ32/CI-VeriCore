@@ -385,3 +385,50 @@ fn external_formatter_handles_missing_ok_epipe_and_timeout_gracefully() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn changed_rhs_ranges_and_header_references_match_rebuilt_index() {
+    let dir = temp_dir("leaf_rewire");
+    let path = dir.join("leaf.sv");
+    fs::write(dir.join("inputs.svh"), "wire from_header = b;\n").unwrap();
+    let text = |header: bool, rhs: &str| {
+        format!(
+            "module leaf(input logic a,b,output logic y);\n{}wire x = {rhs};\nassign y = x;\nendmodule\n",
+            if header {
+                "`include \"inputs.svh\"\n"
+            } else {
+                ""
+            }
+        )
+    };
+    fs::write(&path, text(false, "a & b")).unwrap();
+    let cfg = DbConfig {
+        root_dir: dir.clone(),
+        cache_dir: dir.join("cache"),
+        source_files: vec![path.clone()],
+        include_dirs: vec![dir.clone()],
+        ..Default::default()
+    };
+    let (mut db, _) = VeriCoreDb::build_cold(cfg).unwrap();
+    let mut index = SymbolIndex::build_from_db(&mut db, &BTreeMap::new()).unwrap();
+    for (header, rhs) in [
+        (false, "a   | a"),
+        (false, "b"),
+        (true, "from_header"),
+        (true, "from_header ^ a"),
+        (false, "b & a"),
+    ] {
+        let source = text(header, rhs);
+        let report = db.apply_buffer_edit(&path, &source).unwrap();
+        index
+            .update_modules_from_db(&mut db, &path, &source, &report.reelaborated_modules)
+            .unwrap();
+        let rebuilt =
+            SymbolIndex::build_from_db(&mut db, &BTreeMap::from([(path.clone(), source)])).unwrap();
+        assert_eq!(index.irs, rebuilt.irs);
+        assert_eq!(index.symbols, rebuilt.symbols);
+        assert_eq!(index.file_symbols, rebuilt.file_symbols);
+        assert_eq!(index.file_refs, rebuilt.file_refs);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

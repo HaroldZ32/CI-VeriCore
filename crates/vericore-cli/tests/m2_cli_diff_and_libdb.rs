@@ -26,14 +26,14 @@ fn libdb_compile_rule_list_soc_ci_run_and_baseline_diff_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_vericore-cli");
     let ws = temp_dir("diff_lib");
 
-    // 1. `rule-list --format json` outputs all 68 built-in rules (L1/L2/L3/L4).
+    // 1. `rule-list --format json` outputs all 108 built-in rules (L1/L2/L3/L4).
     let rl_out = Command::new(bin)
         .args(["rule-list", "--format", "json"])
         .output()
         .expect("run rule-list");
     assert!(rl_out.status.success());
     let rules: Value = serde_json::from_slice(&rl_out.stdout).expect("parse rule-list json");
-    assert_eq!(rules.as_array().unwrap().len(), 68);
+    assert_eq!(rules.as_array().unwrap().len(), 108);
 
     // 2. `libdb-compile` compiles a synthetic Liberty `.lib` into `.libdb`.
     let lib_dir = ws.join("libs");
@@ -68,6 +68,27 @@ library (tech_tt) {
     );
     assert!(String::from_utf8_lossy(&comp_out.stdout).contains("cells=1 icgs=1"));
     assert!(libdb_path.exists());
+    let binary_path = ws.join("tech-binary.libdb");
+    let binary = Command::new(bin)
+        .args(["libdb-compile", "--binary", "--lib-dir"])
+        .arg(&lib_dir)
+        .arg("--out")
+        .arg(&binary_path)
+        .output()
+        .unwrap();
+    assert!(
+        binary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&binary.stderr)
+    );
+    assert_ne!(
+        fs::read(&libdb_path).unwrap(),
+        fs::read(&binary_path).unwrap()
+    );
+    assert_eq!(
+        vericore_libdb::LibDb::load_libdb(&libdb_path).unwrap(),
+        vericore_libdb::LibDb::load_libdb(&binary_path).unwrap()
+    );
 
     // 3. `ci-run` with `--libdb`, `--sgdc`, `--allow-blackbox`, `--summary-md`, `--json-out`, `--sarif-out`.
     let rtl_path = ws.join("design.sv");

@@ -48,6 +48,8 @@ vericore-cli libdb-compile \
 libdb-compile: libraries=14 cells=3842 icgs=28 seq_ffs=612 macros=19 dont_use=145 elapsed_ms=412.500 out=./vericore_work/tech.libdb
 ```
 
+默认生成的 `.libdb` 仍为 JSON，适合与旧版工具共用。给上面的 `libdb-compile` 命令加上 `--binary` 可生成带版本标识的紧凑二进制文件。新版 `--libdb` 会自动识别两种格式，无需修改分析命令。二进制加载会解码到内存，尚未使用内存映射。旧版工具需要继续使用 JSON 文件。
+
 > **提示（压缩 `.lib.gz` 文件）**：如果工艺目录中存在 `.lib.gz` 文件，`libdb-compile` 会自动安全跳过并在 stderr 给出数量提示而不会中断。建议先在临时目录用 `gunzip -k *.lib.gz` 解压后再编译一次 `.libdb`，之后日常运行只需加载编译好的单文件 `tech.libdb`（毫秒级加载）。
 
 > **提示（PG 电源引脚与 `inout` 端口）**：`vericore-libdb` 已自动过滤 `pg_pin(...)` 与 `direction : internal` 引脚，不会因为 RTL 例化未连 `VDD`/`VSS` 而误报 `VC-L2-UNCONNECTED-PORT`；双向 Pad 引脚会自动生成合法的 `inout wire` Stub。

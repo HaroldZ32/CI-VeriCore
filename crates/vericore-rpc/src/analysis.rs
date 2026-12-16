@@ -62,6 +62,36 @@ pub(super) struct Delta {
     pub sources: BTreeMap<String, String>,
 }
 
+// Keep only fields consumed by connectivity, clock/reset and bit graph passes.
+// Symbol references and frontend diagnostics belong to the navigation owner.
+pub(super) fn graph_input(ir: &ModuleIr) -> ModuleIr {
+    ModuleIr {
+        module_name: ir.module_name.clone(),
+        param_hash: ir.param_hash,
+        source_file: ir.source_file.clone(),
+        span: ir.span.clone(),
+        ilm: ir.ilm.clone(),
+        instances: ir.instances.clone(),
+        nets: ir.nets.clone(),
+        drivers: ir.drivers.clone(),
+        loads: ir.loads.clone(),
+        symbols: ir
+            .symbols
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    vericore_ir::SymbolKind::Parameter | vericore_ir::SymbolKind::Localparam
+                )
+            })
+            .cloned()
+            .collect(),
+        references: Vec::new(),
+        diagnostics: Vec::new(),
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct ResultSet {
     pub graph: DesignGraph,
     pub topology: vericore_graph::DeferredTopology,
@@ -98,6 +128,10 @@ impl Worker {
                 let engine = RuleEngine::new(inputs.policy);
                 let mut cache = inputs.cache;
                 let mut dirty = std::collections::BTreeSet::new();
+                // One reversible leaf transition. Keep topology fragments shared,
+                // never a second copy of the entire workspace or bit graph.
+                let mut last: Option<ResultSet> = None;
+                let mut undo: Option<(ModuleIr, String, ResultSet)> = None;
                 loop {
                     let (generation, delta) = {
                         let Ok(lock) = state.queue.lock() else { break };
@@ -117,6 +151,31 @@ impl Worker {
                     };
                     // Install the new baseline even if a newer generation
                     // has already arrived. Its patches are relative to this one.
+                    let reversible = delta.removed.is_empty()
+                        && delta.shifts.is_empty()
+                        && delta.modules.len() == 1
+                        && delta.sources.len() == 1
+                        && delta.modules.iter().all(|(name, ir)| {
+                            name == &ir.module_name
+                                && ir.instances.is_empty()
+                                && delta.sources.get(&ir.source_file).is_some_and(|src| {
+                                    (64 * 1024..=2 * 1024 * 1024).contains(&src.len())
+                                })
+                                && inputs.irs.get(name).is_some_and(|old| {
+                                    old.source_file == ir.source_file
+                                        && old.instances.is_empty()
+                                        && old.nets.len() + old.drivers.len() + old.loads.len()
+                                            <= 250_000
+                                })
+                        });
+                    // Keep the displaced snapshot alive through publication.
+                    // Its large vectors can be released while the owner serves
+                    // the reply, without adding a separate reclamation queue.
+                    let retired = undo.take();
+                    let mut restored = None;
+                    if !reversible {
+                        last = None;
+                    }
                     for key in delta.removed {
                         inputs.irs.remove(&key);
                         inputs.ilms.remove(&key);
@@ -144,11 +203,34 @@ impl Worker {
                         }
                         dirty.insert(name.clone());
                         inputs.ilms.insert(name.clone(), ir.ilm.clone());
+                        if reversible {
+                            if let Some((prior, src, result)) = &retired
+                                && delta.sources.get(&ir.source_file) == Some(src)
+                                && &ir == prior
+                            {
+                                restored = Some(result.clone());
+                            }
+                            if let Some(result) = last.take()
+                                && let Some(old_src) = inputs.sources.remove(&ir.source_file)
+                                && let Some(old) = inputs.irs.remove(&name)
+                            {
+                                undo = Some((old, old_src, result));
+                            }
+                        }
                         inputs.irs.insert(name, ir);
                     }
                     inputs.sources.extend(delta.sources);
                     let obsolete = || state.latest.load(Ordering::Acquire) != generation;
                     if obsolete() {
+                        continue;
+                    }
+                    if let Some(result) = restored {
+                        // The bit graph still represents the previous input. Keep
+                        // dirty populated so a subsequent new edit reconciles it.
+                        last = Some(result.clone());
+                        if tx.send((generation, result)).is_err() {
+                            break;
+                        }
                         continue;
                     }
                     let Some((graph, topology)) = cache.update_deferred(
@@ -169,18 +251,15 @@ impl Worker {
                         continue;
                     }
                     let findings = engine.evaluate_design_l3(&graph, &inputs.sources);
-                    if !obsolete()
-                        && tx
-                            .send((
-                                generation,
-                                ResultSet {
-                                    graph,
-                                    topology,
-                                    findings,
-                                },
-                            ))
-                            .is_err()
-                    {
+                    let result = ResultSet {
+                        graph,
+                        topology,
+                        findings,
+                    };
+                    if reversible && result.findings.len() < 4096 {
+                        last = Some(result.clone());
+                    }
+                    if !obsolete() && tx.send((generation, result)).is_err() {
                         break;
                     }
                 }

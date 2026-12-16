@@ -8,6 +8,7 @@ import argparse
 import json
 import math
 import os
+import re
 from pathlib import Path
 import statistics
 import subprocess
@@ -238,6 +239,43 @@ def benchmark(proc, root, leaf, blocks, args):
             reconnect.append((time.monotonic() - begin) * 1000)
         report("rewire to snapshot", reconnect)
 
+    if args.unique_edits:
+        # Each sample touches a different driver. An exact undo cache cannot
+        # serve these revisions. Check rename ranges before requesting L3.
+        # Exercise both stable read counts and insertions/removals near
+        # the start of a long file with an otherwise unchanged suffix.
+        for varying in (False, True):
+            novel, rename, first = [], [], []
+            for n in range(args.samples):
+                # Replace a two-input XOR in the generated tree with an input
+                # rewire, retaining the same number of declarations.
+                match = re.search(rf"(?m)^wire n{n} = [^;]+;", src)
+                if not match:
+                    raise ValueError("need at least one generated net per sample")
+                rhs = ("a" if n % 2 else "(a | b) ^ c") if varying else "a | c"
+                text = src[:match.start()] + f"wire n{n} = {rhs};" + src[match.end():]
+                begin = time.monotonic()
+                first.append(change(text))
+                start = time.monotonic()
+                result = client.call("textDocument/rename", dict(
+                    textDocument=doc, newName="renamed_net",
+                    position=dict(line=src.count("\n", 0, match.start()), character=5)))
+                rename.append((time.monotonic() - start) * 1000)
+                edits = result["changes"][leaf.as_uri()]
+                lines = text.splitlines()
+                if len(edits) != 2:
+                    raise AssertionError(f"expected declaration and one use of n{n}, got {edits}")
+                for edit in edits:
+                    a, b = edit["range"]["start"], edit["range"]["end"]
+                    if (a["line"] != b["line"] or edit["newText"] != "renamed_net"
+                            or lines[a["line"]][a["character"]:b["character"]] != f"n{n}"):
+                        raise AssertionError(f"stale rename range {edit}")
+                client.call("vericore/analysis/getDiagnostics", dict(limit=1))
+                novel.append((time.monotonic() - begin) * 1000)
+            report("varying fan-in" if varying else "new edit + rename", novel)
+            report("fan-in first notice" if varying else "rewire first notice", first)
+            report("fan-in rename" if varying else "rename after notice", rename)
+
     if args.paste_lines:
         # Count the cost of moving sibling declarations and refreshing their
         # positions separately from the stable assignment benchmark.
@@ -270,6 +308,7 @@ def main():
     parser.add_argument("--stress", action="store_true")
     parser.add_argument("--parameterized", action="store_true", help="specialize one unrelated instance")
     parser.add_argument("--ranges", action="store_true", help="send LSP range edits and follow server save options")
+    parser.add_argument("--unique-edits", action="store_true", help="measure distinct changes, immediate rename and completed diagnostics")
     parser.add_argument("--snapshot", action="store_true", help="time rewires and optional paste through completed diagnostics")
     parser.add_argument("--macro", action="store_true", help="use a file-level macro in the first stage")
     parser.add_argument("--paste-lines", type=int, default=0, help="alternate a multiline paste and undo before saving")
@@ -279,6 +318,8 @@ def main():
     parser.add_argument("--depth", type=int, default=16)
     parser.add_argument("--samples", type=int, default=20)
     args = parser.parse_args()
+    if args.unique_edits and (args.slang or args.depth != 1 or args.stress or args.samples > args.lines - 10):
+        parser.error("--unique-edits needs a single non-stress VeriCore module with enough generated nets")
     if args.snapshot and args.slang:
         parser.error("--snapshot needs the vericore RPC endpoint")
     if args.parameterized and args.files < 4:

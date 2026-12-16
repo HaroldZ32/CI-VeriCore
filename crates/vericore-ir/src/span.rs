@@ -200,8 +200,14 @@ pub struct LineShift<'a> {
 }
 
 impl LineShift<'_> {
+    pub fn affects(self, span: &SourceSpan) -> bool {
+        self.delta != 0
+            && (span.start_line > self.after || span.end_line > self.after)
+            && (span.file == self.file || span.file == self.canonical)
+    }
+
     pub fn apply(self, span: &mut SourceSpan) {
-        if span.file != self.file && span.file != self.canonical {
+        if !self.affects(span) {
             return;
         }
         if span.start_line > self.after {

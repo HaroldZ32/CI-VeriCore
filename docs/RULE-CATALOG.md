@@ -1,6 +1,6 @@
-# CI-VeriCore 内置规则目录（68 条 L1 / L2 / L3 / L4 核心规则）
+# CI-VeriCore 内置规则目录（108 条 L1 / L2 / L3 / L4 核心规则）
 
-运行 `vericore-cli rule-list --format markdown` 可查看与下表一致的 68 条规则。可在 `.vericore.toml` 中按规则 ID 设置策略，并通过 `ref_tags` 参与基线比对。
+运行 `vericore-cli rule-list --format markdown` 可查看与下表一致的 108 条规则。可在 `.vericore.toml` 中按规则 ID 设置策略，并通过 `ref_tags` 参与基线比对。
 
 ## 报告中还会出现哪些诊断？
 
@@ -10,20 +10,20 @@
 | `VC-L1-SYNTAX-ERR` | CLI 保留的语法或展开 Error | 检查消息中的前端错误码，例如 `UnknownModule`。 |
 | `VC-L3-UNRESOLVED-BBOX` | 规则目录中的 L3 Warning | 核对例化名称、接口模型和黑盒配置。严格模式下还可能同时出现未知模块错误。 |
 
-前两项是独立的文件或前端诊断，不计入 68 条内置规则。`VC-L1-SOURCE-SKIPPED` 记录未分析的文件，`VC-L3-UNRESOLVED-BBOX` 标记引用位置，二者可能同时出现。详见[黑盒策略](CONFIGURATION-AND-WAIVERS.md)。
+前两项是独立的文件或前端诊断，不计入 108 条内置规则。`VC-L1-SOURCE-SKIPPED` 记录未分析的文件，`VC-L3-UNRESOLVED-BBOX` 标记引用位置，二者可能同时出现。详见[黑盒策略](CONFIGURATION-AND-WAIVERS.md)。
 
 ---
 
 ## 分层说明
 
 - **L1（Fast Syntax & Style，10 条）**：单文件词法/语法/可综合风格检查，Tier 0 击键即刻响应（< 20 ms）。
-- **L2（Semantic, DFA & X-Prop，35 条）**：单模块沙盒展开 + Slang 前端/数据流分析 + 过程块与 X 态传播一致性检查，Tier 1 毫秒级增量更新。
+- **L2（Semantic, DFA & X-Prop，75 条）**：单模块沙盒展开 + Slang 前端/数据流分析 + 过程块与 X 态传播一致性检查，Tier 1 毫秒级增量更新。
 - **L3（Cross-Hierarchy Graph, `.libdb` & Clock/Reset，15 条）**：跨模块位级连通图、Liberty `.lib` 单元属性与 SGDC 约束驱动的深度网表与时钟复位结构检查。
 - **L4（Tier-3 Auto-Formal Functional Lint，8 条）**：进程隔离、资源熔断的异步模块级自动形式化功能验证（`lint_functional_rtl` 核心子集：动态数组/总线越界、动态除零/算术溢出、`unique`/`priority`/`full_case`/`parallel_case`、三态总线竞争、不可达死分支、FSM 不可达与死锁状态，并支持输出 Surfer/GTKWave 可加载的 VCD 反例波形）。
 
 ---
 
-## 全部 68 条规则完整列表
+## 全部 108 条规则完整列表
 
 | Rule ID | Tier | Default Severity | Quick Fix | Reference Tags | Description |
 | :--- | :---: | :---: | :---: | :--- | :--- |
@@ -87,6 +87,46 @@
 | `VC-L2-TWO-STATE-PORT` | L2 | Info | No | TwoStatePort, XOptimism | Module boundary port uses a 2-state type (bit/int/byte) that silently swallows X/Z values. |
 | `VC-L2-X-COMPARISON` | L2 | Warning | No | W467, XComparison | Logical equality ('==' / '!=') against an explicit 'x'/'z' literal always evaluates to X. |
 | `VC-L2-SENSITIVITY-LIST` | L2 | Warning | No | W122, W456 | Explicit combinational sensitivity list 'always @(...)' omits a signal read in the block body. |
+| `VC-L2-LITERAL-OVERFLOW` | L2 | Warning | No | VectorLiteralOverflow, SignedIntegerOverflow, RealLiteralOverflow | A numeric literal exceeds its representable range. |
+| `VC-L2-CHAINED-COMPARISON` | L2 | Warning | No | ConsecutiveComparison | A chained comparison uses a Boolean result as the next operand. |
+| `VC-L2-BITWISE-PRECEDENCE` | L2 | Info | No | BitwiseOpParentheses | Mixed bitwise operators rely on implicit precedence. |
+| `VC-L2-LOGICAL-PRECEDENCE` | L2 | Info | No | LogicalOpParentheses | Mixed logical operators rely on implicit precedence. |
+| `VC-L2-SHIFT-PRECEDENCE` | L2 | Warning | No | ArithInShift | Arithmetic and shift operators have ambiguous grouping. |
+| `VC-L2-NOT-PRECEDENCE` | L2 | Warning | No | LogicalNotParentheses | Logical negation binds before the comparison. |
+| `VC-L2-MASK-PRECEDENCE` | L2 | Warning | No | BitwiseRelPrecedence | A comparison binds more tightly than the bitwise mask. |
+| `VC-L2-CONSTANT-EVENT` | L2 | Warning | No | EventExpressionConstant | An event control waits on a constant expression. |
+| `VC-L2-CASE-OUTSIDE-RANGE` | L2 | Warning | No | CaseOutsideRange | A case item is outside the range of the selector. |
+| `VC-L2-CASE-TYPE-MISMATCH` | L2 | Warning | No | CaseTypeMismatch | Case item and selector have incompatible comparison types. |
+| `VC-L2-CASE-NOT-WILDCARD` | L2 | Warning | No | CaseNotWildcard | An X or Z digit in an ordinary case item matches literally. |
+| `VC-L2-CASE-REDUNDANT-DEFAULT` | L2 | Info | No | CaseRedundantDefault | A default branch suppresses a unique or priority case completeness check. |
+| `VC-L2-EMPTY-BODY` | L2 | Warning | No | EmptyBody | A control statement has an empty body. |
+| `VC-L2-LOOP-VAR-MODIFIED` | L2 | Warning | No | LoopVarModify | The loop body also writes the iteration variable. |
+| `VC-L2-UNUSED-PARAMETER` | L2 | Info | No | UnusedParameter, UnusedTypeParameter | A parameter is never referenced. |
+| `VC-L2-UNUSED-TYPEDEF` | L2 | Info | No | UnusedTypedef | A type alias is never referenced. |
+| `VC-L2-UNUSED-GENVAR` | L2 | Info | No | UnusedGenvar | A generate index is never used. |
+| `VC-L2-UNUSED-ARGUMENT` | L2 | Info | No | UnusedArgument | A subroutine argument is never read. |
+| `VC-L2-UNUSED-SUBROUTINE` | L2 | Info | No | UnusedSubroutine | A local function or task is never called. |
+| `VC-L2-IGNORED-RETURN` | L2 | Warning | No | UnusedResult | A non-void function result is discarded implicitly. |
+| `VC-L2-MULTIBIT-EDGE` | L2 | Warning | No | MultiBitEdge | An edge control observes a vector instead of a single clock or reset bit. |
+| `VC-L2-REVERSED-SELECT` | L2 | Warning | No | RangeSelectReversed | A part select reverses the declared vector direction. |
+| `VC-L2-REVERSED-RANGE` | L2 | Warning | No | ReversedValueRange | A value range has its lower bound above its upper bound. |
+| `VC-L2-VECTOR-TO-BOOL` | L2 | Info | No | IntBoolConv | A multi-bit integer is used as a Boolean condition without an explicit reduction. |
+| `VC-L2-CONDITIONAL-PRECEDENCE` | L2 | Warning | No | ConditionalPrecedence | A conditional expression implicitly uses the preceding operation as its selector. |
+| `VC-L2-REDUNDANT-CAST` | L2 | Info | No | UselessCast | A cast leaves the operand type and size unchanged. |
+| `VC-L2-REAL-UNDERFLOW` | L2 | Warning | No | RealLiteralUnderflow | A real literal is too small to represent. |
+| `VC-L2-NESTED-COMMENT` | L2 | Warning | No | NestedBlockComment | A nested block comment marker does not open a second comment. |
+| `VC-L2-DUPLICATE-ATTRIBUTE` | L2 | Warning | No | DuplicateAttribute | An attribute is specified more than once on the same declaration. |
+| `VC-L2-SELF-INITIALIZATION` | L2 | Warning | No | InitSelf | A variable reads itself in its initializer. |
+| `VC-L2-STATIC-INIT-VALUE` | L2 | Warning | No | StaticInitValue | A static initializer reads a value that may be unavailable at initialization. |
+| `VC-L2-REAL-TO-INTEGER` | L2 | Warning | No | FloatIntConv | An implicit real-to-integer conversion may round or lose precision. |
+| `VC-L2-INTEGER-TO-REAL` | L2 | Info | No | IntFloatConv | An integer is implicitly converted to a real value. |
+| `VC-L2-REAL-TO-BOOL` | L2 | Warning | No | FloatBoolConv | A real value is implicitly converted to a Boolean condition. |
+| `VC-L2-REAL-NARROW` | L2 | Warning | No | FloatNarrow | An implicit conversion to a narrower real type can lose precision. |
+| `VC-L2-PACKED-ARRAY-CONVERSION` | L2 | Info | No | PackedArrayConv | An implicit packed array conversion changes the dimension layout. |
+| `VC-L2-SINGLE-BIT-COUNTER` | L2 | Warning | No | IncDecBit | Increment or decrement of a single bit wraps after one step. |
+| `VC-L2-DUPLICATE-GENERATE-CASE` | L2 | Warning | No | CaseGenerateDup | Duplicate generate-case choices hide an elaboration branch. |
+| `VC-L2-UNUSED-ASSERTION` | L2 | Info | No | UnusedAssertionDecl | An assertion declaration is never referenced. |
+| `VC-L2-REDUNDANT-VOID-CAST` | L2 | Info | No | PointlessVoidCast | A void cast discards no result because the function already returns void. |
 | `VC-L4-DYNAMIC-OOB` | L4 | Error | No | ArrayIndex, W263, FormalOOB | Bounded formal check found a reachable out-of-bounds dynamic array or vector index. |
 | `VC-L4-DIV-BY-ZERO` | L4 | Error | No | DivByZero, FormalDivByZero | Bounded formal check found a reachable dynamic division or modulo by zero. |
 | `VC-L4-ARITH-OVERFLOW` | L4 | Warning | No | ArithOverflow, W164a, FormalOverflow | Bounded formal check found a reachable arithmetic overflow truncating the result. |

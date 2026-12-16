@@ -224,13 +224,22 @@ pub fn rename_symbol(
     let mut edit = WorkspaceEdit::default();
     let mut seen: BTreeSet<(String, u32, u32, u32, u32)> = BTreeSet::new();
 
+    // Hundreds of reads of one bus should not require hundreds of realpath
+    // calls or rescans from byte zero. Split each affected file at most once.
+    let mut files = std::collections::HashMap::new();
     for sp in raw_spans {
-        let key = normalize_file_key(Path::new(&sp.file));
-        let refined = if let Some(text) = index.file_texts.get(&key) {
-            refine_ident_span_on_line(text, &sp, &target_sym).unwrap_or(sp)
-        } else {
-            sp
-        };
+        let lines = files.entry(sp.file.clone()).or_insert_with(|| {
+            let key = normalize_file_key(Path::new(&sp.file));
+            index
+                .file_texts
+                .get(&key)
+                .map(|text| text.lines().collect::<Vec<_>>())
+        });
+        let refined = lines
+            .as_ref()
+            .and_then(|lines| lines.get(sp.start_line.saturating_sub(1) as usize))
+            .and_then(|line| refine_ident_span_on_line(line, &sp, &target_sym))
+            .unwrap_or(sp);
         let dedup_key = (
             refined.file.clone(),
             refined.start_line,
@@ -259,6 +268,56 @@ pub fn rename_symbol(
     }
 
     Ok(edit)
+}
+
+/// Resolve a plain local identifier from a pending, elaborated module.
+/// Named bindings, packages and other modules need the full navigation index.
+pub fn preview_hover(
+    index: &SymbolIndex,
+    ir: &vericore_ir::ModuleIr,
+    source: &str,
+    line: u32,
+    col: u32,
+) -> Option<Option<HoverInfo>> {
+    if !(ir.span.start_line..=ir.span.end_line).contains(&line) {
+        return None;
+    }
+    let Some((name, span, prefix)) = identifier_at_cursor(source, &ir.source_file, line, col)
+    else {
+        return Some(None);
+    };
+    if prefix != IdentPrefix::None {
+        return None;
+    }
+    let Some(def) = ir.symbols.iter().find(|s| s.name == name) else {
+        return (!index.ilms.contains_key(&name)).then_some(None);
+    };
+    let port = ir.ilm.ports.iter().rev().find(|p| p.name == name);
+    let net = ir.nets.iter().rev().find(|n| n.name == name);
+    let symbol = IndexedSymbol {
+        module_name: ir.module_name.clone(),
+        def: def.clone(),
+        port_direction: port.map(|p| p.direction),
+        is_signed: port
+            .map(|p| p.is_signed)
+            .or_else(|| net.map(|n| n.is_signed)),
+        logic_kind: port
+            .map(|p| p.logic_kind)
+            .or_else(|| net.map(|n| n.logic_kind)),
+        clk_rst_role: ir
+            .ilm
+            .clock_reset_roles
+            .iter()
+            .rev()
+            .find(|r| r.port_name == name)
+            .map(|r| r.role),
+        driver_count: ir.drivers.iter().filter(|d| d.target_net == name).count(),
+        load_count: ir.loads.iter().filter(|l| l.source_net == name).count(),
+    };
+    Some(Some(HoverInfo {
+        markdown: format_symbol_hover(&symbol),
+        span: Some(span),
+    }))
 }
 
 /// Produces EDA-enhanced hover markdown showing type, evaluated bit width, signedness,
@@ -691,13 +750,10 @@ fn collect_symbol_spans(
 }
 
 fn refine_ident_span_on_line(
-    file_text: &str,
+    line_str: &str,
     approx: &SourceSpan,
     ident: &str,
 ) -> Option<SourceSpan> {
-    let line_str = file_text
-        .lines()
-        .nth(approx.start_line.saturating_sub(1) as usize)?;
     let hint_col = approx.start_col.saturating_sub(1) as usize;
 
     let mut best: Option<(usize, usize)> = None;

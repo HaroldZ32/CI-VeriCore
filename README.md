@@ -162,7 +162,7 @@ bash scripts/package-release.sh --version v0.1.2 --out-dir dist
 
 bash scripts/check-release-x86-64.sh dist/ci-vericore-v0.1.2-linux-x86_64.tar.gz
 
-# 查看全部 68 条内置规则
+# 查看全部 108 条内置规则
 ./target/release/vericore-cli rule-list --format text
 ```
 
@@ -174,7 +174,7 @@ bash scripts/check-release-x86-64.sh dist/ci-vericore-v0.1.2-linux-x86_64.tar.gz
 | :--- | :--- |
 | [docs/USER-GUIDE-LARGE-SOC.md](docs/USER-GUIDE-LARGE-SOC.md) | **千级文件 SoC + 全套 `.lib` 实战指南**：服务器部署、`.libdb` 预编译、工业 `.f` / `.sgdc` 适配、多核调优、黑盒治理、Tier-3 Auto-Formal 与基线差分对拍全流程 |
 | [docs/CONFIGURATION-AND-WAIVERS.md](docs/CONFIGURATION-AND-WAIVERS.md) | `.vericore.toml` 规则策略配置、`.vcw.toml` 对象级 Waiver 语法与 Block 至 Top 晋升、SGDC / SDC 支持子集详解 |
-| [docs/RULE-CATALOG.md](docs/RULE-CATALOG.md) | 全部 **68 条内置 L1 / L2 / L3 / L4 规则** 完整手册（规则 ID、分层、默认严重度、Quick Fix 与行业参考标签对照） |
+| [docs/RULE-CATALOG.md](docs/RULE-CATALOG.md) | 全部 **108 条内置 L1 / L2 / L3 / L4 规则** 完整手册（规则 ID、分层、默认严重度、Quick Fix 与行业参考标签对照） |
 | [docs/LSP-AND-RPC-PROTOCOL.md](docs/LSP-AND-RPC-PROTOCOL.md) | 标准编辑器 LSP 3.17 接入、外挂 Formatter 配置、远程 SSH 守护模式及全部 `vericore/*` JSON-RPC 2.0 接口契约（含异步 `vericore/analysis/runFormal`） |
 
 ---
