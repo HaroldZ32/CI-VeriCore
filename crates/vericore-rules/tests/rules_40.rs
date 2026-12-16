@@ -1288,7 +1288,231 @@ endmodule
     assert_ne!(fp_a.span.start_line, fp_b.span.start_line);
     assert_eq!(fp_a.ast_fingerprint, fp_b.ast_fingerprint);
 
-    // 3. Sanity-check catalog has exactly 68 unique rules (40 M1 L1/L2 + 20 M2 L2/L3 + 8 M3 L4).
+    // 3. Sanity-check catalog has exactly 108 unique rules (85 L1/L2 + 15 L3 + 8 L4).
     let ids: HashSet<&str> = ALL_RULES.iter().map(|r| r.id).collect();
-    assert_eq!(ids.len(), 68);
+    assert_eq!(ids.len(), 108);
+}
+
+#[test]
+fn frontend_hazards_have_positive_and_negative_rtl() {
+    for (rule, bad, good) in [
+        (
+            "VC-L2-LITERAL-OVERFLOW",
+            "assign y = 1'b101",
+            "assign y = 1'b1",
+        ),
+        (
+            "VC-L2-CHAINED-COMPARISON",
+            "assign y = a < b < c",
+            "assign y = (a < b) && (b < c)",
+        ),
+        (
+            "VC-L2-BITWISE-PRECEDENCE",
+            "assign y = a & b | c",
+            "assign y = (a & b) | c",
+        ),
+        (
+            "VC-L2-LOGICAL-PRECEDENCE",
+            "assign y = a && b || c",
+            "assign y = (a && b) || c",
+        ),
+        (
+            "VC-L2-SHIFT-PRECEDENCE",
+            "assign y = a << b + c",
+            "assign y = a << (b + c)",
+        ),
+        (
+            "VC-L2-NOT-PRECEDENCE",
+            "wire [1:0] v={a,b}; assign y = !v == 2",
+            "wire [1:0] v={a,b}; assign y = !(v == 2)",
+        ),
+        (
+            "VC-L2-MASK-PRECEDENCE",
+            "wire [1:0] v={a,b}; assign y = v & 2'b10 == 2'b10",
+            "wire [1:0] v={a,b}; assign y = (v & 2'b10) == 2'b10",
+        ),
+        (
+            "VC-L2-CONSTANT-EVENT",
+            "always @(1) y <= a",
+            "always @(posedge b) y <= a",
+        ),
+        (
+            "VC-L2-CASE-OUTSIDE-RANGE",
+            "always_comb case (a) 2'b11: y=b; default: y=c; endcase",
+            "always_comb case (a) 1'b1: y=b; default: y=c; endcase",
+        ),
+        (
+            "VC-L2-CASE-TYPE-MISMATCH",
+            "always_comb case (a) 2'b11: y=b; default: y=c; endcase",
+            "always_comb case (a) 1'b1: y=b; default: y=c; endcase",
+        ),
+        (
+            "VC-L2-CASE-NOT-WILDCARD",
+            "always_comb case (a) 1'b?: y=b; default: y=c; endcase",
+            "always_comb casez (a) 1'b?: y=b; default: y=c; endcase",
+        ),
+        (
+            "VC-L2-CASE-REDUNDANT-DEFAULT",
+            "always_comb unique case(a) 1: y=b; default: y=c; endcase",
+            "always_comb case(a) 1: y=b; default: y=c; endcase",
+        ),
+        (
+            "VC-L2-EMPTY-BODY",
+            "always_comb begin if (a) ; y=b; end",
+            "always_comb begin y=c; if(a) y=b; end",
+        ),
+        (
+            "VC-L2-LOOP-VAR-MODIFIED",
+            "always_comb for(int i=0; i<2; i++) begin y=b; i++; end",
+            "always_comb for(int i=0; i<2; i++) begin y=b; end",
+        ),
+        (
+            "VC-L2-UNUSED-PARAMETER",
+            "localparam logic K=1'b1; assign y=a",
+            "localparam logic K=1'b1; assign y=a & K",
+        ),
+        (
+            "VC-L2-UNUSED-TYPEDEF",
+            "typedef logic flag_t; assign y=a",
+            "typedef logic flag_t; flag_t f; assign f=a; assign y=f",
+        ),
+        (
+            "VC-L2-UNUSED-GENVAR",
+            "genvar i; assign y=a",
+            "genvar i; for (i=0;i<1;i=i+1) begin : g assign y=a; end",
+        ),
+        (
+            "VC-L2-UNUSED-ARGUMENT",
+            "function logic f(input logic arg); return a; endfunction assign y=f(b)",
+            "function logic f(input logic arg); return arg; endfunction assign y=f(b)",
+        ),
+        (
+            "VC-L2-UNUSED-SUBROUTINE",
+            "function logic f(); return a; endfunction assign y=b",
+            "function logic f(); return a; endfunction assign y=f()",
+        ),
+        (
+            "VC-L2-IGNORED-RETURN",
+            "function logic f(); return a; endfunction always_comb begin f(); y=b; end",
+            "function logic f(); return a; endfunction always_comb y=f()",
+        ),
+    ] {
+        let module = |body: &str| {
+            format!("module unit(input logic a,b,c,d, output logic y); {body}; endmodule")
+        };
+        assert_rule_fires(rule, "unit", &module(bad));
+        assert_rule_silent(rule, "unit", &module(good));
+    }
+}
+
+#[test]
+fn conversion_and_synthesis_hazards_have_positive_and_negative_rtl() {
+    for (rule, bad, good) in [
+        (
+            "VC-L2-MULTIBIT-EDGE",
+            "wire [1:0] q={a,b}; always @(posedge q) y<=d",
+            "wire [1:0] q={a,b}; always @(posedge q[0]) y<=d",
+        ),
+        (
+            "VC-L2-REVERSED-SELECT",
+            "wire [1:0] q={a,b}; assign y=q[0:1]",
+            "wire [1:0] q={a,b}; assign y=q[1:0]",
+        ),
+        (
+            "VC-L2-REVERSED-RANGE",
+            "wire [1:0] q={a,b}; assign y=q inside {[2:1]}",
+            "wire [1:0] q={a,b}; assign y=q inside {[1:2]}",
+        ),
+        (
+            "VC-L2-VECTOR-TO-BOOL",
+            "wire [1:0] q={a,b}; assign y=q ? a : b",
+            "wire [1:0] q={a,b}; assign y=(|q) ? a : b",
+        ),
+        (
+            "VC-L2-CONDITIONAL-PRECEDENCE",
+            "wire [1:0] q={a,b}; assign y=q + 2'b11 ? a : b",
+            "wire [1:0] q={a,b}; assign y=(q + 2'b11) ? a : b",
+        ),
+        (
+            "VC-L2-REDUNDANT-CAST",
+            "assign y = logic'(a)",
+            "assign y = a",
+        ),
+        (
+            "VC-L2-REAL-UNDERFLOW",
+            "assign y = 1e-500",
+            "assign y = 1.0",
+        ),
+        (
+            "VC-L2-NESTED-COMMENT",
+            "assign y = a; /* start /* nested */",
+            "assign y = a; /* comment */",
+        ),
+        (
+            "VC-L2-DUPLICATE-ATTRIBUTE",
+            "(* keep=1,keep=0 *) wire v = a; assign y=v",
+            "(* keep=1 *) wire v = a; assign y=v",
+        ),
+        (
+            "VC-L2-SELF-INITIALIZATION",
+            "logic v=v; assign y=v",
+            "logic v=1'b1; assign y=v",
+        ),
+        (
+            "VC-L2-STATIC-INIT-VALUE",
+            "logic v=a; assign y=v",
+            "wire v=a; assign y=v",
+        ),
+        (
+            "VC-L2-REAL-TO-INTEGER",
+            "real v; always_comb begin v=a; y=v; end",
+            "real v; always_comb begin v=a; y=(v>0.0); end",
+        ),
+        (
+            "VC-L2-INTEGER-TO-REAL",
+            "real v; always_comb begin v=a; y=v; end",
+            "real v; always_comb begin v=real'(a); y=v; end",
+        ),
+        (
+            "VC-L2-REAL-TO-BOOL",
+            "real v; always_comb begin v=a; y=v?b:c; end",
+            "real v; always_comb begin v=a; y=(v!=0.0)?b:c; end",
+        ),
+        (
+            "VC-L2-REAL-NARROW",
+            "real v; shortreal s; always_comb begin v=a; s=v; y=s; end",
+            "real v,s; always_comb begin v=a; s=v; y=s; end",
+        ),
+        (
+            "VC-L2-PACKED-ARRAY-CONVERSION",
+            "wire [1:0][1:0] v; assign v={a,b,c,d}; assign y=&v",
+            "wire [3:0] v; assign v={a,b,c,d}; assign y=&v",
+        ),
+        (
+            "VC-L2-SINGLE-BIT-COUNTER",
+            "always_comb begin y=a; y++; end",
+            "always_comb begin y=a; y=!a; end",
+        ),
+        (
+            "VC-L2-DUPLICATE-GENERATE-CASE",
+            "generate case (1) 1: assign y=b; 1: assign y=a; endcase endgenerate",
+            "generate case (1) 1: assign y=b; 0: assign y=a; endcase endgenerate",
+        ),
+        (
+            "VC-L2-UNUSED-ASSERTION",
+            "assign y=a; property p; @(posedge a) b; endproperty",
+            "assign y=a; property p; @(posedge a) b; endproperty assert property (p)",
+        ),
+        (
+            "VC-L2-REDUNDANT-VOID-CAST",
+            "assign y=a; function void f(); endfunction always_comb void'(f())",
+            "assign y=a; function void f(); endfunction always_comb f()",
+        ),
+    ] {
+        let module = |body: &str| {
+            format!("module unit(input logic a,b,c,d, output logic y); {body}; endmodule")
+        };
+        assert_rule_fires(rule, "unit", &module(bad));
+        assert_rule_silent(rule, "unit", &module(good));
+    }
 }

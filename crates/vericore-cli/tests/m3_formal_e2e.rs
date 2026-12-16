@@ -196,14 +196,14 @@ exit 0\n",
             .any(|r| r["ruleId"] == "VC-L4-DYNAMIC-OOB")
     );
 
-    // 3. `rule-list --format json` exposes all 68 rules including all 8 L4 formal rules.
+    // 3. `rule-list --format json` exposes all 108 rules including all 8 L4 formal rules.
     let out3 = Command::new(cli_bin())
         .args(["rule-list", "--format", "json"])
         .output()
         .expect("run rule-list");
     assert!(out3.status.success());
     let rules: Vec<Value> = serde_json::from_slice(&out3.stdout).expect("parse rule-list json");
-    assert_eq!(rules.len(), 68);
+    assert_eq!(rules.len(), 108);
     let l4_count = rules.iter().filter(|r| r["tier"] == "L4").count();
     assert_eq!(l4_count, 8);
 
