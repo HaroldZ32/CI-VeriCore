@@ -436,7 +436,7 @@ class StubHeaderExtractor final : public slang::syntax::SyntaxVisitor<StubHeader
     void handle(const slang::syntax::PackageImportDeclarationSyntax& node) {
         for (const auto* item : node.items) {
             if (item != nullptr && !item->package.isMissing()) {
-                pushUnique(summary_->referenced_packages, seenRefPkgs_, item->package.valueText());
+                recordPackage(item->package.valueText());
             }
         }
     }
@@ -447,7 +447,7 @@ class StubHeaderExtractor final : public slang::syntax::SyntaxVisitor<StubHeader
             if (!id.identifier.isMissing()) {
                 const std::string_view pkg = id.identifier.valueText();
                 if (pkg != "std") {
-                    pushUnique(summary_->referenced_packages, seenRefPkgs_, pkg);
+                    recordPackage(pkg);
                 }
             }
         }
@@ -508,6 +508,16 @@ class StubHeaderExtractor final : public slang::syntax::SyntaxVisitor<StubHeader
     }
 
   private:
+    void recordPackage(std::string_view name) {
+        pushUnique(summary_->referenced_packages, seenRefPkgs_, name);
+        auto& packages = currentStub_ ? currentStub_->packages : summary_->unit_packages;
+        if (std::ranges::none_of(packages, [name](const auto& p) {
+                return std::string_view(p.data(), p.size()) == name;
+            })) {
+            packages.push_back(rust::String(std::string(name)));
+        }
+    }
+
     void extractStubParamsAndPorts(const slang::syntax::ModuleDeclarationSyntax& node,
                                    FfiModuleStub& stub) {
         if (node.header != nullptr && node.header->parameters != nullptr) {
@@ -2018,6 +2028,23 @@ uint64_t computeParamHash(const rust::Vec<FfiKeyValue>& overrides) {
     return h.finish();
 }
 
+// Hash the exact buffers Slang consumed, including nested and conditional
+// includes. Reading files again here would race the parser's snapshot.
+void recordPreprocessor(const slang::syntax::SyntaxTree& tree, const slang::SourceManager& sm,
+                        uint64_t options, FfiFileParseSummary& summary) {
+    Fnv1a64 hash;
+    hash.updateU64(options);
+    for (const auto& inc : tree.getIncludeDirectives()) {
+        if (inc.buffer) {
+            const auto path = sm.getFullPath(inc.buffer.id).string();
+            hash.updateStr(path);
+            hash.updateStr(inc.buffer.data);
+            summary.includes.push_back(rust::String(path));
+        }
+    }
+    summary.preprocessor_hash = hash.finish();
+}
+
 } // namespace
 
 FfiFileParseSummary SlangSession::upsert_file(rust::Str path,
@@ -2042,6 +2069,7 @@ FfiFileParseSummary SlangSession::upsert_file(rust::Str path,
             summary.cache_hit = true;
 
             const auto& tree = it->second.tree;
+            recordPreprocessor(*tree, sourceManager_, preprocHash, summary);
             const auto unitImports = collectUnitImports(tree->root());
             StubHeaderExtractor extractor(&sourceManager_, pathStr, &unitImports, &summary);
             tree->root().visit(extractor);
@@ -2077,6 +2105,7 @@ FfiFileParseSummary SlangSession::upsert_file(rust::Str path,
         entry.tree = tree;
         treeCache_[pathStr] = std::move(entry);
 
+        recordPreprocessor(*tree, sourceManager_, preprocHash, summary);
         const auto unitImports = collectUnitImports(tree->root());
         StubHeaderExtractor extractor(&sourceManager_, pathStr, &unitImports, &summary);
         tree->root().visit(extractor);
@@ -2093,6 +2122,10 @@ FfiFileParseSummary SlangSession::upsert_file(rust::Str path,
         summary.error_message = rust::String("unknown C++ exception in upsert_file");
         return summary;
     }
+}
+
+void SlangSession::seed_header(rust::Str path, rust::Str content) {
+    sourceManager_.assignText(toSv(path), toSv(content));
 }
 
 bool SlangSession::remove_file(rust::Str path) {

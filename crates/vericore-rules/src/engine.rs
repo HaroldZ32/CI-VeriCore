@@ -71,6 +71,25 @@ impl RuleEngine {
                     .is_some_and(|ir| !is_vhdl_path(&ir.source_file))
             })
             .map(tokenize_sv);
+        self.evaluate_group(modules, source, tokens.as_deref())
+    }
+
+    /// Incremental editor path for a SystemVerilog unit.
+    pub fn evaluate_cached_sv(
+        &self,
+        modules: &[&ModuleIr],
+        source: &str,
+        cache: &mut crate::sv_scan::TokenCache,
+    ) -> BTreeMap<String, Vec<RuleFinding>> {
+        self.evaluate_group(modules, Some(source), Some(cache.tokens(source)))
+    }
+
+    fn evaluate_group(
+        &self,
+        modules: &[&ModuleIr],
+        source: Option<&str>,
+        tokens: Option<&[Token]>,
+    ) -> BTreeMap<String, Vec<RuleFinding>> {
         let lines: Vec<_> = source.unwrap_or_default().lines().collect();
         modules
             .iter()
@@ -82,7 +101,7 @@ impl RuleEngine {
                         ir,
                         source,
                         &lines,
-                        tokens.as_deref(),
+                        tokens,
                         (i == 0).then_some(&ir.module_name),
                     ),
                 )

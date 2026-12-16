@@ -3,6 +3,7 @@
 
 use crate::model::{CombLoopIssue, EdgeKind, GraphBuildOptions, GraphEdge, LogicDepthIssue};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use vericore_ir::{BitLoadEdge, LintIlm, ModuleIr, PortDirection, SourceSpan};
 use vericore_sgdc::ConstraintSet;
 
@@ -271,7 +272,12 @@ pub(crate) fn analyze_comb_loops_and_depth(
         .iter()
         .map(|inst| (inst.hier.clone(), clean_module_name(&inst.module_name)))
         .collect();
-    solve(graph, &hier_to_module, node_spans, opts.max_logic_depth)
+    solve(
+        graph,
+        &hier_to_module,
+        &|key| node_spans.get(key).cloned(),
+        opts.max_logic_depth,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -637,7 +643,7 @@ fn add_instances(
 fn solve(
     mut graph: BitGraph,
     hier_to_module: &HashMap<String, String>,
-    bit_spans: &BTreeMap<(String, String), SourceSpan>,
+    lookup: &impl Fn(&(String, String)) -> Option<SourceSpan>,
     budget: u32,
 ) -> (Vec<CombLoopIssue>, Vec<LogicDepthIssue>) {
     graph.finalize();
@@ -710,9 +716,7 @@ fn solve(
                     .unwrap_or(&anchor_hier)
                     .to_string()
             });
-        let span = bit_spans
-            .get(&(anchor_hier.clone(), anchor_net.clone()))
-            .cloned()
+        let span = lookup(&(anchor_hier.clone(), anchor_net.clone()))
             .unwrap_or_else(|| SourceSpan::synthetic("<graph>"));
 
         loop_issues.push(CombLoopIssue {
@@ -725,7 +729,7 @@ fn solve(
     }
 
     // 3. Estimate longest acyclic combinational depth per net using Kahn's topological order.
-    let depth_issues = compute_logic_depth(&graph, &is_loop_vid, hier_to_module, bit_spans, budget);
+    let depth_issues = compute_logic_depth(&graph, &is_loop_vid, hier_to_module, lookup, budget);
 
     (loop_issues, depth_issues)
 }
@@ -1060,6 +1064,15 @@ fn tarjan_scc(graph: &BitGraph) -> Vec<Vec<u32>> {
                     lowlink[parent] = lowlink[parent].min(lowlink[v_val]);
                 }
                 if lowlink[v_val] == index[v_val] {
+                    // A singleton without a self-edge cannot be a loop.
+                    // Avoid a heap allocation for each acyclic vertex.
+                    if tarjan_stack.last() == Some(&(v_val as u32))
+                        && !graph.adj[v_val].iter().any(|&(w, _)| w as usize == v_val)
+                    {
+                        tarjan_stack.pop();
+                        on_stack[v_val] = false;
+                        continue;
+                    }
                     let mut comp = Vec::new();
                     while let Some(w) = tarjan_stack.pop() {
                         on_stack[w as usize] = false;
@@ -1081,7 +1094,7 @@ fn compute_logic_depth(
     graph: &BitGraph,
     is_loop_vid: &[bool],
     hier_to_module: &HashMap<String, String>,
-    bit_spans: &BTreeMap<(String, String), SourceSpan>,
+    lookup: &impl Fn(&(String, String)) -> Option<SourceSpan>,
     budget: u32,
 ) -> Vec<LogicDepthIssue> {
     if budget == 0 {
@@ -1153,9 +1166,7 @@ fn compute_logic_depth(
                 .get(&hier)
                 .cloned()
                 .unwrap_or_else(|| hier.rsplit('.').next().unwrap_or(&hier).to_string());
-            let span = bit_spans
-                .get(&(hier.clone(), net.clone()))
-                .cloned()
+            let span = lookup(&(hier.clone(), net.clone()))
                 .unwrap_or_else(|| SourceSpan::synthetic("<graph>"));
             LogicDepthIssue {
                 hier_path: format!("{hier}.{net}"),
@@ -1179,9 +1190,37 @@ struct InstanceGraph {
     module: String,
     bits: BitGraph,
     parts: Vec<Part>,
+    topology: Arc<FragmentTopology>,
+    local: crate::GraphIssues,
+}
+
+#[derive(Clone)]
+struct FragmentTopology {
     edges: Vec<GraphEdge>,
     spans: BTreeMap<(String, String), SourceSpan>,
-    local: crate::GraphIssues,
+}
+
+/// Immutable word-level connectivity in hierarchy traversal order. Ordinary
+/// diagnostic pushes only consume bit-level results. Share unchanged fragments
+/// with the next generation until RCA or a topology query needs a flat graph.
+#[derive(Default)]
+pub struct DeferredTopology(Vec<Arc<FragmentTopology>>);
+
+impl DeferredTopology {
+    pub fn materialize(self, graph: &mut crate::DesignGraph) {
+        graph
+            .edges
+            .reserve(self.0.iter().map(|part| part.edges.len()).sum());
+        for part in self.0 {
+            graph.edges.extend_from_slice(&part.edges);
+            for (key, span) in &part.spans {
+                graph
+                    .node_spans
+                    .entry(key.clone())
+                    .or_insert_with(|| span.clone());
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1261,12 +1300,8 @@ impl IncrementalGraph {
     /// Move spans in unchanged fragments before replacing the edited module.
     pub fn relocate(&mut self, shift: vericore_ir::span::LineShift<'_>) {
         for fragment in self.instances.values_mut() {
-            crate::relocate_fragment(
-                &mut fragment.edges,
-                &mut fragment.spans,
-                &mut fragment.local,
-                shift,
-            );
+            let part = Arc::make_mut(&mut fragment.topology);
+            crate::relocate_fragment(&mut part.edges, &mut part.spans, &mut fragment.local, shift);
         }
         for (loops, depths) in self.solved.values_mut() {
             for issue in loops {
@@ -1293,6 +1328,36 @@ impl IncrementalGraph {
         dirty: &std::collections::BTreeSet<String>,
         obsolete: impl Fn() -> bool,
     ) -> Option<crate::DesignGraph> {
+        let (mut result, topology) = self.update_deferred(
+            irs,
+            ilms,
+            library,
+            constraints,
+            sources,
+            tops,
+            opts,
+            dirty,
+            obsolete,
+        )?;
+        topology.materialize(&mut result);
+        Some(result)
+    }
+
+    /// Return issue data immediately and defer flattening edges and spans.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_deferred(
+        &mut self,
+        irs: &BTreeMap<String, ModuleIr>,
+        ilms: &BTreeMap<String, LintIlm>,
+        library: Option<&vericore_libdb::LibDb>,
+        constraints: Option<&ConstraintSet>,
+        sources: &BTreeMap<String, String>,
+        tops: &[String],
+        opts: &GraphBuildOptions,
+        dirty: &std::collections::BTreeSet<String>,
+        obsolete: impl Fn() -> bool,
+    ) -> Option<(crate::DesignGraph, DeferredTopology)> {
+        let mut topology = DeferredTopology::default();
         let top_modules = crate::resolve_top_modules(irs, constraints, tops);
         let nodes = crate::expand_hierarchy(&top_modules, irs);
         let mut lines = vericore_ir::span::SourceLines::new(sources);
@@ -1309,13 +1374,14 @@ impl IncrementalGraph {
             let Some(ir) = irs.get(&inst.module_name) else {
                 continue;
             };
-            let cached = self.instances.remove(&inst.hier).filter(|old| {
+            let previous = self.instances.remove(&inst.hier);
+            let cached = previous.as_ref().is_some_and(|old| {
                 old.module == inst.module_name
                     && !dirty.contains(&inst.module_name)
                     && !ir.instances.iter().any(|c| dirty.contains(&c.module_name))
             });
-            let fragment = if let Some(cached) = cached {
-                cached
+            let fragment = if cached {
+                previous.expect("checked cached instance")
             } else {
                 let mut bits = BitGraph::new();
                 let mut spans = BTreeMap::new();
@@ -1332,7 +1398,27 @@ impl IncrementalGraph {
                     &mut spans,
                     &mut bits,
                 );
-                let parts = bits.parts(&mut self.next);
+                let mut parts = bits.parts(&mut self.next);
+                if let Some(old) = previous.filter(|old| old.module == inst.module_name) {
+                    // Even within a dirty instance, independent unchanged cones
+                    // keep their SCC/depth results. Vertex order is deterministic.
+                    // Reject reuse on a split, merge, remap or changed anchor.
+                    let prior: HashMap<_, _> =
+                        old.parts.iter().map(|p| (p.vertices[0], p)).collect();
+                    for part in &mut parts {
+                        if let Some(p) = prior.get(&part.vertices[0])
+                            && p.vertices == part.vertices
+                            && part.vertices.iter().all(|&v| {
+                                let key = &bits.sigs[bits.bits[v].0 as usize];
+                                bits.node_sig(v as u32) == old.bits.node_sig(v as u32)
+                                    && bits.adj[v] == old.bits.adj[v]
+                                    && spans.get(key) == old.topology.spans.get(key)
+                            })
+                        {
+                            part.id = p.id;
+                        }
+                    }
+                }
                 let mut local = crate::GraphIssues::default();
                 if constraints.is_none() {
                     crate::connectivity::analyze_connectivity(
@@ -1346,18 +1432,11 @@ impl IncrementalGraph {
                     module: inst.module_name.clone(),
                     bits,
                     parts,
-                    spans,
-                    edges,
+                    topology: Arc::new(FragmentTopology { edges, spans }),
                     local,
                 }
             };
-            result.edges.extend_from_slice(&fragment.edges);
-            for (key, span) in &fragment.spans {
-                result
-                    .node_spans
-                    .entry(key.clone())
-                    .or_insert_with(|| span.clone());
-            }
+            topology.0.push(fragment.topology.clone());
             if constraints.is_none() && seen.insert(&inst.module_name) {
                 macro_rules! append {
                     ($($field:ident),*)=>{$(result.issues.$field.extend_from_slice(&fragment.local.$field);)*};
@@ -1428,6 +1507,21 @@ impl IncrementalGraph {
                 .or_insert_with(Vec::new)
                 .push(part);
         }
+        // Parent binding sites take precedence over child port declarations,
+        // exactly as in a cold graph. Build this index only on an actual issue.
+        let spans = std::cell::OnceCell::new();
+        let lookup = |key: &(String, String)| {
+            let index = spans.get_or_init(|| {
+                let mut index = HashMap::new();
+                for part in &topology.0 {
+                    for (name, span) in &part.spans {
+                        index.entry(name).or_insert(span);
+                    }
+                }
+                index
+            });
+            index.get(key).copied().cloned()
+        };
         let mut solved = HashMap::new();
         let mut remap = Vec::new();
         for group in groups.into_values() {
@@ -1440,7 +1534,7 @@ impl IncrementalGraph {
                 for (source, part) in group {
                     bits.append_part(source, part, &mut remap);
                 }
-                solve(bits, &names, &result.node_spans, opts.max_logic_depth)
+                solve(bits, &names, &lookup, opts.max_logic_depth)
             });
             result.issues.comb_loops.extend_from_slice(&issues.0);
             result.issues.logic_depth.extend_from_slice(&issues.1);
@@ -1451,6 +1545,6 @@ impl IncrementalGraph {
             .issues
             .logic_depth
             .sort_by(|a, b| a.hier_path.cmp(&b.hier_path));
-        Some(result)
+        Some((result, topology))
     }
 }

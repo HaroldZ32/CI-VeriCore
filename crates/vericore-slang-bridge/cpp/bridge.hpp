@@ -50,6 +50,7 @@ class SlangSession {
 
     FfiFileParseSummary upsert_file(rust::Str path, rust::Slice<const rust::Str> include_dirs,
                                     rust::Str content, rust::Slice<const rust::Str> defines);
+    void seed_header(rust::Str path, rust::Str content);
     bool remove_file(rust::Str path);
     FfiSandboxElabResult elaborate_module_sandbox(const FfiSandboxElabRequest& req);
     [[nodiscard]] FfiBridgeMetrics metrics() const;

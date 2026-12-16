@@ -201,7 +201,8 @@ fn receive(reader: impl Read, tx: mpsc::SyncSender<io::Result<Slot>>) -> io::Res
     let mut last_version = None;
     // Compose ranges before coalescing. Dropping an already superseded
     // analysis must never drop a patch needed by the next revision.
-    let mut open = std::collections::HashMap::<String, (String, Option<i64>)>::new();
+    use crate::text_sync::Document;
+    let mut open = std::collections::HashMap::<String, (Document, Option<i64>)>::new();
     while let Some(mut msg) = read_frame(&mut input)? {
         let method = msg["method"].as_str().unwrap_or("");
         if let Some(uri) = msg
@@ -213,7 +214,7 @@ fn receive(reader: impl Read, tx: mpsc::SyncSender<io::Result<Slot>>) -> io::Res
             match method {
                 "textDocument/didOpen" => {
                     if let Some(text) = doc["text"].as_str() {
-                        open.insert(uri.to_owned(), (text.to_owned(), v));
+                        open.insert(uri.to_owned(), (Document::new(text), v));
                     }
                 }
                 "textDocument/didClose" => {
@@ -223,8 +224,7 @@ fn receive(reader: impl Read, tx: mpsc::SyncSender<io::Result<Slot>>) -> io::Res
                     if let Some((buf, _)) = open.get_mut(uri)
                         && let Some(text) = msg["params"]["text"].as_str()
                     {
-                        buf.clear();
-                        buf.push_str(text);
+                        *buf = Document::new(text);
                     }
                 }
                 "textDocument/didChange" if msg.get("id").is_none() => {
@@ -238,8 +238,7 @@ fn receive(reader: impl Read, tx: mpsc::SyncSender<io::Result<Slot>>) -> io::Res
                             .filter(|c| c["range"].is_null())
                             .and_then(|c| c["text"].as_str())
                         {
-                            text.clear();
-                            text.push_str(full);
+                            *text = Document::new(full);
                         } else {
                             let Some(changes) = msg["params"]["contentChanges"]
                                 .as_array()
@@ -247,10 +246,11 @@ fn receive(reader: impl Read, tx: mpsc::SyncSender<io::Result<Slot>>) -> io::Res
                             else {
                                 continue;
                             };
-                            if crate::text_sync::update(text, changes).is_none() {
+                            if text.update(changes).is_none() {
                                 continue;
                             }
-                            msg["params"]["contentChanges"] = serde_json::json!([{"text":text}]);
+                            msg["params"]["contentChanges"] =
+                                serde_json::json!([{"text":text.text}]);
                         }
                         *old = v;
                     }

@@ -27,6 +27,14 @@ pub struct FileParseSummary {
     pub path: String,
     pub content_hash: u64,
     pub cache_hit: bool,
+    #[serde(default)]
+    pub preprocessor_hash: u64,
+    #[serde(default)]
+    pub includes: Vec<String>,
+    #[serde(default)]
+    pub unit_packages: Vec<String>,
+    #[serde(default)]
+    pub module_packages: std::collections::BTreeMap<String, Vec<String>>,
     pub declared_modules: Vec<String>,
     pub declared_packages: Vec<String>,
     pub referenced_packages: Vec<String>,
@@ -104,6 +112,14 @@ impl SlangSession {
             path: raw.path,
             content_hash: raw.content_hash,
             cache_hit: raw.cache_hit,
+            preprocessor_hash: raw.preprocessor_hash,
+            includes: raw.includes,
+            unit_packages: raw.unit_packages,
+            module_packages: raw
+                .module_stubs
+                .iter()
+                .map(|stub| (stub.module_name.clone(), stub.packages.clone()))
+                .collect(),
             declared_modules: raw.declared_modules,
             declared_packages: raw.declared_packages,
             referenced_packages: raw.referenced_packages,
@@ -117,6 +133,14 @@ impl SlangSession {
             module_spans: raw.module_spans.into_iter().map(convert_span).collect(),
             diagnostics: raw.diagnostics.into_iter().map(convert_diag).collect(),
         })
+    }
+
+    /// Install an editor header before parsing any source in a fresh session.
+    pub fn seed_header(&mut self, path: &str, text: &str) -> Result<(), BridgeError> {
+        self.inner
+            .pin_mut()
+            .seed_header(path, text)
+            .map_err(|e| BridgeError::FfiError(e.to_string()))
     }
 
     /// Removes `path` from the `SyntaxTree` cache.

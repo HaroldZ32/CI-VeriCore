@@ -17,8 +17,8 @@ pub use model::{
 };
 pub use vcilm_compose::compose_hierarchical_vcilm;
 
-pub use comb_loop::IncrementalGraph;
 use comb_loop::InstNode;
+pub use comb_loop::{DeferredTopology, IncrementalGraph};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use vericore_ir::{LintIlm, ModuleIr, SourceSpan};
 use vericore_libdb::LibDb;

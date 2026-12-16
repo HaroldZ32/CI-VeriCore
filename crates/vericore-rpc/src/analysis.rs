@@ -1,7 +1,7 @@
 //! The analysis thread owns one persistent copy of graph inputs. Its mailbox
 //! merges deltas, never dropping an earlier document's edits when a newer one
 //! arrives. Only the newest generation may publish a result.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -58,12 +58,13 @@ impl Shift {
 pub(super) struct Delta {
     pub shifts: Vec<Shift>,
     pub modules: BTreeMap<String, ModuleIr>,
-    pub replacement: Option<GraphInputs>,
+    pub removed: BTreeSet<String>,
     pub sources: BTreeMap<String, String>,
 }
 
 pub(super) struct ResultSet {
     pub graph: DesignGraph,
+    pub topology: vericore_graph::DeferredTopology,
     pub findings: Vec<RuleFinding>,
 }
 
@@ -116,11 +117,10 @@ impl Worker {
                     };
                     // Install the new baseline even if a newer generation
                     // has already arrived. Its patches are relative to this one.
-                    if let Some((irs, ilms)) = delta.replacement {
-                        inputs.irs = irs;
-                        inputs.ilms = ilms;
-                        cache = vericore_graph::IncrementalGraph::default();
-                        dirty.clear();
+                    for key in delta.removed {
+                        inputs.irs.remove(&key);
+                        inputs.ilms.remove(&key);
+                        dirty.insert(key);
                     }
                     for movement in delta.shifts {
                         let shift = movement.as_shift();
@@ -135,6 +135,13 @@ impl Worker {
                         }
                     }
                     for (name, ir) in delta.modules {
+                        // Equal generated variants in untouched files can
+                        // retain both the graph fragment and its solved regions.
+                        if !delta.sources.contains_key(&ir.source_file)
+                            && inputs.irs.get(&name) == Some(&ir)
+                        {
+                            continue;
+                        }
                         dirty.insert(name.clone());
                         inputs.ilms.insert(name.clone(), ir.ilm.clone());
                         inputs.irs.insert(name, ir);
@@ -144,7 +151,7 @@ impl Worker {
                     if obsolete() {
                         continue;
                     }
-                    let Some(graph) = cache.update(
+                    let Some((graph, topology)) = cache.update_deferred(
                         &inputs.irs,
                         &inputs.ilms,
                         inputs.library.as_ref(),
@@ -164,7 +171,14 @@ impl Worker {
                     let findings = engine.evaluate_design_l3(&graph, &inputs.sources);
                     if !obsolete()
                         && tx
-                            .send((generation, ResultSet { graph, findings }))
+                            .send((
+                                generation,
+                                ResultSet {
+                                    graph,
+                                    topology,
+                                    findings,
+                                },
+                            ))
                             .is_err()
                     {
                         break;
@@ -181,12 +195,12 @@ impl Worker {
     pub fn submit(&self, generation: u64, delta: Delta) {
         self.supersede(generation);
         if let Ok(mut queue) = self.shared.queue.lock() {
-            if delta.replacement.is_some() {
-                // A complete snapshot supersedes earlier IR edits and shifts.
-                // Source changes are independent and still need merging.
-                queue.delta.replacement = delta.replacement;
-                queue.delta.modules.clear();
-                queue.delta.shifts.clear();
+            for name in delta.removed {
+                queue.delta.modules.remove(&name);
+                queue.delta.removed.insert(name);
+            }
+            for name in delta.modules.keys() {
+                queue.delta.removed.remove(name);
             }
             // Already queued replacements predate these movements.
             for movement in &delta.shifts {

@@ -150,7 +150,8 @@ impl VeriCoreDb {
         let record = self.file_records.get(path)?;
         let summary = &record.summary;
         let original = self.file_contents.get(path)?;
-        if summary.module_spans.len() < 2
+        if (!self.header_buffers.is_empty() && text.contains('`'))
+            || summary.module_spans.len() < 2
             || summary.module_spans.len() != summary.declared_modules.len()
             || !summary.declared_packages.is_empty()
             || !summary.referenced_packages.is_empty()
@@ -409,18 +410,176 @@ impl PreparedEdit {
 }
 
 impl VeriCoreDb {
-    /// Snapshot only the compilation unit and its imported stubs. Create the
-    /// FFI session on the worker; no Slang object crosses a thread boundary.
+    /// A large single declaration has no sibling that can be isolated.
+    /// Only preview a bounded window ending at an unchanged module item.
+    /// No partial tree or speculative IR ever enters the DB.
+    pub fn large_single_module(&self, path: &Path, text: &str) -> Option<&str> {
+        let rec = self.file_records.get(path)?;
+        let [name] = rec.summary.declared_modules.as_slice() else {
+            return None;
+        };
+        (text.len() >= 64 * 1024
+            && (self.header_buffers.is_empty() || !text.contains('`'))
+            && rec.summary.declared_packages.is_empty()
+            && rec.summary.referenced_packages.is_empty()
+            && self.dag.module_to_file.get(name).is_some_and(|p| p == path)
+            && self.file_content(path)? != text)
+            .then_some(name)
+    }
+
+    pub fn preview_window(
+        &self,
+        path: &Path,
+        text: &str,
+    ) -> Option<(String, Vec<super::Diagnostic>)> {
+        let target = self.large_single_module(path, text)?;
+        let original = self.file_content(path)?;
+        // Use a real following item as lookahead, so a missing semicolon
+        // points at the same location as in a complete parse. Reject context
+        // whose interpretation could depend on omitted tokens.
+        let tail = original
+            .bytes()
+            .rev()
+            .zip(text.bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let boundary = text.len() - tail;
+        let rest = text.get(boundary..)?;
+        let lookahead = rest.split_once('\n')?.1;
+        let mut end = text.len() - lookahead.len();
+        for line in lookahead.split_inclusive('\n') {
+            end += line.len();
+            if line.trim_end().ends_with(';') {
+                break;
+            }
+        }
+        let prefix = text.get(..end)?;
+        if end >= text.len()
+            || !prefix.trim_end().ends_with(';')
+            || !prefix.trim_start().starts_with("module ")
+            || text.contains('`')
+            || prefix.contains(['"', '\\'])
+            || prefix.contains("/*")
+            || prefix.contains("//")
+            || text.contains("import ")
+        {
+            return None;
+        }
+        // For edits far below the header, elide only whole, unchanged
+        // declarations. Preserve newlines so Slang keeps real coordinates.
+        const WINDOW: usize = 32 * 1024;
+        let mut source = String::new();
+        let mut skipped = "";
+        if end > WINDOW {
+            let header_end = prefix.find(';')? + 1;
+            let header_end = header_end + prefix[header_end..].find('\n')? + 1;
+            let shared = original
+                .bytes()
+                .zip(text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let start = prefix.get(..shared.min(boundary))?.rfind('\n')? + 1;
+            if start < header_end || end - start + header_end > WINDOW {
+                return None;
+            }
+            skipped = &prefix[header_end..start];
+            source.push_str(&prefix[..header_end]);
+            for line in skipped.lines() {
+                let code = line.trim();
+                if !code.is_empty()
+                    && (!code.ends_with(';')
+                        || !code.split_terminator(';').all(|item| {
+                            matches!(
+                                item.split_whitespace().next(),
+                                Some("wire" | "logic" | "assign" | "reg")
+                            )
+                        }))
+                {
+                    return None;
+                }
+                source.push('\n');
+            }
+            source.push_str(&prefix[start..]);
+        } else {
+            source.push_str(prefix);
+        }
+        source.push_str("endmodule\n");
+        let file = path.to_str()?;
+        let mut session = SlangSession::new().ok()?;
+        let parsed = session.upsert_file(file, &source, &[], &[]).ok()?;
+        if parsed.declared_modules != [target]
+            || !parsed.instantiated_modules.is_empty()
+            || !parsed.referenced_packages.is_empty()
+        {
+            return None;
+        }
+        let stop = source.lines().count().saturating_sub(1) as u32;
+        let mut errors: Vec<_> = parsed
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity == super::DiagSeverity::Error)
+            .collect();
+        if errors.iter().any(|d| d.span.start_line > stop) {
+            return None;
+        }
+        if errors.is_empty() {
+            let ir = session
+                .elaborate_module_sandbox(SandboxElabRequest {
+                    target_module: target,
+                    target_file: file,
+                    package_files: &[],
+                    child_stubs: &[],
+                    param_overrides: &[],
+                })
+                .ok()?;
+            // Later declarations can resolve names. Do not report a missing
+            // name when the omitted part could contain its definition.
+            let mut incomplete = false;
+            for d in ir
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.severity == super::DiagSeverity::Error)
+            {
+                if d.code != "UndeclaredIdentifier" || d.span.start_line > stop {
+                    return None;
+                }
+                let ident = d.message.split('\'').nth(1)?;
+                if text[end..].contains(ident) || skipped.contains(ident) {
+                    incomplete = true;
+                } else {
+                    errors.push(d);
+                }
+            }
+            if incomplete && errors.is_empty() {
+                return None;
+            }
+        }
+        Some((source, errors))
+    }
+
+    /// Prepare the full compilation unit corresponding to an isolated preview.
     pub fn prepare_editor_edit(
         &self,
         path: &Path,
         text: String,
         preview: &ModulePreview,
     ) -> Option<impl FnOnce(&AtomicBool) -> Option<PreparedEdit> + Send + 'static> {
+        self.prepare_editor_unit(path, text, &preview.ir.module_name, None)
+    }
+
+    /// The worker owns the Slang session. Send syntax errors before
+    /// elaborating the exact same tree, without crossing the FFI with it.
+    pub fn prepare_editor_unit(
+        &self,
+        path: &Path,
+        text: String,
+        target: &str,
+        early: Option<std::sync::mpsc::Sender<Vec<super::Diagnostic>>>,
+    ) -> Option<impl FnOnce(&AtomicBool) -> Option<PreparedEdit> + Send + 'static> {
         let record = self.file_records.get(path)?;
         let old = record.summary.clone();
         let baseline = record.content_hash;
-        let target = preview.ir.module_name.clone();
+        let target = target.to_owned();
         let task = self.prepare_parallel_elab_task(&target, path).ok()?;
         if !task.package_files.is_empty() {
             return None;
@@ -459,6 +618,17 @@ impl VeriCoreDb {
             let summary = session
                 .upsert_file(&task.target_path_str, &text, &dirs, &defs)
                 .ok()?;
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(tx) = early
+                && summary
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == super::DiagSeverity::Error)
+            {
+                let _ = tx.send(summary.diagnostics.clone());
+            }
             if old.declared_modules != summary.declared_modules
                 || summary.instantiated_modules != old.instantiated_modules
                 || !summary.declared_packages.is_empty()
