@@ -432,3 +432,113 @@ fn changed_rhs_ranges_and_header_references_match_rebuilt_index() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn leaf_splices_match_fresh_index_for_paste_reorder_and_undo() {
+    let root = temp_dir("leaf_splice");
+    let path = root.join("leaf.sv");
+    let source = |ports: &str, middle: &str, rhs: &str| {
+        format!(
+            "module leaf({ports}, output logic y);\nwire x = a;\n{middle}wire tail = {rhs};\nassign y = tail;\nendmodule\n"
+        )
+    };
+    let ports = "input logic a, b";
+    let original = source(ports, "", "x ^ b");
+    let mut block = "wire head = x & b;\n".to_owned();
+    for i in 0..300 {
+        block.push_str(&format!("wire extra_{i} = head ^ x;\n"));
+    }
+    let paste = source(ports, &block, "extra_298 | extra_299");
+    fs::write(&path, &original).unwrap();
+    let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+        root_dir: root.clone(),
+        cache_dir: root.join("cache"),
+        source_files: vec![path.clone()],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut index = SymbolIndex::build_from_db(&mut db, &BTreeMap::new()).unwrap();
+    for text in [
+        paste.clone(),
+        original.clone(),
+        paste
+            .replace("extra_298", "swapped")
+            .replace("extra_299", "extra_298")
+            .replace("swapped", "extra_299"),
+        source(
+            "input bit b, input logic a",
+            "wire signed [3:0] wider = {4{x}};\n",
+            "wider[0]",
+        ),
+        source(ports, "wire head = x;\n", "head"),
+        original,
+    ] {
+        let edit = db.apply_buffer_edit(&path, &text).unwrap();
+        index
+            .update_modules_from_db(&mut db, &path, &text, &edit.reelaborated_modules)
+            .unwrap();
+        let cold =
+            SymbolIndex::build_from_db(&mut db, &BTreeMap::from([(path.clone(), text)])).unwrap();
+        assert_eq!(index.module_spans, cold.module_spans);
+        assert_eq!(index.ilms, cold.ilms);
+        assert!(index.irs == cold.irs);
+        assert!(index.symbols == cold.symbols);
+        assert!(index.file_symbols == cold.file_symbols);
+        assert!(index.file_refs == cold.file_refs);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn verified_prefix_and_suffix_edits_keep_port_counts_and_hover_in_sync() {
+    let root = temp_dir("leaf_counts");
+    let path = root.join("leaf.sv");
+    for (case, newline) in ["\n", "\r\n"].into_iter().enumerate() {
+        let source = format!(
+            "module leaf(\ninput logic a, b,\noutput logic y\n)\n;\nwire x = a;\nwire z = x ^ b;\nwire tail = z ^ a;\nassign y = tail;\n{}\nendmodule\n",
+            " ".repeat(64 * 1024)
+        );
+        // The prefix gains two reads of a while the suffix loses one.
+        let paste = source
+            .replace("wire x", "wire extra = a & a;\nwire x")
+            .replace("z ^ a", "z ^ b");
+        let original = source.replace('\n', newline);
+        fs::write(&path, &original).unwrap();
+        let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+            root_dir: root.clone(),
+            cache_dir: root.join(format!("cache{case}")),
+            source_files: vec![path.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut index = SymbolIndex::build_from_db(&mut db, &BTreeMap::new()).unwrap();
+        for (text, reads) in [(paste.replace('\n', newline), 3), (original, 2)] {
+            let edit = db.prepare_leaf_edit(&path, &text).expect("verified leaf");
+            assert!(edit.prefix_shift().is_some());
+            assert_eq!(edit.references().count(), 1);
+            assert!(!edit.preview().contains('\r'));
+            db.accept_leaf_edit(&path, &text, &edit, false)
+                .unwrap()
+                .unwrap();
+            index
+                .file_texts
+                .insert(edit.file().to_owned(), text.clone());
+            assert!(index.update_leaf(&edit));
+            let port = &index.symbols[&("leaf".into(), "a".into())];
+            assert_eq!((port.driver_count, port.load_count), (0, reads));
+            let hover = hover_at(&index, &path, &text, 2, 13).unwrap();
+            assert!(
+                hover
+                    .markdown
+                    .contains(&format!("`0` driver(s), `{reads}` load(s)"))
+            );
+            let rebuilt =
+                SymbolIndex::build_from_db(&mut db, &BTreeMap::from([(path.clone(), text)]))
+                    .unwrap();
+            assert_eq!(index.symbols, rebuilt.symbols);
+            assert_eq!(index.file_symbols, rebuilt.file_symbols);
+            assert_eq!(index.file_refs, rebuilt.file_refs);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}

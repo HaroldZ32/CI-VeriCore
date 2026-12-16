@@ -27,6 +27,48 @@ impl ModulePreview {
     }
 }
 
+// Comparing blocks lets slice equality skip long unchanged stretches at
+// memory speed. Resolve the final partial block exactly, including CRLF.
+pub(super) fn shared_prefix(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let n = a
+        .chunks_exact(512)
+        .zip(b.chunks_exact(512))
+        .take_while(|(x, y)| x == y)
+        .count()
+        * 512;
+    n + a[n..]
+        .iter()
+        .zip(&b[n..])
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+pub(super) fn shared_suffix(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let n = a
+        .rchunks_exact(512)
+        .zip(b.rchunks_exact(512))
+        .take_while(|(x, y)| x == y)
+        .count()
+        * 512;
+    n + a[..a.len() - n]
+        .iter()
+        .rev()
+        .zip(b[..b.len() - n].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+pub(super) fn shared_last_lines(a: &str, b: &str) -> usize {
+    let n = shared_suffix(a, b);
+    let tail = &a.as_bytes()[a.len() - n..];
+    // A byte match can start inside a token or a UTF-8 code point.
+    tail.iter()
+        .position(|&c| c == b'\n')
+        .map_or(0, |i| n - i - 1)
+}
+
 // Only permit complete comment/blank lines. Never classify directives in
 // comments as inert; lint and synthesis pragmas have observable effects.
 fn trivia_change(before: &str, after: &str) -> Option<u32> {
@@ -222,6 +264,41 @@ impl VeriCoreDb {
         }
         source.push_str(&"\n".repeat((span.start_line as usize - 1).checked_sub(first)?));
         source.push_str(body);
+        // An exact undo can already contain the complete elaboration of
+        // this leaf. Use it for the transient view when diagnostics changed
+        // and the full unit (including its ancestors) must be restored.
+        if let Some(unit) = self.editor_undo(path, text)
+            && unit.summary.diagnostics.is_empty()
+            && let Some(ir) = unit.modules.get(name)
+            && ir.instances.is_empty()
+            && self
+                .irs
+                .get(name)
+                .is_some_and(|old| old.diagnostics != ir.diagnostics)
+            && let Some((_, end)) = unit
+                .summary
+                .module_stubs
+                .iter()
+                .zip(&unit.summary.module_spans)
+                .find(|(m, _)| &m.module_name == name)
+            && end.start_line == span.start_line
+            && end.end_line as usize == source.lines().count()
+            && ir.diagnostics.iter().all(|d| {
+                d.span.file == end.file
+                    && (end.start_line..=end.end_line).contains(&d.span.start_line)
+            })
+        {
+            return Some(ModulePreview {
+                previous: span.clone(),
+                baseline: record.content_hash,
+                candidate: None,
+                end: end.clone(),
+                line_delta: end.end_line as i32 - span.end_line as i32,
+                trivia_after: None,
+                source,
+                ir: ir.clone(),
+            });
+        }
         let mut session = SlangSession::new().ok()?;
         if cancelled.load(Ordering::Acquire) {
             return None;
@@ -383,6 +460,7 @@ impl VeriCoreDb {
         self.file_contents.insert(path.to_owned(), text.to_owned());
         self.main_session_files.remove(path);
         self.unsaved_files.insert(path.to_owned());
+        self.leaf_layout = None;
         let name = &preview.ir.module_name;
         self.specialized_irs.retain(|(m, _), _| m != name);
         self.cached_diagnostics.remove(name);
@@ -391,6 +469,56 @@ impl VeriCoreDb {
         }
         true
     }
+}
+
+fn simple_items(line: &str) -> bool {
+    let code = line.trim();
+    code.is_empty()
+        || (code.ends_with(';')
+            && code.split_terminator(';').all(|item| {
+                matches!(
+                    item.split_whitespace().next(),
+                    Some("wire" | "logic" | "assign" | "reg")
+                )
+            }))
+}
+
+// A range replacement can include two distant edits. Walk back from the
+// last edited line in each revision and omit only byte-identical whole
+// items between them. Return both offsets because a paste can shift lines.
+fn middle_gap(
+    original: &str,
+    text: &str,
+    header: usize,
+    tail: usize,
+) -> Option<(usize, usize, usize)> {
+    let before_last = |src: &str| Some(src.get(..src.len() - tail)?.rfind('\n')? + 1);
+    let old_end = before_last(original)?;
+    let end = before_last(text)?;
+    let old = original.get(header..old_end)?;
+    let new = text.get(header..end)?;
+    let shared = old
+        .split_inclusive('\n')
+        .rev()
+        .zip(new.split_inclusive('\n').rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(line, _)| line.len())
+        .sum::<usize>();
+    // Keep the first unchanged item as lookahead for the earlier edit.
+    let keep = text[end - shared..end].find('\n')? + 1;
+    let len = shared - keep;
+    let start = end - len;
+    let old_start = old_end - len;
+    let old_head = &original[header..old_start];
+    if old_head.contains(['`', '"', '\\'])
+        || old_head.contains("/*")
+        || old_head.contains("//")
+        || !old_head.lines().all(simple_items)
+        || !text[header..start].lines().all(simple_items)
+    {
+        return None;
+    }
+    Some((start, end, old_start))
 }
 
 /// Editor compilation prepared away from the database owner. It cannot
@@ -438,12 +566,7 @@ impl VeriCoreDb {
         // Use a real following item as lookahead, so a missing semicolon
         // points at the same location as in a complete parse. Reject context
         // whose interpretation could depend on omitted tokens.
-        let tail = original
-            .bytes()
-            .rev()
-            .zip(text.bytes().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let tail = shared_suffix(original, text);
         let boundary = text.len() - tail;
         let rest = text.get(boundary..)?;
         let lookahead = rest.split_once('\n')?.1;
@@ -459,9 +582,9 @@ impl VeriCoreDb {
             || !prefix.trim_end().ends_with(';')
             || !prefix.trim_start().starts_with("module ")
             || text.contains('`')
-            || prefix.contains(['"', '\\'])
-            || prefix.contains("/*")
-            || prefix.contains("//")
+            || prefix.contains('"')
+            || prefix.contains('\\')
+            || (prefix.contains('/') && (prefix.contains("/*") || prefix.contains("//")))
             || text.contains("import ")
         {
             return None;
@@ -472,39 +595,39 @@ impl VeriCoreDb {
         let mut source = String::new();
         let mut skipped = "";
         let mut omitted_lines = 0..0;
+        let mut before_gap = 0;
         if end > WINDOW {
             let header_end = prefix.find(';')? + 1;
             let header_end = header_end + prefix[header_end..].find('\n')? + 1;
-            let shared = original
-                .bytes()
-                .zip(text.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
+            let shared = shared_prefix(original, text);
             let start = prefix.get(..shared.min(boundary))?.rfind('\n')? + 1;
-            if start < header_end || end - start + header_end > WINDOW {
+            if start < header_end {
                 return None;
             }
-            skipped = &prefix[header_end..start];
-            source.push_str(&prefix[..header_end]);
-            let first = source.lines().count() as u32 + 1;
-            omitted_lines = first..first;
-            for line in skipped.lines() {
-                omitted_lines.end += 1;
-                let code = line.trim();
-                if !code.is_empty()
-                    && (!code.ends_with(';')
-                        || !code.split_terminator(';').all(|item| {
-                            matches!(
-                                item.split_whitespace().next(),
-                                Some("wire" | "logic" | "assign" | "reg")
-                            )
-                        }))
-                {
-                    return None;
-                }
-                source.push('\n');
+            let (gap, resume, old_gap) = if end - start + header_end <= WINDOW {
+                (header_end, start, header_end)
+            } else {
+                middle_gap(original, text, header_end, tail)?
+            };
+            if end - resume + gap > WINDOW {
+                return None;
             }
-            source.push_str(&prefix[start..]);
+            skipped = &prefix[gap..resume];
+            source.push_str(&prefix[..gap]);
+            before_gap = source.lines().count() as u32;
+            let first = original[..old_gap].lines().count() as u32 + 1;
+            let count = skipped.lines().count();
+            omitted_lines = first..first + count as u32;
+            if !self
+                .leaf_layout
+                .as_ref()
+                .is_some_and(|layout| layout.simple_gap(target, omitted_lines.end))
+                && !skipped.lines().all(simple_items)
+            {
+                return None;
+            }
+            source.extend(std::iter::repeat_n('\n', count));
+            source.push_str(&prefix[resume..]);
         } else {
             source.push_str(prefix);
         }
@@ -545,20 +668,32 @@ impl VeriCoreDb {
                 .into_iter()
                 .filter(|d| d.severity == super::DiagSeverity::Error)
             {
-                if d.code != "UndeclaredIdentifier" || d.span.start_line > stop {
+                if d.span.start_line > stop {
                     return None;
                 }
                 let ident = d.message.split('\'').nth(1)?;
-                if text[end..].contains(ident) || skipped.contains(ident) {
-                    unresolved.insert(ident.to_owned());
-                } else {
-                    errors.push(d);
+                // A nearby spelling in the window changes Slang's diagnostic
+                // code. Check the original name, never the suggested one.
+                match d.code.as_str() {
+                    "UndeclaredIdentifier"
+                        if !text[end..].contains(ident) && !skipped.contains(ident) =>
+                    {
+                        errors.push(d)
+                    }
+                    "UndeclaredIdentifier" | "TypoIdentifier" => {
+                        // An earlier use cannot rely on a later, omitted declaration.
+                        if d.span.start_line <= before_gap {
+                            return None;
+                        }
+                        unresolved.insert(ident.to_owned());
+                    }
+                    _ => return None,
                 }
             }
-            if !unresolved.is_empty() && errors.is_empty() {
+            if !unresolved.is_empty() {
                 // A truncated window omits earlier declarations. Only suppress
                 // its artificial missing-name errors when the accepted IR
-                // locates those nets in the byte-identical skipped prefix.
+                // locates those nets in the byte-identical omitted lines of the old revision.
                 // Never rely on a name merely appearing in a use or comment.
                 if omitted_lines.is_empty() {
                     return None;
@@ -584,7 +719,7 @@ impl VeriCoreDb {
 
     /// Recover a complete editor revision by exact source equality. Its IR is
     /// moved to the worker and goes through the usual acceptance and lint path.
-    pub fn take_editor_undo(&mut self, path: &Path, text: &str) -> Option<PreparedEdit> {
+    fn editor_undo(&self, path: &Path, text: &str) -> Option<&PreparedEdit> {
         let (source, edit) = self.previous_unit.as_ref()?;
         let current = self.file_records.get(path)?;
         if source != text
@@ -593,6 +728,11 @@ impl VeriCoreDb {
         {
             return None;
         }
+        Some(edit)
+    }
+
+    pub fn take_editor_undo(&mut self, path: &Path, text: &str) -> Option<PreparedEdit> {
+        self.editor_undo(path, text)?;
         self.previous_unit.take().map(|(_, edit)| edit)
     }
 

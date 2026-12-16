@@ -68,31 +68,27 @@ pub(crate) fn evaluate_m2_l2_rules(
         && policy.is_rule_enabled(meta)
     {
         for &(line_no, line) in &mod_lines {
-            let lower = line.to_ascii_lowercase();
-            let has_comment = lower.contains("//") || lower.contains("/*");
-            let pragma_hit = if has_comment {
-                let comment_part = lower
-                    .split_once("//")
-                    .map(|(_, r)| r)
-                    .or_else(|| lower.split_once("/*").map(|(_, r)| r))
-                    .unwrap_or("");
-                if comment_part.contains("translate_off") {
-                    Some("translate_off")
-                } else if comment_part.contains("synthesis")
-                    && (comment_part.contains(" off")
-                        || comment_part.contains("full_case")
-                        || comment_part.contains("parallel_case"))
-                {
-                    Some("synthesis pragma")
-                } else if comment_part.contains("synopsys")
-                    && (comment_part.contains("full_case")
-                        || comment_part.contains("parallel_case")
-                        || comment_part.contains("translate_off"))
-                {
-                    Some("synopsys pragma")
-                } else {
-                    None
-                }
+            if !line.contains('/') {
+                continue;
+            }
+            let Some((_, comment)) = line.split_once("//").or_else(|| line.split_once("/*")) else {
+                continue;
+            };
+            let comment_part = comment.to_ascii_lowercase();
+            let pragma_hit = if comment_part.contains("translate_off") {
+                Some("translate_off")
+            } else if comment_part.contains("synthesis")
+                && (comment_part.contains(" off")
+                    || comment_part.contains("full_case")
+                    || comment_part.contains("parallel_case"))
+            {
+                Some("synthesis pragma")
+            } else if comment_part.contains("synopsys")
+                && (comment_part.contains("full_case")
+                    || comment_part.contains("parallel_case")
+                    || comment_part.contains("translate_off"))
+            {
+                Some("synopsys pragma")
             } else {
                 None
             };
@@ -129,6 +125,9 @@ pub(crate) fn evaluate_m2_l2_rules(
     {
         let mut in_casez = false;
         for &(line_no, line) in &mod_lines {
+            if !in_casez && !line.contains("casez") {
+                continue;
+            }
             let code = strip_line_comment(line);
             let trimmed = code.trim();
             if has_keyword(trimmed, "casez") {
@@ -172,6 +171,9 @@ pub(crate) fn evaluate_m2_l2_rules(
         && policy.is_rule_enabled(meta)
     {
         for &(line_no, line) in &mod_lines {
+            if !line.contains('\'') {
+                continue;
+            }
             let code = strip_line_comment(line);
             if has_logical_eq_with_xz(code) {
                 let fp = compute_ast_fingerprint(meta.id, &ir.module_name, None, code.trim());
@@ -213,20 +215,25 @@ fn check_incomplete_sensitivity_lists(
     policy: &PolicyConfig,
     out: &mut Vec<RuleFinding>,
 ) {
-    let known_signals: HashSet<&str> = ir
-        .ilm
-        .ports
-        .iter()
-        .map(|p| p.name.as_str())
-        .chain(ir.nets.iter().map(|n| n.name.as_str()))
-        .collect();
+    // Large structural modules often have no explicit combinational sensitivity list.
+    let known_signals = std::cell::LazyCell::new(|| {
+        ir.ilm
+            .ports
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(ir.nets.iter().map(|n| n.name.as_str()))
+            .collect::<HashSet<&str>>()
+    });
 
     let mut idx = 0usize;
     while idx < mod_lines.len() {
         let (line_no, line) = mod_lines[idx];
+        if !line.trim_start().starts_with("always") {
+            idx += 1;
+            continue;
+        }
         let code = strip_line_comment(line).trim();
-        if code.starts_with("always")
-            && !code.starts_with("always_comb")
+        if !code.starts_with("always_comb")
             && !code.starts_with("always_ff")
             && !code.starts_with("always_latch")
             && let Some(at_pos) = code.find("@(")
@@ -370,16 +377,15 @@ fn extract_module_lines<'a>(lines: &[&'a str], ir: &ModuleIr) -> Vec<(u32, &'a s
     };
     for (idx, &line) in lines.iter().enumerate().skip(start) {
         let line_no = (idx + 1) as u32;
-        let trimmed = strip_line_comment(line).trim();
         if !in_mod {
-            if is_module_decl(trimmed, module_name) {
+            if is_module_decl(strip_line_comment(line).trim(), module_name) {
                 in_mod = true;
                 out.push((line_no, line));
             }
             continue;
         }
         out.push((line_no, line));
-        if has_keyword(trimmed, "endmodule") {
+        if line.contains("endmodule") && has_keyword(strip_line_comment(line).trim(), "endmodule") {
             break;
         }
     }

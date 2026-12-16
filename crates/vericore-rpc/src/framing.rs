@@ -61,7 +61,34 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
 
 /// Writes one `Content-Length`-framed JSON-RPC 2.0 message and flushes.
 pub fn write_frame<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
-    let bytes = serde_json::to_vec(msg)
+    write_payload(writer, serde_json::to_vec(msg))
+}
+
+// Keep responses inspectable for request matching. A completed diagnostic
+// notification may already have been encoded from borrowed server state.
+pub(crate) enum Outgoing {
+    Json(Value),
+    Notification(serde_json::Result<Vec<u8>>),
+}
+
+impl Outgoing {
+    pub fn json(&self) -> Option<&Value> {
+        match self {
+            Self::Json(value) => Some(value),
+            Self::Notification(_) => None,
+        }
+    }
+
+    pub fn write<W: Write>(self, writer: &mut W) -> io::Result<()> {
+        match self {
+            Self::Json(value) => write_frame(writer, &value),
+            Self::Notification(bytes) => write_payload(writer, bytes),
+        }
+    }
+}
+
+fn write_payload<W: Write>(writer: &mut W, payload: serde_json::Result<Vec<u8>>) -> io::Result<()> {
+    let bytes = payload
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("JSON encode: {e}")))?;
     write!(writer, "Content-Length: {}\r\n\r\n", bytes.len())?;
     writer.write_all(&bytes)?;

@@ -5,6 +5,8 @@
 
 mod cache;
 mod dag;
+mod leaf;
+pub use leaf::LeafEdit;
 mod preview;
 pub use preview::{ModulePreview, PreparedEdit};
 pub mod filelist;
@@ -201,6 +203,7 @@ pub struct VeriCoreDb {
     main_session_files: HashSet<PathBuf>,
     unsaved_files: HashSet<PathBuf>,
     file_contents: BTreeMap<PathBuf, String>,
+    leaf_layout: Option<leaf::LeafLayout>,
     previous_unit: Option<(String, PreparedEdit)>,
     dag: ModuleDag,
     topo_rank: HashMap<String, usize>,
@@ -265,6 +268,7 @@ impl VeriCoreDb {
             main_session_files: HashSet::new(),
             unsaved_files: HashSet::new(),
             file_contents: BTreeMap::new(),
+            leaf_layout: None,
             previous_unit: None,
             dag: ModuleDag::default(),
             topo_rank: HashMap::new(),
@@ -1180,6 +1184,7 @@ impl VeriCoreDb {
         // Keep one displaced editor unit for undo. Move its IR, never clone
         // it. Sessions are tied to this DB configuration. External packages,
         // includes, stubs and partial ancestor results must not enter the cache.
+        self.leaf_layout = None;
         self.previous_unit = None;
         let mut undo = None;
         if detached
@@ -2737,7 +2742,7 @@ mod tests {
         let root = temp_workspace("omitted_nets");
         let path = root.join("top.sv");
         let source = format!(
-            "module top(input wire a, output wire y);\nwire carried = a;\nwire stranded_suffix = a;\n{}\nwire x = a;\nassign y = x;\nwire later = a;\nendmodule\n",
+            "module top(input wire a, n6, output wire y);\nwire carried = a, n16 = a;\nwire stranded_suffix = a;\n{}\nwire x = a;\nassign y = x;\nwire later = a;\nendmodule\n",
             " ".repeat(64 * 1024)
         );
         fs::write(&path, &source).unwrap();
@@ -2761,12 +2766,173 @@ mod tests {
         // An unrelated substring or a declaration after the window is
         // insufficient evidence. Both wait for full resolution.
         assert!(preview("stranded").is_none());
+        // Slang suggests n6 for n16 in the truncated module. Only the
+        // actual spelling in the unchanged declaration may resolve a name.
+        let (_, errors) = preview("n16").unwrap();
+        assert!(errors.is_empty());
+        assert!(preview("n26").is_none());
+        assert!(preview("n26 ^ missing_net").is_none());
         assert!(preview("later").is_none());
         let (_, errors) = preview("missing_net").unwrap();
         assert!(
             errors
                 .iter()
                 .any(|d| d.code == "UndeclaredIdentifier" && d.span.start_line == 5)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn leaf_rewires_preserve_cold_ir_and_stale_edits_are_rejected() {
+        let root = temp_workspace("leaf_ir");
+        let path = root.join("leaf.sv");
+        let mut src = String::from(
+            "module leaf(input logic clk, a, b, spare, output logic y);\nwire c = a;\nwire prod; assign prod = a & b;\n",
+        );
+        for i in (0..4200).rev() {
+            let left = if i * 2 + 1 < 4200 {
+                format!("n{}", i * 2 + 1)
+            } else {
+                "a".to_owned()
+            };
+            let right = if i * 2 + 2 < 4200 {
+                format!("n{}", i * 2 + 2)
+            } else {
+                "b".to_owned()
+            };
+            src.push_str(&format!("wire n{i} = {left} ^ {right};\n"));
+        }
+        src.push_str("always_ff @(posedge clk) y <= n0 ^ c ^ prod;\nendmodule\n");
+        fs::write(&path, &src).unwrap();
+        let config = DbConfig {
+            root_dir: root.clone(),
+            cache_dir: root.join("cache"),
+            source_files: vec![path.clone()],
+            ..Default::default()
+        };
+        let (mut db, _) = VeriCoreDb::build_cold(config.clone()).unwrap();
+        db.ensure_ir("leaf").unwrap();
+        let attempt = |db: &mut VeriCoreDb, text: &str| db.prepare_leaf_edit(&path, text);
+        let stale = src.replace("n1 ^ n2", "a | b");
+        let pending = attempt(&mut db, &stale).expect("initial edit");
+        let pasted = src.replace(
+            "wire prod;",
+            "wire extra = spare ^ a;\nwire other = extra ^ c;\nwire prod;",
+        );
+        for text in [
+            src.replace("n1 ^ n2", "a | c"),
+            src.replace("n3 ^ n4", "a"),
+            src.replace("n1 ^ n2", "(a | b) ^ c"),
+            src.replace("n1 ^ n2", "n0 ^ c"),
+            src.replace("n1 ^ n2", "spare ^ clk"),
+            src.replace("n1 ^ n2", "a | b"),
+            src.replace("prod = a & b", "prod = a ^ c"),
+            src.replace("n1 ^ n2", "a | b").replace("n3 ^ n4", "b ^ c"),
+            src.clone(),
+            pasted.clone(),
+            pasted.replace("n1 ^ n2", "a ^ other"),
+            pasted.clone(),
+            src.replace("n1 ^ n2", "a ^ c"),
+            pasted.replace("n3 ^ n4", "a").replace("n1 ^ n2", "b"),
+            src.clone(),
+            src.replace("wire prod;", "\nwire prod;"),
+            src.clone(),
+        ] {
+            let change = attempt(&mut db, &text).expect("eligible rewire");
+            db.accept_leaf_edit(&path, &text, &change, false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                db.accept_leaf_edit(&path, &stale, &pending, false)
+                    .unwrap()
+                    .is_none()
+            );
+            let mut cold = SlangSession::new().unwrap();
+            let file = path.to_str().unwrap();
+            let summary = cold.upsert_file(file, &text, &[], &[]).unwrap();
+            let expected = cold
+                .elaborate_module_sandbox(SandboxElabRequest {
+                    target_module: "leaf",
+                    target_file: file,
+                    package_files: &[],
+                    child_stubs: &[],
+                    param_overrides: &[],
+                })
+                .unwrap();
+            let live = db.get_ir("leaf").unwrap();
+            assert_eq!(live.diagnostics, expected.diagnostics);
+            assert!(live.drivers == expected.drivers);
+            assert!(live.loads == expected.loads);
+            assert!(live.references == expected.references);
+            assert!(live == &expected);
+            assert_eq!(db.file_records[&path].content_hash, summary.content_hash);
+            assert_eq!(
+                db.file_records[&path].summary.module_spans,
+                summary.module_spans
+            );
+        }
+        for text in [
+            src.replace("wire c = a;\n", ""),
+            src.replace("wire c = a;\n", "").replace("n3 ^ n4", "b ^ c"),
+            src.replace("wire prod; assign prod = a & b;\n", "")
+                .replace("n3 ^ n4", "a"),
+            src.replace("wire c = a;", "wire n0 = a;\nwire c = a;"),
+            src.replace("wire c = a;", "wire hidden = unknown;\nwire c = a;"),
+            src.replace("n1 ^ n2", "unknown | a"),
+            src.replace("n1 ^ n2", "n1 ^ |"),
+            src.replace("n1 ^ n2", "a ^ b | c"),
+            src.replace("n1 ^ n2", "a; wire injected = b"),
+            src.replace("n1 ^ n2", "a\n | b"),
+            src.replace("n3 ^ n4", "n0 & c"),
+            src.replace("wire n0", "wire [1:0] n0"),
+            src.replace("a & b", "`TEST"),
+            src.replace("n0 ^ c ^ prod", "a ^ b"),
+        ] {
+            assert!(attempt(&mut db, &text).is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preview_keeps_both_edits_around_an_unchanged_block() {
+        let root = temp_workspace("distant_edits");
+        let path = root.join("top.sv");
+        let middle = (0..4000)
+            .map(|i| format!("wire net{i} = a;\n"))
+            .collect::<String>();
+        let source = format!(
+            "module top(input wire a, b, output wire y);\nwire first = a;\n{middle}wire last = b;\nassign y = last;\nendmodule\n"
+        );
+        fs::write(&path, &source).unwrap();
+        let (mut db, _) = VeriCoreDb::build_cold(DbConfig {
+            root_dir: root.clone(),
+            cache_dir: root.join("cache"),
+            source_files: vec![path.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        db.ensure_ir("top").unwrap();
+        let edited = source
+            .replace("wire first = a;", "wire extra = a;\nwire first = b;")
+            .replace("last = b", "last = net3999");
+        let (window, errors) = db.preview_window(&path, &edited).unwrap();
+        assert!(errors.is_empty());
+        assert!(window.contains("wire extra = a;\nwire first = b;"));
+        assert!(!window.contains("wire net3999"));
+        assert_eq!(window.lines().nth(4003), Some("wire last = net3999;"));
+        // A third edit in the middle cannot be elided, and neither can
+        // a changed declaration needed to resolve the final assignment.
+        assert!(
+            db.preview_window(&path, &edited.replace("net2000 = a", "net2000 = b"))
+                .is_none()
+        );
+        assert!(
+            db.preview_window(&path, &edited.replace("net3999 = a", "gone = a"))
+                .is_none()
+        );
+        assert!(
+            db.preview_window(&path, &edited.replace("first = b", "first = net3999"))
+                .is_none()
         );
         fs::remove_dir_all(root).unwrap();
     }

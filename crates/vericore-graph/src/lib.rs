@@ -42,7 +42,7 @@ impl DesignGraph {
     pub fn relocate(&mut self, shift: vericore_ir::span::LineShift<'_>) {
         relocate_fragment(
             &mut self.edges,
-            &mut self.node_spans,
+            self.node_spans.values_mut(),
             &mut self.issues,
             shift,
         );
@@ -291,16 +291,16 @@ pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }
 
-fn relocate_fragment(
+fn relocate_fragment<'a>(
     edges: &mut [GraphEdge],
-    spans: &mut BTreeMap<(String, String), SourceSpan>,
+    spans: impl IntoIterator<Item = &'a mut SourceSpan>,
     issues: &mut GraphIssues,
     shift: vericore_ir::span::LineShift<'_>,
 ) {
     for edge in edges {
         shift.apply(&mut edge.span);
     }
-    for span in spans.values_mut() {
+    for span in spans {
         shift.apply(span);
     }
     macro_rules! relocate_issues {

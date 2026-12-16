@@ -1204,3 +1204,196 @@ fn pending_topology_survives_rewires_page_boundaries_and_line_shifts() {
         assert_eq!(live.issues, cold.issues);
     }
 }
+
+#[test]
+fn scalar_leaf_rechecks_weights_components_and_anchors() {
+    let mut session = SlangSession::new().unwrap();
+    let mut cache = vericore_graph::IncrementalGraph::default();
+    let opts = GraphBuildOptions {
+        max_logic_depth: 1,
+        ..Default::default()
+    };
+    let dirty = std::collections::BTreeSet::from(["leaf".to_owned()]);
+    let file = "leaf.sv";
+    // Keep vertex order stable while changing weights, closing a cycle,
+    // merging independent regions and splitting them again. Move the anchor
+    // for the same cycle to force re-extraction of the declaration spans.
+    for (pad, rhs, feedback, depth, cycle) in [
+        ("", "x", "z", false, false),
+        ("", "~x", "z", true, false),
+        ("", "x", "z", false, false),
+        ("", "x ^ z", "z", true, false),
+        ("", "x", "y", false, false),
+        ("", "x", "w", false, true),
+        ("\n", "x", "w", false, true),
+        ("\n", "x", "z", false, false),
+    ] {
+        let source = format!(
+            "{pad}module leaf(input wire a, b, output wire y, w);\nwire x = ~a;\nwire z = ~b;\nassign y = {rhs};\nassign w = {feedback};\nendmodule\n"
+        );
+        session.upsert_file(file, &source, &[], &[]).unwrap();
+        let ir = session
+            .elaborate_module_sandbox(SandboxElabRequest {
+                target_module: "leaf",
+                target_file: file,
+                package_files: &[],
+                child_stubs: &[],
+                param_overrides: &[],
+            })
+            .unwrap();
+        let ilms = BTreeMap::from([("leaf".to_owned(), ir.ilm.clone())]);
+        let irs = BTreeMap::from([("leaf".to_owned(), ir)]);
+        let sources = BTreeMap::from([(file.to_owned(), source)]);
+        let live = cache
+            .update(
+                &irs,
+                &ilms,
+                None,
+                None,
+                &sources,
+                &[],
+                &opts,
+                &dirty,
+                || false,
+            )
+            .unwrap();
+        let cold = DesignGraph::build(&irs, &ilms, None, None, &sources, &[], &opts);
+        assert_eq!(!cold.issues.logic_depth.is_empty(), depth);
+        assert_eq!(!cold.issues.comb_loops.is_empty(), cycle);
+        assert_eq!(live.issues, cold.issues);
+        assert_eq!(live.edges, cold.edges);
+        assert_eq!(live.node_spans, cold.node_spans);
+    }
+}
+
+#[test]
+fn sink_rewires_respect_parent_arrival_cycles_and_published_topology() {
+    // x already has two levels of logic from the top input. An inversion
+    // of x fits the leaf's budget in isolation but exceeds it in the design.
+    check_leaf_rewires(
+        true,
+        2,
+        &[
+            ("x", false, false, false),
+            ("a", true, false, false),
+            ("b | a", true, false, false),
+            ("x", true, false, false),
+            ("~x", false, true, false),
+            ("b", false, false, false),
+            ("z ^ b", false, false, true),
+            ("a", false, false, false),
+            ("x", true, false, false),
+        ],
+    );
+}
+
+#[test]
+fn combinational_leaf_rewires_require_equal_depth_on_every_signal() {
+    // ext arrives one level later than b. The existing x warning survives
+    // all edits, while z and the parent output change exactly with its depth.
+    check_leaf_rewires(
+        false,
+        1,
+        &[
+            ("a ^ b", false, true, false),
+            ("~a", true, true, false),
+            ("b ^ b", false, true, false),
+            ("~b", true, true, false),
+            ("~a", false, true, false),
+            ("x", false, true, false),
+            ("~x", false, true, false),
+            ("x | b", true, true, false),
+            ("z ^ b", false, true, true),
+            ("a ^ b", false, true, false),
+            ("a & a", true, true, false),
+        ],
+    );
+}
+
+fn check_leaf_rewires(sink: bool, budget: u32, cases: &[(&str, bool, bool, bool)]) {
+    use vericore_graph::{DeferredTopology, IncrementalGraph};
+
+    let mut session = SlangSession::new().unwrap();
+    let mut cache = IncrementalGraph::default();
+    let opts = GraphBuildOptions {
+        max_logic_depth: budget,
+        ..Default::default()
+    };
+    let dirty = std::collections::BTreeSet::from(["leaf".to_owned()]);
+    let parent = "module top(input logic clk, a, b, output logic y);\nwire ext = a & b;\nleaf u(.a(ext), .b(b), .clk(clk), .y(y));\nendmodule\n";
+    session.upsert_file("top.sv", parent, &[], &[]).unwrap();
+    let mut previous: Option<(DesignGraph, DeferredTopology)> = None;
+    let mut samples = Vec::new();
+    let mut changes = Vec::new();
+    let output = if sink {
+        "always_ff @(posedge clk) y <= z;"
+    } else {
+        "assign y = z;"
+    };
+    for &(rhs, reuse, deep, cycle) in cases {
+        let source = format!(
+            "module leaf(input logic clk, a, b, output logic y);\nwire x = a ^ b;\nwire z = {rhs};\n{output}\nendmodule\n"
+        );
+        let summary = session.upsert_file("leaf.sv", &source, &[], &[]).unwrap();
+        let stub = summary.module_stubs[0].to_sv_stub();
+        let child = ChildStubInput {
+            module_name: "leaf",
+            stub_text: &stub,
+            stub_text_hash: fnv1a_64(stub.as_bytes()),
+        };
+        let mut irs = BTreeMap::new();
+        let mut ilms = BTreeMap::new();
+        for (name, file, stubs) in [
+            ("top", "top.sv", std::slice::from_ref(&child)),
+            ("leaf", "leaf.sv", &[][..]),
+        ] {
+            let ir = session
+                .elaborate_module_sandbox(SandboxElabRequest {
+                    target_module: name,
+                    target_file: file,
+                    package_files: &[],
+                    child_stubs: stubs,
+                    param_overrides: &[],
+                })
+                .unwrap();
+            ilms.insert(name.to_owned(), ir.ilm.clone());
+            irs.insert(name.to_owned(), ir);
+        }
+        let sources = BTreeMap::from([
+            ("leaf.sv".to_owned(), source),
+            ("top.sv".to_owned(), parent.to_owned()),
+        ]);
+        let cold = DesignGraph::build(&irs, &ilms, None, None, &sources, &[], &opts);
+        assert_eq!(!cold.issues.logic_depth.is_empty(), deep, "{rhs}");
+        assert_eq!(!cold.issues.comb_loops.is_empty(), cycle, "{rhs}");
+        let ir = &irs["leaf"];
+        let reused = previous.as_mut().is_some_and(|(_, topology)| {
+            cache.try_rewire_leaf(ir, &sources["leaf.sv"], &changes, sink, topology)
+        });
+        assert_eq!(reused, reuse, "{rhs}");
+        if !reused {
+            previous = cache.update_rewired_deferred(
+                &irs,
+                &ilms,
+                None,
+                None,
+                &sources,
+                &[],
+                &opts,
+                &dirty,
+                &changes,
+                || false,
+            );
+        }
+        let start = ir.loads.partition_point(|l| l.span.start_line < 3);
+        let end = ir.loads.partition_point(|l| l.span.start_line <= 3);
+        changes = vec![(1, start..end)];
+        samples.push((previous.clone().unwrap(), cold));
+    }
+    for ((mut live, topology), cold) in samples {
+        topology.materialize(&mut live);
+        assert_eq!(live.issues, cold.issues);
+        assert_eq!(live.edges, cold.edges);
+        assert_eq!(live.node_spans, cold.node_spans);
+    }
+}

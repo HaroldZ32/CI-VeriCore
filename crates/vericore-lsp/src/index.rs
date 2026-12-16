@@ -22,12 +22,31 @@ fn module_local_spans(ir: &ModuleIr, old: &ModuleIr) -> bool {
         return false;
     }
     let local = |span: &SourceSpan| span.file == *alias || span.file == ir.source_file;
-    ir.symbols.iter().all(|s| local(&s.span))
+    ir.symbols
+        .iter()
+        .chain(&old.symbols)
+        .all(|s| local(&s.span))
         && ir
             .references
             .iter()
             .chain(&old.references)
             .all(|r| local(&r.span))
+}
+
+// A file may contain siblings before and after the edited module. Both
+// file indexes append a module's entries as one contiguous group.
+fn module_range<T>(
+    items: &[T],
+    count: usize,
+    belongs: impl Fn(&T) -> bool,
+) -> Option<std::ops::Range<usize>> {
+    let start = items.iter().position(&belongs)?;
+    let end = start + count;
+    items
+        .get(start..end)?
+        .iter()
+        .all(belongs)
+        .then_some(start..end)
 }
 
 fn owns_file_refs(
@@ -57,6 +76,108 @@ fn changed_range<T: PartialEq>(
         .take_while(|(a, b)| a == b)
         .count();
     (prefix..old.len() - tail, prefix..new.len() - tail)
+}
+
+// Resynchronize contiguous records after an insertion or deletion. Reuse
+// existing strings on both sides of the edit, including statement labels
+// whose sequence number changed. Stop at the first unmatched payload.
+fn reconcile<T: Clone + PartialEq>(
+    old: &mut Vec<T>,
+    new: &[T],
+    mut refresh: impl FnMut(&mut T, &T),
+) {
+    let first = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let mut tail = 0;
+    for (a, b) in old[first..].iter_mut().rev().zip(new[first..].iter().rev()) {
+        refresh(a, b);
+        if a != b {
+            break;
+        }
+        tail += 1;
+    }
+    old.splice(
+        first..old.len() - tail,
+        new[first..new.len() - tail].iter().cloned(),
+    );
+}
+
+fn coordinates(old: &mut SourceSpan, new: &SourceSpan) {
+    old.start_line = new.start_line;
+    old.end_line = new.end_line;
+    old.start_col = new.start_col;
+    old.end_col = new.end_col;
+}
+
+#[derive(Default)]
+struct SymbolInfo {
+    direction: Option<PortDirection>,
+    signed: Option<bool>,
+    logic: Option<LogicValueKind>,
+    role: Option<ClkRstRole>,
+    drivers: usize,
+    reads: usize,
+    first: Option<usize>,
+}
+
+impl SymbolInfo {
+    fn declarations(ir: &ModuleIr, nets: usize) -> HashMap<&str, Self> {
+        let mut by_name = HashMap::<&str, Self>::with_capacity(nets + ir.ilm.ports.len());
+        for net in &ir.nets[..nets] {
+            let info = by_name.entry(&net.name).or_default();
+            info.signed = Some(net.is_signed);
+            info.logic = Some(net.logic_kind);
+        }
+        for port in &ir.ilm.ports {
+            let info = by_name.entry(&port.name).or_default();
+            info.direction = Some(port.direction);
+            info.signed = Some(port.is_signed);
+            info.logic = Some(port.logic_kind);
+        }
+        for role in &ir.ilm.clock_reset_roles {
+            by_name.entry(&role.port_name).or_default().role = Some(role.role);
+        }
+        by_name
+    }
+
+    fn collect(ir: &ModuleIr) -> HashMap<&str, Self> {
+        let mut by_name = Self::declarations(ir, ir.nets.len());
+        for d in &ir.drivers {
+            by_name.entry(&d.target_net).or_default().drivers += 1;
+        }
+        for l in &ir.loads {
+            by_name.entry(&l.source_net).or_default().reads += 1;
+        }
+        for (i, sym) in ir.symbols.iter().enumerate() {
+            by_name.entry(&sym.name).or_default().first.get_or_insert(i);
+        }
+        by_name
+    }
+
+    fn indexed(&self, module: &str, def: &SymbolDef) -> IndexedSymbol {
+        IndexedSymbol {
+            module_name: module.to_owned(),
+            def: def.clone(),
+            port_direction: self.direction,
+            is_signed: self.signed,
+            logic_kind: self.logic,
+            clk_rst_role: self.role,
+            driver_count: self.drivers,
+            load_count: self.reads,
+        }
+    }
+
+    fn refresh(&self, item: &mut IndexedSymbol, def: &SymbolDef) {
+        coordinates(&mut item.def.span, &def.span);
+        if item.def != *def {
+            item.def.clone_from(def);
+        }
+        item.driver_count = self.drivers;
+        item.load_count = self.reads;
+        item.port_direction = self.direction;
+        item.is_signed = self.signed;
+        item.logic_kind = self.logic;
+        item.clk_rst_role = self.role;
+    }
 }
 
 /// Enriched metadata for a single symbol inside a module.
@@ -164,7 +285,7 @@ impl SymbolIndex {
 
         // Index per-module symbols, references, driver/load counts, and child instantiations.
         for (mod_name, ir) in &irs_snapshot {
-            index.index_single_module(mod_name, ir, true);
+            index.index_single_module(mod_name, ir);
         }
         index.irs = irs_snapshot;
 
@@ -178,6 +299,108 @@ impl SymbolIndex {
         }
 
         Ok(index)
+    }
+
+    /// Install exact reference ranges for a closed leaf. The caller has
+    /// already installed the accepted text. Require exclusive ownership of
+    /// the reference list so module offsets are also file offsets.
+    pub fn update_leaf(&mut self, edit: &vericore_db::LeafEdit) -> bool {
+        let name = edit.module();
+        let file = edit.file();
+        let (Some(ir), Some(refs), Some(symbols)) = (
+            self.irs.get_mut(name),
+            self.file_refs.get_mut(file),
+            self.file_symbols.get_mut(file),
+        ) else {
+            return false;
+        };
+        // The layout verified that every symbol and reference uses the
+        // module's source file. Equal lengths exclude foreign include sites.
+        if !self
+            .file_modules
+            .get(file)
+            .is_some_and(|m| m.len() == 1 && m[0] == name)
+            || normalize_file_key(Path::new(&ir.span.file)) != file
+            || refs.len() != ir.references.len()
+            || symbols.len() != ir.symbols.len()
+            || edit.symbol_counts().iter().any(|&(i, _)| {
+                symbols
+                    .get(i)
+                    .is_none_or(|s| s.module_name != name || s.def != ir.symbols[i])
+            })
+            || !edit.update_index(ir)
+        {
+            return false;
+        }
+        for (range, updated) in edit.references() {
+            refs.splice(range, updated.iter().map(|r| (name.to_owned(), r.clone())));
+        }
+        for (id, &reads) in edit.read_counts() {
+            if let Some(sym) = self.symbols.get_mut(&(name.to_owned(), id.clone())) {
+                sym.load_count = reads;
+            }
+        }
+        for &(i, reads) in edit.symbol_counts() {
+            symbols[i].load_count = reads;
+        }
+        if let Some(shift) = edit.prefix_shift() {
+            // Prefix declarations have no writes or unresolved users in
+            // the suffix. Preserve suffix IDs, metadata and reference order.
+            let end = shift.after.saturating_add_signed(shift.delta);
+            let old_refs = refs.partition_point(|(_, r)| r.span.start_line <= shift.after);
+            let new_refs = ir.references.partition_point(|r| r.span.start_line <= end);
+            refs.splice(
+                ..old_refs,
+                ir.references[..new_refs]
+                    .iter()
+                    .map(|r| (name.to_owned(), r.clone())),
+            );
+            for (_, site) in &mut refs[new_refs..] {
+                shift.apply(&mut site.span);
+            }
+
+            let old_defs = symbols.partition_point(|s| s.def.span.start_line <= shift.after);
+            let new_defs = ir.symbols.partition_point(|s| s.span.start_line <= end);
+            for site in &symbols[..old_defs] {
+                self.symbols
+                    .remove(&(name.to_owned(), site.def.name.clone()));
+            }
+            for (key, site) in self.symbols.range_mut((name.to_owned(), String::new())..) {
+                if key.0 != name {
+                    break;
+                }
+                shift.apply(&mut site.def.span);
+            }
+            // Use the DB's whole-module read counts for the replaced
+            // declarations. Outputs in the header can have suffix drivers.
+            let nets = ir.nets.partition_point(|n| n.span.start_line <= end);
+            let mut info = SymbolInfo::declarations(ir, nets);
+            for (id, reads) in edit.prefix_read_counts() {
+                if let Some(s) = info.get_mut(id) {
+                    s.reads = reads;
+                }
+            }
+            for d in &ir.drivers {
+                if let Some(s) = info.get_mut(d.target_net.as_str()) {
+                    s.drivers += 1;
+                }
+            }
+            symbols.splice(
+                ..old_defs,
+                ir.symbols[..new_defs]
+                    .iter()
+                    .map(|s| info.entry(&s.name).or_default().indexed(name, s)),
+            );
+            for site in &symbols[..new_defs] {
+                self.symbols
+                    .entry((name.to_owned(), site.def.name.clone()))
+                    .or_insert_with(|| site.clone());
+            }
+            for site in &mut symbols[new_defs..] {
+                shift.apply(&mut site.def.span);
+            }
+        }
+        true
     }
 
     /// Incrementally updates only the dirty modules affected by an edit to `edited_file`,
@@ -302,9 +525,14 @@ impl SymbolIndex {
                     continue;
                 }
             }
-            let reused_refs = db
-                .get_ir(mod_name)
-                .and_then(|ir| self.refresh_leaf_refs(&edited_key, mod_name, ir));
+            if let Some(ir) = db.get_ir(mod_name)
+                && self.module_files.get(mod_name) == db.dag().module_to_file.get(mod_name)
+                && let Some(ilm) = db.all_ilms().get(mod_name)
+                && self.refresh_leaf(&edited_key, mod_name, ir)
+            {
+                self.ilms.insert(mod_name.clone(), ilm.clone());
+                continue;
+            }
             self.remove_module_entries(mod_name);
             let _ = db.ensure_ir(mod_name)?;
 
@@ -321,51 +549,40 @@ impl SymbolIndex {
                 }
             }
             if let Some(ir) = db.get_ir(mod_name) {
-                self.index_single_module(mod_name, ir, reused_refs.is_none());
-                let indexed = if let Some(references) = reused_refs {
-                    ModuleIr {
-                        module_name: ir.module_name.clone(),
-                        param_hash: ir.param_hash,
-                        source_file: ir.source_file.clone(),
-                        span: ir.span.clone(),
-                        ilm: ir.ilm.clone(),
-                        instances: Vec::new(),
-                        nets: ir.nets.clone(),
-                        drivers: ir.drivers.clone(),
-                        loads: ir.loads.clone(),
-                        symbols: ir.symbols.clone(),
-                        references,
-                        diagnostics: ir.diagnostics.clone(),
-                    }
-                } else {
-                    ir.clone()
-                };
-                self.irs.insert(mod_name.clone(), indexed);
+                self.index_single_module(mod_name, ir);
+                self.irs.insert(mod_name.clone(), ir.clone());
             }
         }
 
         Ok(())
     }
 
-    // Only an isolated leaf owns its entire file reference list. Keep the
-    // unchanged prefix and rebase suffix coordinates from the accepted IR.
-    fn refresh_leaf_refs(
-        &mut self,
-        file: &str,
-        name: &str,
-        ir: &ModuleIr,
-    ) -> Option<Vec<SymbolRef>> {
-        let old = self.irs.get_mut(name)?;
-        let refs = self.file_refs.get_mut(file)?;
+    // Refresh a leaf in place even if a paste renumbers every subsequent
+    // statement. Validate both groups before splicing either one.
+    fn refresh_leaf(&mut self, file: &str, name: &str, ir: &ModuleIr) -> bool {
+        let (Some(old), Some(sites), Some(refs)) = (
+            self.irs.get_mut(name),
+            self.file_symbols.get_mut(file),
+            self.file_refs.get_mut(file),
+        ) else {
+            return false;
+        };
         if !ir.instances.is_empty()
             || !old.instances.is_empty()
             || ir.source_file != file
             || old.source_file != file
-            || !owns_file_refs(self.file_modules.get(file), Some(refs), old)
+            || ir.symbols.is_empty()
             || !module_local_spans(ir, old)
         {
-            return None;
+            return false;
         }
+        let Some(defs) = module_range(sites, old.symbols.len(), |s| s.module_name == name) else {
+            return false;
+        };
+        let Some(uses) = module_range(refs, old.references.len(), |(owner, _)| owner == name)
+        else {
+            return false;
+        };
         let prefix = old
             .references
             .iter()
@@ -385,39 +602,106 @@ impl SymbolIndex {
             .count();
         let new_tail = ir.references.len() - tail;
         refs.splice(
-            prefix..refs.len() - tail,
+            uses.start + prefix..uses.end - tail,
             ir.references[prefix..new_tail]
                 .iter()
                 .map(|r| (name.to_owned(), r.clone())),
         );
-        // Detaching the old references also prevents remove_module_entries
-        // from clearing the updated file list.
-        let mut owned = std::mem::take(&mut old.references);
-        owned.splice(
-            prefix..owned.len() - tail,
+        old.references.splice(
+            prefix..old.references.len() - tail,
             ir.references[prefix..new_tail].iter().cloned(),
         );
         for i in new_tail..ir.references.len() {
             let r = &ir.references[i].span;
-            for span in [&mut refs[i].1.span, &mut owned[i].span] {
-                span.start_line = r.start_line;
-                span.end_line = r.end_line;
-                span.start_col = r.start_col;
-                span.end_col = r.end_col;
+            for span in [
+                &mut refs[uses.start + i].1.span,
+                &mut old.references[i].span,
+            ] {
+                coordinates(span, r);
             }
         }
         if refs.is_empty() {
             self.file_refs.remove(file);
         }
-        Some(owned)
+
+        let mut info = SymbolInfo::collect(ir);
+        let prior = &sites[defs.clone()];
+        let first = prior
+            .iter()
+            .zip(&ir.symbols)
+            .take_while(|(a, b)| a.def.name == b.name)
+            .count();
+        let tail = prior[first..]
+            .iter()
+            .rev()
+            .zip(ir.symbols[first..].iter().rev())
+            .take_while(|(a, b)| a.def.name == b.name)
+            .count();
+        let added = &ir.symbols[first..ir.symbols.len() - tail];
+        sites.splice(
+            defs.start + first..defs.end - tail,
+            added.iter().map(|s| info[s.name.as_str()].indexed(name, s)),
+        );
+        let sites = &mut sites[defs.start..defs.start + ir.symbols.len()];
+        for (site, def) in sites.iter_mut().zip(&ir.symbols) {
+            info[def.name.as_str()].refresh(site, def);
+        }
+        // The lookup map stores the first declaration of each name
+        // (typically the port, before the corresponding net declaration).
+        let mut removed = Vec::new();
+        for (key, site) in self.symbols.range_mut((name.to_owned(), String::new())..) {
+            if key.0 != name {
+                break;
+            }
+            if let Some(details) = info.get_mut(key.1.as_str())
+                && let Some(i) = details.first.take()
+            {
+                details.refresh(site, &ir.symbols[i]);
+            } else {
+                removed.push(key.clone());
+            }
+        }
+        for key in removed {
+            self.symbols.remove(&key);
+        }
+        for (id, details) in info {
+            if let Some(i) = details.first {
+                self.symbols
+                    .insert((name.to_owned(), id.to_owned()), sites[i].clone());
+            }
+        }
+        self.module_spans.insert(name.to_owned(), ir.span.clone());
+        old.param_hash = ir.param_hash;
+        old.span.clone_from(&ir.span);
+        old.ilm.clone_from(&ir.ilm);
+        old.diagnostics.clone_from(&ir.diagnostics);
+        reconcile(&mut old.nets, &ir.nets, |a, b| {
+            coordinates(&mut a.span, &b.span)
+        });
+        reconcile(&mut old.symbols, &ir.symbols, |a, b| {
+            coordinates(&mut a.span, &b.span)
+        });
+        reconcile(&mut old.drivers, &ir.drivers, |a, b| {
+            coordinates(&mut a.span, &b.span);
+            a.driver_hier.clone_from(&b.driver_hier);
+        });
+        reconcile(&mut old.loads, &ir.loads, |a, b| {
+            coordinates(&mut a.span, &b.span);
+            a.consumer.clone_from(&b.consumer);
+        });
+        true
     }
 
     /// Publish a module for navigation while the owner checks its parents.
     pub fn replace_module(&mut self, ir: &ModuleIr) {
         let name = &ir.module_name;
+        if self.refresh_leaf(&ir.source_file, name, ir) {
+            self.ilms.insert(name.clone(), ir.ilm.clone());
+            return;
+        }
         self.remove_module_entries(name);
         self.ilms.insert(name.clone(), ir.ilm.clone());
-        self.index_single_module(name, ir, true);
+        self.index_single_module(name, ir);
         self.irs.insert(name.clone(), ir.clone());
     }
 
@@ -527,7 +811,7 @@ impl SymbolIndex {
         }
     }
 
-    fn index_single_module(&mut self, mod_name: &str, ir: &ModuleIr, index_refs: bool) {
+    fn index_single_module(&mut self, mod_name: &str, ir: &ModuleIr) {
         self.module_spans
             .insert(mod_name.to_string(), ir.span.clone());
         let file_key = normalize_file_key(Path::new(&ir.source_file));
@@ -540,47 +824,10 @@ impl SymbolIndex {
             .map(|source| source.lines().collect())
             .unwrap_or_default();
 
-        let port_map: BTreeMap<&str, _> =
-            ir.ilm.ports.iter().map(|p| (p.name.as_str(), p)).collect();
-        let net_map: HashMap<&str, _> = ir.nets.iter().map(|n| (n.name.as_str(), n)).collect();
-        let clk_map: BTreeMap<&str, ClkRstRole> = ir
-            .ilm
-            .clock_reset_roles
-            .iter()
-            .map(|r| (r.port_name.as_str(), r.role))
-            .collect();
-
-        let mut driver_counts: HashMap<&str, usize> = HashMap::new();
-        for d in &ir.drivers {
-            *driver_counts.entry(d.target_net.as_str()).or_insert(0) += 1;
-        }
-        let mut load_counts: HashMap<&str, usize> = HashMap::new();
-        for l in &ir.loads {
-            *load_counts.entry(l.source_net.as_str()).or_insert(0) += 1;
-        }
-
+        let details = SymbolInfo::collect(ir);
         let mut paths = HashMap::new();
         for sym in &ir.symbols {
-            let driver_count = driver_counts.get(sym.name.as_str()).copied().unwrap_or(0);
-            let load_count = load_counts.get(sym.name.as_str()).copied().unwrap_or(0);
-            let port_info = port_map.get(sym.name.as_str());
-            let net_info = net_map.get(sym.name.as_str());
-
-            let indexed = IndexedSymbol {
-                module_name: mod_name.to_string(),
-                def: sym.clone(),
-                port_direction: port_info.map(|p| p.direction),
-                is_signed: port_info
-                    .map(|p| p.is_signed)
-                    .or_else(|| net_info.map(|n| n.is_signed)),
-                logic_kind: port_info
-                    .map(|p| p.logic_kind)
-                    .or_else(|| net_info.map(|n| n.logic_kind)),
-                clk_rst_role: clk_map.get(sym.name.as_str()).copied(),
-                driver_count,
-                load_count,
-            };
-
+            let indexed = details[sym.name.as_str()].indexed(mod_name, sym);
             self.symbols
                 .entry((mod_name.to_string(), sym.name.clone()))
                 .or_insert_with(|| indexed.clone());
@@ -594,17 +841,15 @@ impl SymbolIndex {
                 .push(indexed);
         }
 
-        if index_refs {
-            for r in &ir.references {
-                let ref_file_key = paths
-                    .entry(&r.span.file)
-                    .or_insert_with(|| normalize_file_key(Path::new(&r.span.file)))
-                    .clone();
-                self.file_refs
-                    .entry(ref_file_key)
-                    .or_default()
-                    .push((mod_name.to_string(), r.clone()));
-            }
+        for r in &ir.references {
+            let ref_file_key = paths
+                .entry(&r.span.file)
+                .or_insert_with(|| normalize_file_key(Path::new(&r.span.file)))
+                .clone();
+            self.file_refs
+                .entry(ref_file_key)
+                .or_default()
+                .push((mod_name.to_string(), r.clone()));
         }
 
         for inst in &ir.instances {
